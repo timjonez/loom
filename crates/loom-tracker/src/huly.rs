@@ -41,12 +41,15 @@ struct WorkspaceLoginInfo {
     workspace_id: Option<String>,
     #[serde(rename = "workspaceDataId", default)]
     workspace_data_id: Option<String>,
+    #[serde(rename = "workspaceUrl", default)]
+    workspace_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct WorkspaceSession {
     http_endpoint: String,
     workspace_id: String,
+    workspace_url: String,
     token: String,
 }
 
@@ -158,9 +161,14 @@ fn parse_account_rpc(
         .or(info.workspace_data_id)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_workspace.to_string());
+    let workspace_url = info
+        .workspace_url
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_workspace.to_string());
     Ok(WorkspaceSession {
         http_endpoint: resolve_http_url(base_url, &info.endpoint),
         workspace_id,
+        workspace_url,
         token: info.token,
     })
 }
@@ -178,7 +186,16 @@ async fn read_checked_response(resp: reqwest::Response, label: &str) -> Result<S
 }
 
 impl HulyClient {
-    pub fn new(cfg: HulyConfig) -> Self {
+    pub fn new(mut cfg: HulyConfig) -> Self {
+        cfg.base_url = cfg.base_url.trim().to_string();
+        cfg.workspace = cfg.workspace.trim().to_string();
+        let trimmed_tok = cfg.token.trim();
+        cfg.token = trimmed_tok
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed_tok.strip_prefix("bearer "))
+            .unwrap_or(trimmed_tok)
+            .trim()
+            .to_string();
         Self {
             http: reqwest::Client::new(),
             cfg,
@@ -347,7 +364,12 @@ impl HulyClient {
                 json!({ "limit": 200, "sort": { "modifiedOn": -1 } }),
             )
             .await?;
-        Self::parse_issues_with_statuses(&raw, &self.cfg.base_url, &self.cfg.workspace, &status_names)
+        Self::parse_issues_with_statuses(
+            &raw,
+            &self.cfg.base_url,
+            &session.workspace_url,
+            &status_names,
+        )
     }
 
     pub async fn post_comment(&self, issue_id: &str, body: &str) -> Result<()> {
