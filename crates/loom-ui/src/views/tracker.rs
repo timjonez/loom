@@ -227,7 +227,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     };
                                     let fill_color = if is_selected { p.elevated } else { p.card };
 
-                                    let frame_resp = egui::Frame::NONE
+                                    egui::Frame::NONE
                                         .fill(fill_color)
                                         .stroke(Stroke::new(
                                             if is_selected { 1.5_f32 } else { 1.0_f32 },
@@ -238,7 +238,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
+                                                let left_resp = ui.vertical(|ui| {
                                                     ui.horizontal(|ui| {
                                                         provider_badge(ui, Some(t), p);
                                                         ui.label(
@@ -262,6 +262,17 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                                             .color(p.text),
                                                     );
                                                 });
+                                                if ui
+                                                    .interact(
+                                                        left_resp.response.rect,
+                                                        ui.id().with(("ticket_row_click", &t.id)),
+                                                        Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    action = Some(RowAction::Select(t.id.clone()));
+                                                }
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
@@ -308,15 +319,6 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                                 );
                                             });
                                         });
-
-                                    let click_resp = ui.interact(
-                                        frame_resp.response.rect,
-                                        ui.id().with(("ticket_row_click", &t.id)),
-                                        Sense::click(),
-                                    );
-                                    if click_resp.clicked() && action.is_none() {
-                                        action = Some(RowAction::Select(t.id.clone()));
-                                    }
 
                                     ui.add_space(8.0);
                                 }

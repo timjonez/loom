@@ -56,10 +56,11 @@ struct WorkspaceSession {
 
 #[derive(Debug, Deserialize)]
 struct HulyIssueItem {
-    #[serde(alias = "_id")]
+    #[serde(alias = "_id", default)]
     id: String,
     #[serde(alias = "identifier", default)]
     key: String,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     description: Option<String>,
@@ -105,13 +106,6 @@ struct HulyChatMessage {
     created_on: Option<i64>,
     #[serde(rename = "modifiedBy", default)]
     modified_by: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum FindAllEnvelope<T> {
-    Array(Vec<T>),
-    Object { value: Vec<T> },
 }
 
 fn body_snippet(raw: &str) -> String {
@@ -371,11 +365,25 @@ fn render_pm_node(node: &Value, out: &mut String, indent: usize, list_idx: Optio
 }
 
 fn parse_find_all<T: for<'de> Deserialize<'de>>(raw: &str, context: &str) -> Result<Vec<T>> {
-    let env: FindAllEnvelope<T> = serde_json::from_str(raw)
+    let val: Value = serde_json::from_str(raw)
         .map_err(|e| anyhow!("{context}: {e} (body: {})", body_snippet(raw)))?;
-    Ok(match env {
-        FindAllEnvelope::Array(v) | FindAllEnvelope::Object { value: v } => v,
-    })
+    let items_val = match val {
+        Value::Array(_) => val,
+        Value::Object(mut map) => map
+            .remove("value")
+            .ok_or_else(|| {
+                anyhow!(
+                    "{context}: missing 'value' field (body: {})",
+                    body_snippet(raw)
+                )
+            })?,
+        _ => bail!(
+            "{context}: expected array or object (body: {})",
+            body_snippet(raw)
+        ),
+    };
+    serde_json::from_value(items_val)
+        .map_err(|e| anyhow!("{context}: {e} (body: {})", body_snippet(raw)))
 }
 
 fn parse_account_rpc(
@@ -955,6 +963,27 @@ mod tests {
         assert_eq!(session.workspace_id, "ws-uuid-123");
         assert_eq!(session.workspace_url, "ksm");
         assert_eq!(session.token, "ws-jwt-token");
+    }
+
+    #[test]
+    fn parses_detail_doc_when_id_is_omitted() {
+        let raw = r#"{
+            "dataType": "TotalArray",
+            "total": -1,
+            "value": [{
+                "identifier": "PTOPS-382",
+                "title": "Test issue without _id",
+                "description": "6b22-description-1797435395980",
+                "status": "tracker:status:Backlog",
+                "priority": 2,
+                "assignee": null,
+                "dueDate": null
+            }]
+        }"#;
+        let items: Vec<HulyIssueItem> = parse_find_all(raw, "parse huly issue detail").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "PTOPS-382");
+        assert_eq!(format_priority(items[0].priority), Some("High".into()));
     }
 
     #[test]
