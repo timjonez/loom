@@ -1,4 +1,4 @@
-use crate::app::{LoomApp, Tab};
+use crate::app::LoomApp;
 use crate::theme::Palette;
 use crate::widgets::{
     centered_column, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
@@ -6,46 +6,27 @@ use crate::widgets::{
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 
+/// Cross-unit inbox: sessions in active units that need approval, recovery or launch.
 pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
-    let needs_you: Vec<_> = app
-        .sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::NeedsYou)
-        .cloned()
-        .collect();
-    let failed: Vec<_> = app
-        .sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::Failed)
-        .cloned()
-        .collect();
-    let ready: Vec<_> = app
-        .sessions
-        .iter()
-        .filter(|s| s.status == SessionStatus::Ready)
-        .cloned()
-        .collect();
+    let active = app.active_sessions();
+    let by_status = |st: SessionStatus| -> Vec<Session> {
+        active.iter().filter(|s| s.status == st).cloned().collect()
+    };
+    let needs_you = by_status(SessionStatus::NeedsYou);
+    let failed = by_status(SessionStatus::Failed);
+    let ready = by_status(SessionStatus::Ready);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Frame::NONE
             .inner_margin(Margin::symmetric(24, 24))
             .show(ui, |ui| {
                 centered_column(ui, 860.0, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Action Queue").size(20.0).strong().color(p.text));
-                            ui.label(
-                                RichText::new("Sessions waiting on your approval, recovery, or launch.")
-                                    .size(12.5)
-                                    .color(p.text_muted),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if secondary_button(ui, "View Graph", p).clicked() {
-                                app.tab = Tab::Graph;
-                            }
-                        });
-                    });
+                    ui.label(RichText::new("Inbox").size(20.0).strong().color(p.text));
+                    ui.label(
+                        RichText::new("Sessions across all active units waiting on your approval, recovery, or launch.")
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
                     ui.add_space(18.0);
 
                     if needs_you.is_empty() && failed.is_empty() && ready.is_empty() {
@@ -55,41 +36,28 @@ pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             "No sessions currently need your input, recovery, or launch.",
                             p,
                             |ui| {
-                                if primary_button(ui, "+ New Session", p).clicked() {
-                                    app.new_session.open = true;
-                                }
-                                if secondary_button(ui, "Open Graph", p).clicked() {
-                                    app.tab = Tab::Graph;
+                                if primary_button(ui, "+ New Unit", p).clicked() {
+                                    app.open_new_unit(None);
                                 }
                             },
                         );
                         return;
                     }
 
-                    if !needs_you.is_empty() {
-                        section_header(ui, "Needs Your Input", needs_you.len(), p.needs_you, p);
-                        for sess in &needs_you {
+                    for (title, list, accent) in [
+                        ("Needs Your Input", &needs_you, p.needs_you),
+                        ("Failed — Needs Attention", &failed, p.failed),
+                        ("Ready to Launch", &ready, p.ready),
+                    ] {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        section_header(ui, title, list.len(), accent, p);
+                        for sess in list {
                             render_action_card(app, ui, sess, p);
                             ui.add_space(8.0);
                         }
                         ui.add_space(12.0);
-                    }
-
-                    if !failed.is_empty() {
-                        section_header(ui, "Failed — Needs Attention", failed.len(), p.failed, p);
-                        for sess in &failed {
-                            render_action_card(app, ui, sess, p);
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(12.0);
-                    }
-
-                    if !ready.is_empty() {
-                        section_header(ui, "Ready to Launch", ready.len(), p.ready, p);
-                        for sess in &ready {
-                            render_action_card(app, ui, sess, p);
-                            ui.add_space(8.0);
-                        }
                     }
                 });
             });
@@ -126,13 +94,11 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
     } else {
         None
     };
-
-    let host_name = app
-        .hosts
-        .iter()
-        .find(|h| h.id == sess.host_id)
-        .map(|h| h.name.clone())
-        .unwrap_or_else(|| "local".into());
+    let host_name = app.host_label(&sess.host_id);
+    let unit_label = app
+        .unit(&sess.unit_id)
+        .map(|u| app.unit_label(u))
+        .unwrap_or_default();
 
     egui::Frame::NONE
         .fill(p.card)
@@ -154,6 +120,7 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
+                    ui.label(RichText::new(&unit_label).size(11.5).color(p.text_muted));
                     if let Some(ref req) = perm {
                         ui.add_space(4.0);
                         ui.label(
@@ -167,40 +134,21 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(req) = perm {
                         if primary_button(ui, "Allow", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.respond_permission(req.request_id.clone(), true);
+                            app.respond_permission(&sess.id, req.request_id.clone(), true);
                         }
                         if secondary_button(ui, "Deny", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.respond_permission(req.request_id.clone(), false);
-                        }
-                        if secondary_button(ui, "Open Chat", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.tab = Tab::Chats;
-                        }
-                    } else if is_needs_you {
-                        if primary_button(ui, "Review & Approve", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.tab = Tab::Chats;
+                            app.respond_permission(&sess.id, req.request_id.clone(), false);
                         }
                     } else if is_failed {
                         if primary_button(ui, "Retry", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.launch_selected_session();
+                            app.launch_session(&sess.id);
                         }
-                        if secondary_button(ui, "Inspect", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.tab = Tab::Chats;
-                        }
-                    } else {
-                        if primary_button(ui, "Launch", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.launch_selected_session();
-                        }
-                        if secondary_button(ui, "Open Chat", p).clicked() {
-                            app.select_session(&sess.id);
-                            app.tab = Tab::Chats;
-                        }
+                    } else if !is_needs_you && primary_button(ui, "Launch", p).clicked() {
+                        app.launch_session(&sess.id);
+                    }
+                    let open_label = if is_needs_you { "Review" } else { "Open" };
+                    if secondary_button(ui, open_label, p).clicked() {
+                        app.open_unit(&sess.unit_id, Some(&sess.id));
                     }
                 });
             });

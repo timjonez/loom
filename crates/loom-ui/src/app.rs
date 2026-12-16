@@ -1,64 +1,160 @@
-use crate::theme::{Palette, configure_theme, palette};
-use crate::views::{chats, graph, next, topbar, tracker};
-use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
+use crate::theme::{configure_theme, palette};
+use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
-use loom_core::hosts::{discover_ssh_hosts, local_host};
+use loom_core::hosts::local_host;
 use loom_core::models::{
-    ChatMessage, EdgeType, HarnessKind, Host, MessageRole, NodeRole, Session, SessionEdge,
-    SessionStatus, Ticket, TicketProvider, TransportKind,
+    ChatMessage, HarnessKind, Host, HostKind, MessageRole, Session, SessionStatus, Ticket,
+    TicketProvider, TransportKind, Unit, UnitLink, UnitLinkKind, UnitStatus,
 };
 use loom_core::store::SqliteStore;
-use loom_core::worktree::create_session_worktree;
+use loom_core::worktree::{
+    WorktreeState, create_session_worktree, inspect_session_worktree, remove_session_worktree,
+};
 use loom_harness::adapter::HarnessEvent;
 use loom_harness::manager::SessionManager;
 use loom_harness::rex::RexBackend;
 use loom_tracker::sync::{TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Next,
-    Chats,
+    Board,
+    Inbox,
     Graph,
     Tracker,
+    Settings,
 }
 
-pub struct NewSessionForm {
+/// Messages from background tasks back to the UI thread.
+pub enum UiEvent {
+    Banner(String),
+    Reload,
+    ArchiveInspected {
+        unit_id: String,
+        reports: Vec<WorktreeReport>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeReport {
+    pub session_id: String,
+    pub session_title: String,
+    pub host: Host,
+    pub repo_cwd: String,
+    pub state: Result<WorktreeState, String>,
+}
+
+impl WorktreeReport {
+    pub fn is_safe(&self) -> bool {
+        self.state.as_ref().is_ok_and(WorktreeState::is_safe_to_remove)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardFilter {
+    All,
+    Provider(TicketProvider),
+    OneOff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphSelection {
+    None,
+    Unit(String),
+    Session(String),
+}
+
+#[derive(Default)]
+pub struct NewUnitForm {
     pub open: bool,
+    pub ticket_query: String,
+    pub ticket_id: Option<String>,
     pub title: String,
-    pub role: NodeRole,
+    pub host_id: String,
+    pub cwd: String,
+}
+
+pub struct AddSessionForm {
+    pub open: bool,
+    pub unit_id: String,
+    pub title: String,
     pub harness: HarnessKind,
     pub transport: TransportKind,
     pub model: String,
+    pub host_id: String,
     pub cwd: String,
-    pub parent_id: Option<String>,
-    pub edge_type: EdgeType,
     pub prompt: String,
     pub auto_launch: bool,
     pub use_worktree: bool,
+    /// The (host, cwd) last probed for a `.git` dir, so the worktree default
+    /// is only recomputed when the location changes.
+    pub worktree_probe: Option<(String, String)>,
 }
 
-impl Default for NewSessionForm {
+impl Default for AddSessionForm {
     fn default() -> Self {
         Self {
             open: false,
+            unit_id: String::new(),
             title: String::new(),
-            role: NodeRole::Thread,
             harness: HarnessKind::Claude,
             transport: TransportKind::Structured,
-            model: "sonnet-4".into(),
-            cwd: "/home/tim/Projects".into(),
-            parent_id: None,
-            edge_type: EdgeType::Tree,
+            model: "sonnet".into(),
+            host_id: "local".into(),
+            cwd: String::new(),
             prompt: String::new(),
             auto_launch: true,
             use_worktree: false,
+            worktree_probe: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkChoice {
+    Related,
+    Blocks,
+    BlockedBy,
+}
+
+pub struct LinkUnitForm {
+    pub open: bool,
+    pub unit_id: String,
+    pub target_id: Option<String>,
+    pub kind: LinkChoice,
+}
+
+impl Default for LinkUnitForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            unit_id: String::new(),
+            target_id: None,
+            kind: LinkChoice::Related,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AttachTicketForm {
+    pub open: bool,
+    pub unit_id: String,
+    pub query: String,
+}
+
+#[derive(Default)]
+pub struct ArchiveForm {
+    pub unit_id: Option<String>,
+    pub inspecting: bool,
+    pub reports: Vec<WorktreeReport>,
+    pub post_summary: bool,
+    pub remove_worktrees: bool,
+    pub force: bool,
 }
 
 pub struct LoomApp {
@@ -67,33 +163,47 @@ pub struct LoomApp {
     pub manager: Arc<SessionManager>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub event_rx: mpsc::Receiver<(String, HarnessEvent)>,
-    pub status_tx: mpsc::Sender<String>,
-    pub status_rx: mpsc::Receiver<String>,
+    pub ui_tx: mpsc::Sender<UiEvent>,
+    pub ui_rx: mpsc::Receiver<UiEvent>,
     pub hosts: Vec<Host>,
     pub rex_status: Arc<Mutex<HashMap<String, bool>>>,
     pub tickets: Vec<Ticket>,
+    pub units: Vec<Unit>,
+    pub unit_links: Vec<UnitLink>,
     pub sessions: Vec<Session>,
-    pub edges: Vec<SessionEdge>,
     pub active_messages: Vec<ChatMessage>,
-    pub selected_ticket_id: Option<String>,
+    pub open_unit_id: Option<String>,
     pub selected_session_id: Option<String>,
-    pub selected_host_id: String,
+    pub graph_selection: GraphSelection,
+    pub graph_link_drag: Option<String>,
+    /// Cleared to make the graph fit itself to the viewport on next render.
+    pub graph_fitted: bool,
     pub tracker_cfg_path: PathBuf,
     pub graph_pan: egui::Vec2,
     pub graph_zoom: f32,
     pub composer_text: String,
     pub status_banner: Option<String>,
-    pub new_session: NewSessionForm,
-    pub show_hosts_modal: bool,
-    pub show_tracker_settings: bool,
+    pub new_unit: NewUnitForm,
+    pub add_session: AddSessionForm,
+    pub link_form: LinkUnitForm,
+    pub attach_form: AttachTicketForm,
+    pub archive_form: ArchiveForm,
+    pub new_host_name: String,
+    pub new_host_uri: String,
+    pub new_host_repo_root: String,
+    pub ssh_host_error: Option<String>,
+    pub pending_remove_host_id: Option<String>,
     pub linear_key_input: String,
     pub huly_url_input: String,
     pub huly_workspace_input: String,
     pub huly_token_input: String,
-    pub new_ticket_key: String,
-    pub new_ticket_title: String,
+    pub sync_interval_input: String,
     pub pending_delete_session_id: Option<String>,
-    pub chat_search: String,
+    pub board_search: String,
+    pub board_filter: BoardFilter,
+    pub board_host_filter: Option<String>,
+    pub board_needs_you_only: bool,
+    pub board_show_archived: bool,
     pub tracker_search: String,
     pub tracker_provider_filter: Option<TicketProvider>,
     theme_configured: bool,
@@ -102,9 +212,16 @@ pub struct LoomApp {
 impl Default for LoomApp {
     fn default() -> Self {
         let db_path = dirs_db_path();
-        let store = SqliteStore::open_path(&db_path)
-            .unwrap_or_else(|_| SqliteStore::open_in_memory().expect("in-memory store"));
-        Self::with_store(store)
+        let store = match SqliteStore::open_path(&db_path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("failed to open {}: {e:#}; using in-memory store", db_path.display());
+                SqliteStore::open_in_memory().expect("in-memory store")
+            }
+        };
+        let app = Self::with_store(store);
+        app.start_background_sync();
+        app
     }
 }
 
@@ -118,20 +235,10 @@ impl LoomApp {
         );
         let (manager, event_rx) = SessionManager::new(store.clone());
         let manager = Arc::new(manager);
-        let (status_tx, status_rx) = mpsc::channel(32);
+        let (ui_tx, ui_rx) = mpsc::channel(64);
 
-        let mut hosts = vec![local_host()];
-        if let Some(home) = std::env::var_os("HOME") {
-            let ssh_cfg = PathBuf::from(&home).join(".ssh/config");
-            hosts.extend(discover_ssh_hosts(ssh_cfg));
-        }
-        for h in &hosts {
-            let _ = store.upsert_host(h);
-        }
-
-        if store.list_tickets().map(|t| t.is_empty()).unwrap_or(true) {
-            seed_initial_workspace(&store);
-        }
+        let _ = store.upsert_host(&local_host());
+        let hosts = store.list_hosts().unwrap_or_else(|_| vec![local_host()]);
 
         let cfg_path = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".config/loom/trackers.json"))
@@ -139,49 +246,157 @@ impl LoomApp {
         let tracker_cfg = TrackerSettings::load(&cfg_path);
 
         let mut app = Self {
-            tab: Tab::Graph,
+            tab: Tab::Board,
             store,
             manager,
             runtime,
             event_rx,
-            status_tx,
-            status_rx,
+            ui_tx,
+            ui_rx,
             hosts,
             rex_status: Arc::new(Mutex::new(HashMap::new())),
             tickets: Vec::new(),
+            units: Vec::new(),
+            unit_links: Vec::new(),
             sessions: Vec::new(),
-            edges: Vec::new(),
             active_messages: Vec::new(),
-            selected_ticket_id: None,
+            open_unit_id: None,
             selected_session_id: None,
-            selected_host_id: "local".into(),
+            graph_selection: GraphSelection::None,
+            graph_link_drag: None,
+            graph_fitted: false,
             tracker_cfg_path: cfg_path,
             graph_pan: egui::Vec2::new(40.0, 32.0),
-            graph_zoom: 1.0,
+            graph_zoom: 0.8,
             composer_text: String::new(),
             status_banner: None,
-            new_session: NewSessionForm::default(),
-            show_hosts_modal: false,
-            show_tracker_settings: false,
+            new_unit: NewUnitForm::default(),
+            add_session: AddSessionForm::default(),
+            link_form: LinkUnitForm::default(),
+            attach_form: AttachTicketForm::default(),
+            archive_form: ArchiveForm::default(),
+            new_host_name: String::new(),
+            new_host_uri: String::new(),
+            new_host_repo_root: String::new(),
+            ssh_host_error: None,
+            pending_remove_host_id: None,
             linear_key_input: tracker_cfg.linear_api_key.unwrap_or_default(),
             huly_url_input: tracker_cfg.huly_url.unwrap_or_default(),
             huly_workspace_input: tracker_cfg.huly_workspace.unwrap_or_default(),
             huly_token_input: tracker_cfg.huly_token.unwrap_or_default(),
-            new_ticket_key: String::new(),
-            new_ticket_title: String::new(),
+            sync_interval_input: tracker_cfg
+                .sync_interval_minutes
+                .map(|m| m.to_string())
+                .unwrap_or_default(),
             pending_delete_session_id: None,
-            chat_search: String::new(),
+            board_search: String::new(),
+            board_filter: BoardFilter::All,
+            board_host_filter: None,
+            board_needs_you_only: false,
+            board_show_archived: false,
             tracker_search: String::new(),
             tracker_provider_filter: None,
             theme_configured: false,
         };
         app.reload();
-        if app.selected_ticket_id.is_none() {
-            app.selected_ticket_id = app.tickets.first().map(|t| t.id.clone());
-            app.reload();
-        }
         app
     }
+
+    // ---- lookups ----
+
+    pub fn unit(&self, id: &str) -> Option<&Unit> {
+        self.units.iter().find(|u| u.id == id)
+    }
+
+    pub fn ticket(&self, id: &str) -> Option<&Ticket> {
+        self.tickets.iter().find(|t| t.id == id)
+    }
+
+    pub fn ticket_for_unit(&self, unit: &Unit) -> Option<&Ticket> {
+        unit.ticket_id.as_deref().and_then(|t| self.ticket(t))
+    }
+
+    pub fn unit_for_ticket(&self, ticket_id: &str) -> Option<&Unit> {
+        self.units
+            .iter()
+            .find(|u| u.ticket_id.as_deref() == Some(ticket_id))
+    }
+
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// Sessions in a unit, oldest first.
+    pub fn unit_sessions(&self, unit_id: &str) -> Vec<Session> {
+        let mut v: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|s| s.unit_id == unit_id)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    pub fn active_units(&self) -> Vec<Unit> {
+        self.units
+            .iter()
+            .filter(|u| u.status == UnitStatus::Active)
+            .cloned()
+            .collect()
+    }
+
+    /// Sessions belonging to active units.
+    pub fn active_sessions(&self) -> Vec<Session> {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                self.unit(&s.unit_id)
+                    .is_some_and(|u| u.status == UnitStatus::Active)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn host(&self, id: &str) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.id == id)
+    }
+
+    pub fn host_label(&self, id: &str) -> String {
+        self.host(id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// "ENG-42 · Title" for ticketed units, otherwise the unit title.
+    pub fn unit_label(&self, unit: &Unit) -> String {
+        match self.ticket_for_unit(unit) {
+            Some(t) => format!("{} · {}", t.external_key, unit.title),
+            None => unit.title.clone(),
+        }
+    }
+
+    /// Active units with a `blocks` link pointing at `unit_id`.
+    pub fn blocked_by(&self, unit_id: &str) -> Vec<Unit> {
+        self.unit_links
+            .iter()
+            .filter(|l| l.kind == UnitLinkKind::Blocks && l.to_unit_id == unit_id)
+            .filter_map(|l| self.unit(&l.from_unit_id))
+            .filter(|u| u.status == UnitStatus::Active)
+            .cloned()
+            .collect()
+    }
+
+    pub fn default_cwd_for_host(&self, host_id: &str) -> Option<String> {
+        if let Some(root) = self.host(host_id).and_then(|h| h.default_repo_root.clone()) {
+            return Some(root);
+        }
+        (self.host(host_id).map(|h| h.kind) == Some(HostKind::Local))
+            .then(|| std::env::var("HOME").ok())
+            .flatten()
+    }
+
+    // ---- event loop ----
 
     pub fn poll_events(&mut self) {
         let mut dirty = false;
@@ -189,8 +404,17 @@ impl LoomApp {
             self.manager.apply_event(&sid, &ev);
             dirty = true;
         }
-        while let Ok(msg) = self.status_rx.try_recv() {
-            self.status_banner = Some(msg);
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            match ev {
+                UiEvent::Banner(msg) => self.status_banner = Some(msg),
+                UiEvent::Reload => {}
+                UiEvent::ArchiveInspected { unit_id, reports } => {
+                    if self.archive_form.unit_id.as_deref() == Some(unit_id.as_str()) {
+                        self.archive_form.inspecting = false;
+                        self.archive_form.reports = reports;
+                    }
+                }
+            }
             dirty = true;
         }
         if dirty {
@@ -201,40 +425,358 @@ impl LoomApp {
     pub fn reload(&mut self) {
         self.hosts = self.store.list_hosts().unwrap_or_default();
         self.tickets = self.store.list_tickets().unwrap_or_default();
-        self.sessions = self
-            .store
-            .list_sessions(self.selected_ticket_id.as_deref())
-            .unwrap_or_default();
-        if let Some(tid) = &self.selected_ticket_id {
-            self.edges = self.store.list_edges_for_ticket(tid).unwrap_or_default();
-        } else {
-            self.edges.clear();
-        }
+        self.units = self.store.list_units(true).unwrap_or_default();
+        self.unit_links = self.store.list_unit_links().unwrap_or_default();
+        self.sessions = self.store.list_sessions(None).unwrap_or_default();
         if let Some(sid) = &self.selected_session_id {
-            self.active_messages = self.store.list_messages(sid).unwrap_or_default();
+            if self.sessions.iter().any(|s| &s.id == sid) {
+                self.active_messages = self.store.list_messages(sid).unwrap_or_default();
+            } else {
+                self.selected_session_id = None;
+                self.active_messages.clear();
+            }
         }
+        if let Some(uid) = &self.open_unit_id
+            && !self.units.iter().any(|u| &u.id == uid) {
+                self.open_unit_id = None;
+            }
     }
+
+    // ---- navigation ----
 
     pub fn select_session(&mut self, sid: &str) {
         self.selected_session_id = Some(sid.to_string());
         self.active_messages = self.store.list_messages(sid).unwrap_or_default();
     }
 
-    pub fn launch_selected_session(&mut self) {
-        let Some(sid) = self.selected_session_id.clone() else {
+    /// Opens a unit's detail view, selecting `session` or keeping the current
+    /// selection if it belongs to this unit.
+    pub fn open_unit(&mut self, unit_id: &str, session: Option<&str>) {
+        self.tab = Tab::Board;
+        self.open_unit_id = Some(unit_id.to_string());
+        let target = session.map(str::to_string).or_else(|| {
+            let keep = self
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.session(sid))
+                .is_some_and(|s| s.unit_id == unit_id);
+            if keep {
+                self.selected_session_id.clone()
+            } else {
+                self.unit_sessions(unit_id).last().map(|s| s.id.clone())
+            }
+        });
+        match target {
+            Some(sid) => self.select_session(&sid),
+            None => {
+                self.selected_session_id = None;
+                self.active_messages.clear();
+            }
+        }
+    }
+
+    // ---- units ----
+
+    pub fn open_new_unit(&mut self, ticket_id: Option<String>) {
+        if let Some(tid) = &ticket_id
+            && let Some(u) = self.unit_for_ticket(tid) {
+                let uid = u.id.clone();
+                self.open_unit(&uid, None);
+                return;
+            }
+        let host_id = "local".to_string();
+        self.new_unit = NewUnitForm {
+            open: true,
+            ticket_query: String::new(),
+            title: ticket_id
+                .as_deref()
+                .and_then(|t| self.ticket(t))
+                .map(|t| t.title.clone())
+                .unwrap_or_default(),
+            ticket_id,
+            cwd: self.default_cwd_for_host(&host_id).unwrap_or_default(),
+            host_id,
+        };
+    }
+
+    pub fn create_unit_from_form(&mut self) {
+        let form = &self.new_unit;
+        if let Some(tid) = &form.ticket_id
+            && let Some(u) = self.unit_for_ticket(tid) {
+                let uid = u.id.clone();
+                self.new_unit.open = false;
+                self.open_unit(&uid, None);
+                return;
+            }
+        let cwd = form.cwd.trim().to_string();
+        if cwd.is_empty() {
+            self.status_banner = Some("Set a working directory for the unit.".into());
+            return;
+        }
+        let title = match form.title.trim() {
+            "" => form
+                .ticket_id
+                .as_deref()
+                .and_then(|t| self.ticket(t))
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "Untitled unit".into()),
+            t => t.to_string(),
+        };
+        let now = Utc::now().timestamp();
+        let unit = Unit {
+            id: format!("u-{}", uuid::Uuid::new_v4()),
+            title,
+            ticket_id: form.ticket_id.clone(),
+            default_host_id: form.host_id.clone(),
+            default_cwd: cwd,
+            status: UnitStatus::Active,
+            created_at: now,
+            updated_at: now,
+        };
+        match self.store.upsert_unit(&unit) {
+            Ok(()) => {
+                self.new_unit.open = false;
+                self.reload();
+                self.open_unit(&unit.id, None);
+                self.open_add_session(&unit.id);
+            }
+            Err(e) => self.status_banner = Some(format!("Could not create unit: {e:#}")),
+        }
+    }
+
+    pub fn attach_ticket(&mut self, unit_id: &str, ticket_id: &str) {
+        let now = Utc::now().timestamp();
+        match self.store.set_unit_ticket(unit_id, Some(ticket_id), now) {
+            Ok(()) => self.attach_form.open = false,
+            Err(e) => self.status_banner = Some(format!("Could not attach ticket: {e:#}")),
+        }
+        self.reload();
+    }
+
+    pub fn detach_ticket(&mut self, unit_id: &str) {
+        let now = Utc::now().timestamp();
+        if let Err(e) = self.store.set_unit_ticket(unit_id, None, now) {
+            self.status_banner = Some(format!("Could not detach ticket: {e:#}"));
+        }
+        self.reload();
+    }
+
+    pub fn unarchive_unit(&mut self, unit_id: &str) {
+        let now = Utc::now().timestamp();
+        let _ = self.store.set_unit_status(unit_id, UnitStatus::Active, now);
+        self.reload();
+    }
+
+    // ---- links ----
+
+    pub fn open_link_form(&mut self, unit_id: &str, target: Option<String>) {
+        let kind = target
+            .as_deref()
+            .and_then(|t| self.existing_link(unit_id, t))
+            .unwrap_or(LinkChoice::Related);
+        self.link_form = LinkUnitForm {
+            open: true,
+            unit_id: unit_id.to_string(),
+            target_id: target,
+            kind,
+        };
+    }
+
+    fn existing_link(&self, unit_id: &str, other: &str) -> Option<LinkChoice> {
+        self.unit_links.iter().find_map(|l| {
+            match (l.from_unit_id == unit_id, l.to_unit_id == unit_id) {
+                (true, false) if l.to_unit_id == other => Some(match l.kind {
+                    UnitLinkKind::Related => LinkChoice::Related,
+                    UnitLinkKind::Blocks => LinkChoice::Blocks,
+                }),
+                (false, true) if l.from_unit_id == other => Some(match l.kind {
+                    UnitLinkKind::Related => LinkChoice::Related,
+                    UnitLinkKind::Blocks => LinkChoice::BlockedBy,
+                }),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn save_link_form(&mut self) {
+        let Some(target) = self.link_form.target_id.clone() else {
             return;
         };
-        let Some(sess) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
+        let this = self.link_form.unit_id.clone();
+        let (from, to, kind) = match self.link_form.kind {
+            LinkChoice::Related => (this, target, UnitLinkKind::Related),
+            LinkChoice::Blocks => (this, target, UnitLinkKind::Blocks),
+            LinkChoice::BlockedBy => (target, this, UnitLinkKind::Blocks),
+        };
+        match self.store.upsert_unit_link(&UnitLink {
+            from_unit_id: from,
+            to_unit_id: to,
+            kind,
+        }) {
+            Ok(()) => self.link_form.open = false,
+            Err(e) => self.status_banner = Some(format!("Could not link units: {e:#}")),
+        }
+        self.reload();
+    }
+
+    pub fn remove_link(&mut self, from: &str, to: &str) {
+        let _ = self.store.remove_unit_link(from, to);
+        self.reload();
+    }
+
+    // ---- sessions ----
+
+    pub fn open_add_session(&mut self, unit_id: &str) {
+        let Some(unit) = self.unit(unit_id).cloned() else {
             return;
         };
-        self.launch_session_obj(sess, None);
+        let prompt = if self.unit_sessions(unit_id).is_empty() {
+            self.ticket_for_unit(&unit).map(ticket_prompt).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let prev = std::mem::take(&mut self.add_session);
+        self.add_session = AddSessionForm {
+            open: true,
+            unit_id: unit.id.clone(),
+            host_id: unit.default_host_id.clone(),
+            cwd: unit.default_cwd.clone(),
+            prompt,
+            // Remember the last harness/model choices between sessions.
+            harness: prev.harness,
+            transport: prev.transport,
+            model: prev.model,
+            auto_launch: prev.auto_launch,
+            ..AddSessionForm::default()
+        };
+        self.probe_worktree_default();
+    }
+
+    /// Changes the add-session host, re-deriving cwd: the unit default when
+    /// returning to the unit's host, else the host's `default_repo_root`.
+    pub fn set_add_session_host(&mut self, host_id: String) {
+        let Some(unit) = self.unit(&self.add_session.unit_id).cloned() else {
+            return;
+        };
+        if host_id == unit.default_host_id {
+            self.add_session.cwd = unit.default_cwd.clone();
+        } else if let Some(root) = self.host(&host_id).and_then(|h| h.default_repo_root.clone()) {
+            self.add_session.cwd = root;
+        }
+        self.add_session.host_id = host_id;
+        self.probe_worktree_default();
+    }
+
+    /// Defaults "isolate in worktree" on when the local cwd is a git repo.
+    /// Remote hosts keep whatever the user chose.
+    pub fn probe_worktree_default(&mut self) {
+        let key = (self.add_session.host_id.clone(), self.add_session.cwd.clone());
+        if self.add_session.worktree_probe.as_ref() == Some(&key) {
+            return;
+        }
+        if self.host(&key.0).map(|h| h.kind) == Some(HostKind::Local) {
+            self.add_session.use_worktree = Path::new(key.1.trim()).join(".git").exists();
+        }
+        self.add_session.worktree_probe = Some(key);
+    }
+
+    pub fn insert_ticket_context(&mut self) {
+        let Some(t) = self
+            .unit(&self.add_session.unit_id)
+            .and_then(|u| self.ticket_for_unit(u))
+            .map(ticket_prompt)
+        else {
+            return;
+        };
+        if self.add_session.prompt.trim().is_empty() {
+            self.add_session.prompt = t;
+        } else {
+            self.add_session.prompt = format!("{t}\n\n{}", self.add_session.prompt);
+        }
+    }
+
+    pub fn create_session_from_form(&mut self) {
+        let Some(unit) = self.unit(&self.add_session.unit_id).cloned() else {
+            self.status_banner = Some("Unit no longer exists.".into());
+            return;
+        };
+        let form = &self.add_session;
+        let cwd = form.cwd.trim().to_string();
+        if cwd.is_empty() {
+            self.status_banner = Some("Set a working directory for the session.".into());
+            return;
+        }
+        let title = match form.title.trim() {
+            "" => format!("{} session", form.harness.as_str()),
+            t => t.to_string(),
+        };
+        let host = self
+            .host(&form.host_id)
+            .cloned()
+            .unwrap_or_else(local_host);
+        let now = Utc::now().timestamp();
+        let sid = format!("s-{}", uuid::Uuid::new_v4());
+
+        let worktree_path = if form.use_worktree {
+            match create_session_worktree(&host, &cwd, &unit, &sid) {
+                Ok(wt) => Some(wt.path),
+                Err(err) => {
+                    self.status_banner = Some(format!("Worktree skipped: {err:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let sess = Session {
+            id: sid.clone(),
+            unit_id: unit.id.clone(),
+            host_id: host.id.clone(),
+            title,
+            harness: form.harness,
+            transport: form.transport,
+            model: form.model.trim().to_string(),
+            mode: "auto".into(),
+            status: SessionStatus::Ready,
+            harness_session_id: None,
+            rex_block_id: None,
+            cwd,
+            worktree_path,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(e) = self.store.upsert_session(&sess) {
+            self.status_banner = Some(format!("Could not create session: {e:#}"));
+            return;
+        }
+        let _ = self.store.upsert_unit(&Unit {
+            updated_at: now,
+            ..unit.clone()
+        });
+        let prompt = Some(form.prompt.trim().to_string()).filter(|p| !p.is_empty());
+        let auto_launch = form.auto_launch;
+        self.add_session.open = false;
+        self.add_session.title.clear();
+        self.add_session.prompt.clear();
+        self.reload();
+        self.open_unit(&unit.id, Some(&sid));
+        if auto_launch {
+            self.launch_session_obj(sess, prompt);
+        } else if let Some(p) = prompt {
+            self.composer_text = p;
+        }
+    }
+
+    pub fn launch_session(&mut self, sid: &str) {
+        if let Some(sess) = self.session(sid).cloned() {
+            self.launch_session_obj(sess, None);
+        }
     }
 
     pub fn launch_session_obj(&mut self, sess: Session, prompt: Option<String>) {
         let host = self
-            .hosts
-            .iter()
-            .find(|h| h.id == sess.host_id)
+            .host(&sess.host_id)
             .cloned()
             .unwrap_or_else(local_host);
         let mgr = self.manager.clone();
@@ -260,15 +802,14 @@ impl LoomApp {
         self.reload();
     }
 
-    pub fn stop_selected_session(&mut self) {
-        let Some(sid) = self.selected_session_id.clone() else {
-            return;
-        };
+    pub fn stop_session(&mut self, sid: &str) {
         let mgr = self.manager.clone();
+        let sid = sid.to_string();
+        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             mgr.stop_session(&sid).await;
+            let _ = tx.send(UiEvent::Reload).await;
         });
-        self.reload();
     }
 
     pub fn send_composer_message(&mut self) {
@@ -281,12 +822,10 @@ impl LoomApp {
         };
         self.composer_text.clear();
         let is_pty = self
-            .sessions
-            .iter()
-            .find(|s| s.id == sid)
-            .map(|s| s.transport == TransportKind::RexPty)
-            .unwrap_or(false);
+            .session(&sid)
+            .is_some_and(|s| s.transport == TransportKind::RexPty);
         let mgr = self.manager.clone();
+        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             if is_pty {
                 let mut bytes = msg.into_bytes();
@@ -295,151 +834,18 @@ impl LoomApp {
             } else {
                 let _ = mgr.send_message(&sid, msg).await;
             }
+            let _ = tx.send(UiEvent::Reload).await;
         });
-        self.reload();
     }
 
-    pub fn respond_permission(&mut self, request_id: String, allow: bool) {
-        let Some(sid) = self.selected_session_id.clone() else {
-            return;
-        };
+    pub fn respond_permission(&mut self, sid: &str, request_id: String, allow: bool) {
         let mgr = self.manager.clone();
+        let sid = sid.to_string();
+        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let _ = mgr.respond_permission(&sid, request_id, allow, false).await;
+            let _ = tx.send(UiEvent::Reload).await;
         });
-        self.reload();
-    }
-
-    pub fn create_session_from_form(&mut self) {
-        let Some(ticket_id) = self.selected_ticket_id.clone() else {
-            self.status_banner = Some("Select or create a ticket first.".into());
-            return;
-        };
-        let title = if self.new_session.title.trim().is_empty() {
-            format!("{} session", self.new_session.harness.as_str())
-        } else {
-            self.new_session.title.trim().to_string()
-        };
-        let now = Utc::now().timestamp();
-        let sid = format!("s-{}", uuid::Uuid::new_v4());
-        let has_parent = self.new_session.parent_id.is_some();
-        let status = if has_parent && self.new_session.edge_type == EdgeType::Dependency {
-            SessionStatus::WaitingOnSibling
-        } else {
-            SessionStatus::Ready
-        };
-
-        let host = self
-            .hosts
-            .iter()
-            .find(|h| h.id == self.selected_host_id)
-            .cloned()
-            .unwrap_or_else(local_host);
-        let cwd = self.new_session.cwd.trim().to_string();
-        let worktree_path = if self.new_session.use_worktree {
-            match create_session_worktree(&host, &cwd, &sid) {
-                Ok(wt) => Some(wt),
-                Err(err) => {
-                    self.status_banner = Some(format!("Worktree skipped: {err}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let sess = Session {
-            id: sid.clone(),
-            ticket_id,
-            host_id: self.selected_host_id.clone(),
-            node_role: self.new_session.role,
-            title,
-            harness: self.new_session.harness,
-            transport: self.new_session.transport,
-            model: self.new_session.model.trim().to_string(),
-            mode: "auto".into(),
-            status,
-            harness_session_id: None,
-            rex_block_id: None,
-            cwd,
-            worktree_path,
-            created_at: now,
-            updated_at: now,
-        };
-        let _ = self.store.upsert_session(&sess);
-        if let Some(pid) = &self.new_session.parent_id {
-            let _ = self.store.add_edge(&SessionEdge {
-                parent_id: pid.clone(),
-                child_id: sid.clone(),
-                edge_type: self.new_session.edge_type,
-            });
-        }
-        let prompt = (!self.new_session.prompt.trim().is_empty())
-            .then(|| self.new_session.prompt.trim().to_string());
-        let auto_launch = self.new_session.auto_launch && status == SessionStatus::Ready;
-        self.new_session.open = false;
-        self.new_session.title.clear();
-        self.new_session.prompt.clear();
-        self.select_session(&sid);
-        self.reload();
-
-        if auto_launch {
-            self.launch_session_obj(sess, prompt);
-            self.tab = Tab::Chats;
-        }
-    }
-
-    pub fn create_local_ticket(&mut self) {
-        let title = self.new_ticket_title.trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        let key = if self.new_ticket_key.trim().is_empty() {
-            format!("LOCAL-{}", self.tickets.len() + 1)
-        } else {
-            self.new_ticket_key.trim().to_string()
-        };
-        let id = format!("local-{}", uuid::Uuid::new_v4());
-        let t = Ticket {
-            id: id.clone(),
-            provider: TicketProvider::Local,
-            external_id: None,
-            external_key: key,
-            title,
-            description: String::new(),
-            status: "Todo".into(),
-            url: None,
-            default_host_id: Some(self.selected_host_id.clone()),
-            workspace_path: Some("/home/tim/Projects".into()),
-            updated_at: Utc::now().timestamp(),
-        };
-        let _ = self.store.upsert_ticket(&t);
-        self.new_ticket_key.clear();
-        self.new_ticket_title.clear();
-        self.selected_ticket_id = Some(id);
-        self.reload();
-    }
-
-    pub fn save_tracker_settings(&mut self) {
-        let cfg = TrackerSettings {
-            linear_api_key: (!self.linear_key_input.trim().is_empty())
-                .then(|| self.linear_key_input.trim().to_string()),
-            huly_url: (!self.huly_url_input.trim().is_empty())
-                .then(|| self.huly_url_input.trim().to_string()),
-            huly_workspace: (!self.huly_workspace_input.trim().is_empty())
-                .then(|| self.huly_workspace_input.trim().to_string()),
-            huly_token: (!self.huly_token_input.trim().is_empty())
-                .then(|| self.huly_token_input.trim().to_string()),
-        };
-        match cfg.save(&self.tracker_cfg_path) {
-            Ok(()) => {
-                self.status_banner = Some("Saved tracker settings.".into());
-                self.show_tracker_settings = false;
-            }
-            Err(e) => {
-                self.status_banner = Some(format!("Failed to save settings: {e}"));
-            }
-        }
     }
 
     pub fn send_pty_raw(&mut self, bytes: Vec<u8>) {
@@ -456,56 +862,322 @@ impl LoomApp {
         let _ = self.store.delete_session(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
+            self.active_messages.clear();
+        }
+        if self.graph_selection == GraphSelection::Session(sid.to_string()) {
+            self.graph_selection = GraphSelection::None;
         }
         self.reload();
     }
 
+    // ---- tracker ----
+
     pub fn post_summary_to_tracker(&mut self, sid: &str) {
-        let Some(sess) = self.sessions.iter().find(|s| s.id == sid).cloned() else {
+        let Some(sess) = self.session(sid).cloned() else {
             return;
         };
-        let Some(ticket) = self.tickets.iter().find(|t| t.id == sess.ticket_id).cloned() else {
+        let Some(ticket) = self
+            .unit(&sess.unit_id)
+            .and_then(|u| self.ticket_for_unit(u))
+            .cloned()
+        else {
+            self.status_banner = Some("This unit has no ticket to post to.".into());
             return;
         };
-        let msgs = self.store.list_messages(sid).unwrap_or_default();
-        let last_agent = msgs
-            .iter()
-            .rev()
-            .find(|m| m.role == MessageRole::Assistant)
-            .and_then(|m| {
-                serde_json::from_str::<serde_json::Value>(&m.content_json)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-            })
-            .unwrap_or_else(|| format!("Session '{}' finished on {}.", sess.title, sess.harness.as_str()));
-        let body = format!("**Loom Session ({} · {})**\n\n{}", sess.title, sess.harness.as_str(), last_agent);
+        let body = format!(
+            "**Loom Session ({} · {})**\n\n{}",
+            sess.title,
+            sess.harness.as_str(),
+            last_assistant_text(&self.store, sid).unwrap_or_else(|| format!(
+                "Session '{}' finished on {}.",
+                sess.title,
+                sess.harness.as_str()
+            ))
+        );
+        self.post_comment(ticket, body);
+    }
+
+    fn post_comment(&self, ticket: Ticket, body: String) {
         let store = self.store.clone();
         let cfg = TrackerSettings::load(&self.tracker_cfg_path);
-        let tx = self.status_tx.clone();
+        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let svc = TrackerSyncService::from_settings(store, &cfg);
             let msg = match svc.post_comment(&ticket, &body).await {
                 Ok(()) => format!("Posted summary to {}.", ticket.external_key),
-                Err(e) => format!("Failed to post comment: {e}"),
+                Err(e) => format!("Failed to post comment: {e:#}"),
             };
-            let _ = tx.send(msg).await;
+            let _ = tx.send(UiEvent::Banner(msg)).await;
         });
     }
 
     pub fn trigger_tracker_sync(&mut self) {
         let store = self.store.clone();
         let cfg = TrackerSettings::load(&self.tracker_cfg_path);
-        let tx = self.status_tx.clone();
-        self.status_banner = Some("Syncing Linear & Huly...".into());
+        let tx = self.ui_tx.clone();
+        self.status_banner = Some("Syncing Linear & Huly…".into());
         self.runtime.spawn(async move {
             let svc = TrackerSyncService::from_settings(store, &cfg);
-            let msg = match svc.sync_all().await {
-                Ok(n) => format!("Synced {n} tickets from Linear & Huly."),
-                Err(e) => format!("Tracker sync failed: {e}"),
+            let msg = if !svc.is_configured() {
+                "No tracker configured. Add credentials under Tracker > Settings.".to_string()
+            } else {
+                match svc.sync_all().await {
+                    Ok(n) => format!("Synced {n} tickets from Linear & Huly."),
+                    Err(e) => format!("Tracker sync failed: {e:#}"),
+                }
             };
-            let _ = tx.send(msg).await;
+            let _ = tx.send(UiEvent::Banner(msg)).await;
         });
     }
+
+    /// Syncs tickets on startup and then on the configured interval. Settings
+    /// are re-read every cycle so changes apply without a restart.
+    pub fn start_background_sync(&self) {
+        let store = self.store.clone();
+        let path = self.tracker_cfg_path.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            loop {
+                let cfg = TrackerSettings::load(&path);
+                let interval = cfg.sync_interval();
+                let svc = TrackerSyncService::from_settings(store.clone(), &cfg);
+                if interval.is_some() && svc.is_configured() {
+                    let ev = match svc.sync_all().await {
+                        Ok(_) => UiEvent::Reload,
+                        Err(e) => UiEvent::Banner(format!("Background tracker sync failed: {e:#}")),
+                    };
+                    let _ = tx.send(ev).await;
+                }
+                tokio::time::sleep(interval.unwrap_or(Duration::from_secs(60))).await;
+            }
+        });
+    }
+
+    pub fn save_tracker_settings(&mut self) {
+        let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let interval = match self.sync_interval_input.trim() {
+            "" => None,
+            s => match s.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    self.status_banner = Some("Sync interval must be a whole number of minutes.".into());
+                    return;
+                }
+            },
+        };
+        let cfg = TrackerSettings {
+            linear_api_key: opt(&self.linear_key_input),
+            huly_url: opt(&self.huly_url_input),
+            huly_workspace: opt(&self.huly_workspace_input),
+            huly_token: opt(&self.huly_token_input),
+            sync_interval_minutes: interval,
+        };
+        match cfg.save(&self.tracker_cfg_path) {
+            Ok(()) => {
+                self.status_banner = Some("Saved tracker settings.".into());
+            }
+            Err(e) => self.status_banner = Some(format!("Failed to save settings: {e:#}")),
+        }
+    }
+
+    pub fn add_ssh_host(&mut self) {
+        let name = self.new_host_name.trim().to_string();
+        let raw_uri = self.new_host_uri.trim().to_string();
+        if name.is_empty() {
+            self.ssh_host_error = Some("Please enter a host name or alias.".into());
+            return;
+        }
+        if raw_uri.is_empty() {
+            self.ssh_host_error = Some("Please enter an SSH target (e.g. user@host).".into());
+            return;
+        }
+        let uri = if raw_uri.starts_with("ssh://") {
+            raw_uri
+        } else {
+            format!("ssh://{raw_uri}")
+        };
+        let repo_root = self.new_host_repo_root.trim();
+        let host = Host {
+            id: format!("ssh:{name}"),
+            name: name.clone(),
+            kind: HostKind::Ssh,
+            ssh_uri: Some(uri),
+            rex_enabled: true,
+            default_repo_root: (!repo_root.is_empty()).then(|| repo_root.to_string()),
+        };
+        if let Err(e) = self.store.upsert_host(&host) {
+            self.ssh_host_error = Some(format!("Failed to save host: {e:#}"));
+            return;
+        }
+        self.ssh_host_error = None;
+        self.new_host_name.clear();
+        self.new_host_uri.clear();
+        self.new_host_repo_root.clear();
+        self.reload();
+        self.check_rex_hosts();
+        self.status_banner = Some(format!("Added SSH host '{name}'."));
+    }
+
+    pub fn remove_ssh_host(&mut self, host_id: &str) {
+        if let Err(e) = self.store.delete_host(host_id) {
+            self.status_banner = Some(format!("Failed to remove host: {e:#}"));
+            return;
+        }
+        self.pending_remove_host_id = None;
+        self.reload();
+        self.status_banner = Some("Removed SSH host.".into());
+    }
+
+    // ---- archive ----
+
+    /// Opens the archive dialog and inspects each session worktree in the
+    /// background for uncommitted or unpushed work.
+    pub fn open_archive(&mut self, unit_id: &str) {
+        let Some(unit) = self.unit(unit_id).cloned() else {
+            return;
+        };
+        let has_ticket = unit.ticket_id.is_some();
+        let targets: Vec<(Session, Host)> = self
+            .unit_sessions(unit_id)
+            .into_iter()
+            .filter(|s| s.worktree_path.is_some())
+            .map(|s| {
+                let host = self.host(&s.host_id).cloned().unwrap_or_else(local_host);
+                (s, host)
+            })
+            .collect();
+        self.archive_form = ArchiveForm {
+            unit_id: Some(unit_id.to_string()),
+            inspecting: !targets.is_empty(),
+            reports: Vec::new(),
+            post_summary: has_ticket,
+            remove_worktrees: true,
+            force: false,
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let tx = self.ui_tx.clone();
+        let uid = unit_id.to_string();
+        self.runtime.spawn(async move {
+            let reports = tokio::task::spawn_blocking(move || {
+                targets
+                    .into_iter()
+                    .map(|(s, host)| {
+                        let wt = s.worktree_path.clone().unwrap_or_default();
+                        WorktreeReport {
+                            state: inspect_session_worktree(&host, &wt).map_err(|e| format!("{e:#}")),
+                            session_id: s.id,
+                            session_title: s.title,
+                            repo_cwd: s.cwd,
+                            host,
+                        }
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx
+                .send(UiEvent::ArchiveInspected {
+                    unit_id: uid,
+                    reports,
+                })
+                .await;
+        });
+    }
+
+    pub fn confirm_archive(&mut self) {
+        let form = std::mem::take(&mut self.archive_form);
+        let Some(unit_id) = form.unit_id else {
+            return;
+        };
+        let Some(unit) = self.unit(&unit_id).cloned() else {
+            return;
+        };
+
+        for s in self.unit_sessions(&unit_id) {
+            if matches!(s.status, SessionStatus::Working | SessionStatus::NeedsYou) {
+                self.stop_session(&s.id);
+            }
+        }
+
+        if form.post_summary
+            && let Some(ticket) = self.ticket_for_unit(&unit).cloned() {
+                let body = self.unit_summary(&unit);
+                self.post_comment(ticket, body);
+            }
+
+        let to_remove: Vec<WorktreeReport> = if form.remove_worktrees {
+            form.reports
+                .into_iter()
+                .filter(|r| r.state.is_ok() && (form.force || r.is_safe()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let now = Utc::now().timestamp();
+        let _ = self.store.set_unit_status(&unit_id, UnitStatus::Archived, now);
+        if self.open_unit_id.as_deref() == Some(unit_id.as_str()) {
+            self.open_unit_id = None;
+        }
+        self.reload();
+
+        let title = unit.title.clone();
+        if to_remove.is_empty() {
+            self.status_banner = Some(format!("Archived \"{title}\"."));
+            return;
+        }
+        let store = self.store.clone();
+        let tx = self.ui_tx.clone();
+        let force = form.force;
+        self.runtime.spawn(async move {
+            let msg = tokio::task::spawn_blocking(move || {
+                let mut removed = 0;
+                let mut problems = Vec::new();
+                for r in to_remove {
+                    let Ok(state) = &r.state else { continue };
+                    match remove_session_worktree(&r.host, &r.repo_cwd, state, force) {
+                        Ok(outcome) => {
+                            removed += 1;
+                            if let Some(b) = outcome.branch_kept {
+                                problems.push(format!("kept unmerged branch {b}"));
+                            }
+                            if let Ok(Some(mut s)) = store.get_session(&r.session_id) {
+                                s.worktree_path = None;
+                                let _ = store.upsert_session(&s);
+                            }
+                        }
+                        Err(e) => problems.push(format!("{}: {e:#}", r.session_title)),
+                    }
+                }
+                let mut msg = format!("Archived \"{title}\", removed {removed} worktree(s).");
+                if !problems.is_empty() {
+                    msg.push_str(&format!(" Issues: {}", problems.join("; ")));
+                }
+                msg
+            })
+            .await
+            .unwrap_or_else(|e| format!("Worktree cleanup panicked: {e}"));
+            let _ = tx.send(UiEvent::Banner(msg)).await;
+        });
+    }
+
+    fn unit_summary(&self, unit: &Unit) -> String {
+        let mut body = format!("**Loom Unit: {}**\n", unit.title);
+        for s in self.unit_sessions(&unit.id) {
+            body.push_str(&format!(
+                "\n### {} ({} · {})\n\n{}\n",
+                s.title,
+                s.harness.as_str(),
+                s.status.display_label(),
+                last_assistant_text(&self.store, &s.id).unwrap_or_else(|| "_No agent output._".into())
+            ));
+        }
+        body
+    }
+
+    // ---- hosts ----
 
     pub fn check_rex_hosts(&mut self) {
         let hosts = self.hosts.clone();
@@ -529,6 +1201,31 @@ impl LoomApp {
     }
 }
 
+pub fn ticket_prompt(t: &Ticket) -> String {
+    let mut s = format!("{}: {}", t.external_key, t.title);
+    if let Some(url) = &t.url {
+        s.push_str(&format!("\n{url}"));
+    }
+    if !t.description.trim().is_empty() {
+        s.push_str(&format!("\n\n{}", t.description.trim()));
+    }
+    s
+}
+
+fn last_assistant_text(store: &SqliteStore, sid: &str) -> Option<String> {
+    store
+        .list_messages(sid)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::Assistant)
+        .and_then(|m| {
+            serde_json::from_str::<serde_json::Value>(&m.content_json)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        })
+}
+
 impl eframe::App for LoomApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_configured {
@@ -538,20 +1235,21 @@ impl eframe::App for LoomApp {
         self.poll_events();
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
-            self.new_session.open = true;
+            self.open_new_unit(None);
         }
 
         let p = palette();
-        egui::TopBottomPanel::top("loom_topbar")
-            .exact_height(52.0)
+        egui::SidePanel::left("loom_sidebar")
+            .exact_width(248.0)
+            .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
-                topbar::render_topbar(self, ui, &p);
+                sidebar::render_sidebar(self, ui, &p);
             });
 
         if let Some(banner) = self.status_banner.clone() {
@@ -568,10 +1266,13 @@ impl eframe::App for LoomApp {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
-                        ui.label(
-                            egui::RichText::new(banner)
-                                .size(12.0)
-                                .color(p.text_secondary),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(banner)
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
@@ -584,257 +1285,21 @@ impl eframe::App for LoomApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.bg))
-            .show(ctx, |ui| match self.tab {
-                Tab::Next => next::render_next(self, ui, &p),
-                Tab::Chats => chats::render_chats(self, ui, &p),
-                Tab::Graph => graph::render_graph(self, ui, &p),
-                Tab::Tracker => tracker::render_tracker(self, ui, &p),
-            });
+            .show(ctx, |ui| render_tab(self, ui, &p));
 
-        render_new_session_modal(self, ctx, &p);
-        render_hosts_modal(self, ctx, &p);
-        render_delete_confirm_modal(self, ctx, &p);
+        modals::render_modals(self, ctx, &p);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 
-fn render_new_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    if !app.new_session.open {
-        return;
-    }
-    let mut open = app.new_session.open;
-    egui::Window::new("New Agent Session")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(460.0)
-        .show(ctx, |ui| {
-            egui::Grid::new("new_sess_grid")
-                .num_columns(2)
-                .spacing([14.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Title").color(p.text_secondary));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.new_session.title)
-                            .hint_text("e.g. Implement auth middleware")
-                            .desired_width(300.0),
-                    );
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Harness").color(p.text_secondary));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::Claude, "claude");
-                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::OpenCode, "opencode");
-                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::Agy, "agy");
-                    });
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Transport").color(p.text_secondary));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.new_session.transport, TransportKind::Structured, "Structured Chat");
-                        ui.selectable_value(&mut app.new_session.transport, TransportKind::RexPty, "Rex PTY (SSH-safe)");
-                    });
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Role").color(p.text_secondary));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.new_session.role, NodeRole::Head, "HEAD");
-                        ui.selectable_value(&mut app.new_session.role, NodeRole::Thread, "THREAD");
-                        ui.selectable_value(&mut app.new_session.role, NodeRole::Waiting, "WAITING");
-                    });
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Model").color(p.text_secondary));
-                    ui.add(egui::TextEdit::singleline(&mut app.new_session.model).desired_width(300.0));
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Directory (cwd)").color(p.text_secondary));
-                    ui.add(egui::TextEdit::singleline(&mut app.new_session.cwd).desired_width(300.0));
-                    ui.end_row();
-
-                    ui.label(egui::RichText::new("Parent / Blocker").color(p.text_secondary));
-                    let parent_lbl = app
-                        .new_session
-                        .parent_id
-                        .as_ref()
-                        .and_then(|pid| app.sessions.iter().find(|s| &s.id == pid))
-                        .map(|s| s.title.clone())
-                        .unwrap_or_else(|| "None (root)".into());
-                    egui::ComboBox::from_id_salt("new_sess_parent")
-                        .selected_text(parent_lbl)
-                        .width(300.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut app.new_session.parent_id, None, "None (root)");
-                            for s in &app.sessions {
-                                ui.selectable_value(&mut app.new_session.parent_id, Some(s.id.clone()), &s.title);
-                            }
-                        });
-                    ui.end_row();
-
-                    if app.new_session.parent_id.is_some() {
-                        ui.label(egui::RichText::new("Edge Type").color(p.text_secondary));
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Tree, "Tree");
-                            ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Dependency, "Blocks (Dependency)");
-                        });
-                        ui.end_row();
-                    }
-
-                    ui.label(egui::RichText::new("Initial Prompt").color(p.text_secondary));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut app.new_session.prompt)
-                            .hint_text("Optional instructions for the agent…")
-                            .desired_rows(3)
-                            .desired_width(300.0),
-                    );
-                    ui.end_row();
-                });
-            ui.add_space(6.0);
-            ui.checkbox(&mut app.new_session.use_worktree, "Isolate in git worktree");
-            ui.checkbox(&mut app.new_session.auto_launch, "Launch immediately if Ready");
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_button(ui, "Create Session", p).clicked() {
-                        app.create_session_from_form();
-                    }
-                    if secondary_button(ui, "Cancel", p).clicked() {
-                        app.new_session.open = false;
-                    }
-                });
-            });
-        });
-    if !open {
-        app.new_session.open = false;
-    }
-}
-
-fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    if !app.show_hosts_modal {
-        return;
-    }
-    let mut open = app.show_hosts_modal;
-    let hosts = app.hosts.clone();
-    let rex_map = app.rex_status.lock().expect("rex map").clone();
-    let mut install_target: Option<Host> = None;
-    let mut refresh = false;
-
-    egui::Window::new("Hosts & Rex Servers")
-        .open(&mut open)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(500.0)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Discovered from ~/.ssh/config")
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if secondary_button(ui, "Check Rex Availability", p).clicked() {
-                        refresh = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            for h in hosts {
-                egui::Frame::NONE
-                    .fill(p.card)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let uri = h.ssh_uri.as_deref().unwrap_or("local");
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&h.name).strong().color(p.text));
-                                ui.label(egui::RichText::new(uri).size(11.5).color(p.text_muted));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if h.ssh_uri.is_some()
-                                    && secondary_button(ui, "Install Rex", p).clicked()
-                                {
-                                    install_target = Some(h.clone());
-                                }
-                                match rex_map.get(&h.id) {
-                                    Some(true) => {
-                                        pill_badge(ui, "rex ready", p.finished, p.finished_soft)
-                                    }
-                                    Some(false) => {
-                                        pill_badge(ui, "rex missing", p.needs_you, p.needs_you_soft)
-                                    }
-                                    None => pill_badge(
-                                        ui,
-                                        "unchecked",
-                                        p.text_muted,
-                                        p.elevated,
-                                    ),
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(6.0);
-            }
-        });
-    app.show_hosts_modal = open;
-    if refresh {
-        app.check_rex_hosts();
-    }
-    if let Some(h) = install_target {
-        app.install_rex_on_host(h);
-    }
-}
-
-fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    let Some(sid) = app.pending_delete_session_id.clone() else {
-        return;
-    };
-    let title = app
-        .sessions
-        .iter()
-        .find(|s| s.id == sid)
-        .map(|s| s.title.clone())
-        .unwrap_or_else(|| "this session".into());
-
-    let mut open = true;
-    egui::Window::new("Delete Session?")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(360.0)
-        .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Are you sure you want to delete \"{title}\"? This removes the node and its edges from the graph."
-                ))
-                .size(13.0)
-                .color(p.text_secondary),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if danger_button(ui, "Delete Session", p).clicked() {
-                        app.delete_session(&sid);
-                        app.pending_delete_session_id = None;
-                    }
-                    if secondary_button(ui, "Cancel", p).clicked() {
-                        app.pending_delete_session_id = None;
-                    }
-                });
-            });
-        });
-    if !open {
-        app.pending_delete_session_id = None;
+pub fn render_tab(app: &mut LoomApp, ui: &mut egui::Ui, p: &crate::theme::Palette) {
+    match app.tab {
+        Tab::Board => board::render_board(app, ui, p),
+        Tab::Inbox => next::render_next(app, ui, p),
+        Tab::Graph => graph::render_graph(app, ui, p),
+        Tab::Tracker => tracker::render_tracker(app, ui, p),
+        Tab::Settings => settings::render_settings(app, ui, p),
     }
 }
 
@@ -844,120 +1309,117 @@ fn dirs_db_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/loom.db"))
 }
 
-fn seed_initial_workspace(store: &SqliteStore) {
-    let now = Utc::now().timestamp();
-    let t_linear = Ticket {
-        id: "ticket-eng-42".into(),
-        provider: TicketProvider::Linear,
-        external_id: Some("lin-42".into()),
-        external_key: "ENG-42".into(),
-        title: "Hot reloading, hot swapping, and breakpoints for CLI".into(),
-        description: "Sample Linear ticket with multi-session DAG".into(),
-        status: "In Progress".into(),
-        url: None,
-        default_host_id: Some("local".into()),
-        workspace_path: Some("/home/tim/Projects".into()),
-        updated_at: now,
-    };
-    let t_huly = Ticket {
-        id: "ticket-huly-7".into(),
-        provider: TicketProvider::Huly,
-        external_id: Some("huly-7".into()),
-        external_key: "HULY-7".into(),
-        title: "Rex SSH session persistence & OSC 7501".into(),
-        description: "Self-hosted Huly ticket".into(),
-        status: "Todo".into(),
-        url: None,
-        default_host_id: Some("local".into()),
-        workspace_path: Some("/home/tim/Projects".into()),
-        updated_at: now - 10,
-    };
-    let _ = store.upsert_ticket(&t_linear);
-    let _ = store.upsert_ticket(&t_huly);
-
-    let mk = |id: &str,
-              role: NodeRole,
-              title: &str,
-              harness: HarnessKind,
-              transport: TransportKind,
-              model: &str,
-              mode: &str,
-              status: SessionStatus| Session {
-        id: id.into(),
-        ticket_id: t_linear.id.clone(),
-        host_id: "local".into(),
-        node_role: role,
-        title: title.into(),
-        harness,
-        transport,
-        model: model.into(),
-        mode: mode.into(),
-        status,
-        harness_session_id: None,
-        rex_block_id: None,
-        cwd: "/home/tim/Projects".into(),
-        worktree_path: None,
-        created_at: now,
-        updated_at: now,
-    };
-
-    let nodes = [
-        mk("s-head", NodeRole::Head, "Hot reloading & breakpoints architecture", HarnessKind::Agy, TransportKind::Structured, "gemini-4-neon", "discuss", SessionStatus::Working),
-        mk("s-t1", NodeRole::Thread, "Live hot-swapping semantics", HarnessKind::Agy, TransportKind::Structured, "gemini-4-neon", "discuss", SessionStatus::Working),
-        mk("s-t2", NodeRole::Thread, "CLI hot-reload loop & UX", HarnessKind::Claude, TransportKind::Structured, "sonnet-4", "plan", SessionStatus::Working),
-        mk("s-r1", NodeRole::Thread, "Mid-function resume after enclosing edit", HarnessKind::Agy, TransportKind::Structured, "gemini-4-neon", "discuss", SessionStatus::Ready),
-        mk("s-w1", NodeRole::Waiting, "Commit-driven auto-resume vs manual", HarnessKind::OpenCode, TransportKind::RexPty, "gpt-5", "auto", SessionStatus::WaitingOnSibling),
-        mk("s-w2", NodeRole::Waiting, "Primary CLI live-dev frontend & protocol", HarnessKind::OpenCode, TransportKind::RexPty, "gpt-5", "auto", SessionStatus::WaitingOnSibling),
-        mk("s-n1", NodeRole::Thread, "Hot-swapping healthy functions by Id", HarnessKind::Claude, TransportKind::Structured, "opus-4", "auto", SessionStatus::NeedsYou),
-        mk("s-n2", NodeRole::Thread, "Pinned CLI command vs runs-style sequence", HarnessKind::Agy, TransportKind::Structured, "gemini-4-neon", "discuss", SessionStatus::NeedsYou),
-    ];
-    for n in &nodes {
-        let _ = store.upsert_session(n);
-    }
-
-    let edges = [
-        ("s-head", "s-t1", EdgeType::Tree),
-        ("s-head", "s-t2", EdgeType::Tree),
-        ("s-t1", "s-r1", EdgeType::Tree),
-        ("s-t1", "s-w1", EdgeType::Tree),
-        ("s-t2", "s-w2", EdgeType::Tree),
-        ("s-w1", "s-n1", EdgeType::Dependency),
-        ("s-w2", "s-n2", EdgeType::Dependency),
-    ];
-    for (p, c, et) in edges {
-        let _ = store.add_edge(&SessionEdge {
-            parent_id: p.into(),
-            child_id: c.into(),
-            edge_type: et,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_all_tabs_headlessly_in_egui() {
+    fn app_with_data() -> LoomApp {
         let store = SqliteStore::open_in_memory().unwrap();
-        let mut app = LoomApp::with_store(store);
+        store
+            .upsert_ticket(&Ticket {
+                id: "linear:1".into(),
+                provider: TicketProvider::Linear,
+                external_id: Some("1".into()),
+                external_key: "ENG-1".into(),
+                title: "Linear work".into(),
+                description: "Details".into(),
+                status: "Todo".into(),
+                url: None,
+                updated_at: 1,
+            })
+            .unwrap();
+        LoomApp::with_store(store)
+    }
+
+    fn render_all(app: &mut LoomApp) {
         let ctx = egui::Context::default();
         configure_theme(&ctx);
-
-        for tab in [Tab::Graph, Tab::Next, Tab::Chats, Tab::Tracker] {
+        for tab in [Tab::Board, Tab::Inbox, Tab::Graph, Tab::Tracker, Tab::Settings] {
             app.tab = tab;
-            let raw = egui::RawInput::default();
-            let _ = ctx.run(raw, |ctx| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 let p = palette();
-                egui::TopBottomPanel::top("t").show(ctx, |ui| topbar::render_topbar(&mut app, ui, &p));
-                egui::CentralPanel::default().show(ctx, |ui| match app.tab {
-                    Tab::Next => next::render_next(&mut app, ui, &p),
-                    Tab::Chats => chats::render_chats(&mut app, ui, &p),
-                    Tab::Graph => graph::render_graph(&mut app, ui, &p),
-                    Tab::Tracker => tracker::render_tracker(&mut app, ui, &p),
-                });
+                egui::SidePanel::left("s")
+                    .exact_width(248.0)
+                    .show(ctx, |ui| sidebar::render_sidebar(app, ui, &p));
+                egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
+                modals::render_modals(app, ctx, &p);
             });
         }
-        assert_eq!(app.sessions.len(), 8);
+    }
+
+    #[test]
+    fn manual_ssh_host_add_and_remove() {
+        let mut app = app_with_data();
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.hosts[0].id, "local");
+
+        app.new_host_name = "devbox".into();
+        app.add_ssh_host();
+        assert!(app.ssh_host_error.is_some());
+        assert_eq!(app.new_host_name, "devbox");
+
+        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_ssh_host();
+        assert!(app.ssh_host_error.is_none());
+        assert!(app.new_host_name.is_empty());
+        assert_eq!(app.hosts.len(), 2);
+
+        app.remove_ssh_host("ssh:devbox");
+        assert_eq!(app.hosts.len(), 1);
+    }
+
+    #[test]
+    fn unit_workflow_end_to_end() {
+        let mut app = app_with_data();
+        render_all(&mut app);
+
+        // New ticketed unit; the add-session form opens prefilled.
+        app.open_new_unit(Some("linear:1".into()));
+        assert_eq!(app.new_unit.title, "Linear work");
+        app.new_unit.cwd = "/tmp".into();
+        app.create_unit_from_form();
+        let uid = app.open_unit_id.clone().expect("unit opened");
+        assert!(app.add_session.open);
+        assert!(app.add_session.prompt.starts_with("ENG-1: Linear work"));
+
+        app.add_session.auto_launch = false;
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+        assert_eq!(app.unit_sessions(&uid).len(), 1);
+        assert!(app.selected_session_id.is_some());
+
+        // Starting a unit for the same ticket reopens it instead.
+        app.open_unit_id = None;
+        app.open_new_unit(Some("linear:1".into()));
+        assert!(!app.new_unit.open);
+        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+
+        // One-off unit blocked by the ticketed one.
+        app.open_new_unit(None);
+        app.new_unit.title = "Scratch".into();
+        app.new_unit.cwd = "/tmp".into();
+        app.create_unit_from_form();
+        let one_off = app.open_unit_id.clone().unwrap();
+        app.open_link_form(&one_off, Some(uid.clone()));
+        app.link_form.kind = LinkChoice::BlockedBy;
+        app.save_link_form();
+        assert_eq!(app.blocked_by(&one_off).len(), 1);
+
+        render_all(&mut app);
+        app.open_unit_id = Some(uid.clone());
+        render_all(&mut app);
+
+        // Detach and re-attach the ticket to the one-off.
+        app.detach_ticket(&uid);
+        app.attach_ticket(&one_off, "linear:1");
+        assert_eq!(app.unit(&one_off).unwrap().ticket_id.as_deref(), Some("linear:1"));
+
+        // Archive without worktrees.
+        app.open_archive(&uid);
+        assert!(!app.archive_form.inspecting);
+        app.confirm_archive();
+        assert_eq!(app.unit(&uid).unwrap().status, UnitStatus::Archived);
+        assert!(app.blocked_by(&one_off).is_empty(), "archived blockers don't count");
+        render_all(&mut app);
     }
 }

@@ -64,7 +64,6 @@ pub fn status_color(status: SessionStatus, p: &Palette) -> Color32 {
         SessionStatus::Working => p.working,
         SessionStatus::Finished => p.finished,
         SessionStatus::Failed => p.failed,
-        SessionStatus::WaitingOnSibling => p.text_muted,
     }
 }
 
@@ -75,7 +74,6 @@ pub fn status_soft_bg(status: SessionStatus, p: &Palette) -> Color32 {
         SessionStatus::Working => p.working_soft,
         SessionStatus::Finished => p.finished_soft,
         SessionStatus::Failed => p.failed_soft,
-        SessionStatus::WaitingOnSibling => Color32::from_rgba_unmultiplied(126, 135, 155, 24),
     }
 }
 
