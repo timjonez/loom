@@ -66,8 +66,6 @@ impl HulyClient {
                     description: item.description.unwrap_or_default(),
                     status: item.status.unwrap_or_else(|| "Backlog".into()),
                     url: Some(url),
-                    default_host_id: None,
-                    workspace_path: None,
                     updated_at: now,
                 }
             })

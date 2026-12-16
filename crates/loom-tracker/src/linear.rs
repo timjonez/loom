@@ -77,8 +77,6 @@ impl LinearClient {
                 description: n.description.unwrap_or_default(),
                 status: n.state.map(|s| s.name).unwrap_or_else(|| "Todo".into()),
                 url: n.url,
-                default_host_id: None,
-                workspace_path: None,
                 updated_at: now,
             })
             .collect())
