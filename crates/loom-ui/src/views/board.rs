@@ -12,14 +12,6 @@ use loom_core::models::{
 const CARD_MIN_W: f32 = 300.0;
 
 pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
-    if let Some(uid) = app.open_unit_id.clone() {
-        if app.unit(&uid).is_some() {
-            render_unit_detail(app, ui, p, &uid);
-            return;
-        }
-        app.open_unit_id = None;
-    }
-
     let units = filtered_units(app);
     let mut open: Option<String> = None;
     let mut add_session: Option<String> = None;
@@ -346,7 +338,81 @@ fn render_unit_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, unit: &Unit) 
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn render_unit_detail(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, unit_id: &str) {
+pub fn render_unit_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    let Some(unit_id) = app.open_unit_id.clone() else {
+        return;
+    };
+    if app.unit(&unit_id).is_none() {
+        app.open_unit_id = None;
+        return;
+    }
+
+    let has_sub_modal = app.has_sub_modal();
+    let screen = ctx.screen_rect();
+    let margin_x = (screen.width() * 0.055).clamp(20.0, 64.0);
+    let margin_y = (screen.height() * 0.055).clamp(20.0, 48.0);
+    let modal_w = (screen.width() - margin_x * 2.0).clamp(320.0, 1200.0);
+    let modal_h = (screen.height() - margin_y * 2.0).clamp(280.0, 820.0);
+    let modal_rect = egui::Rect::from_center_size(screen.center(), egui::vec2(modal_w, modal_h));
+
+    let mut close = false;
+
+    egui::Area::new(egui::Id::new("unit_detail_overlay"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .interactable(!has_sub_modal)
+        .show(ctx, |ui| {
+            // Paint dimmed scrim and capture clicks outside the modal card.
+            let backdrop_resp = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(165));
+
+            if !has_sub_modal
+                && backdrop_resp.clicked()
+                && backdrop_resp
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| !modal_rect.contains(pos))
+            {
+                close = true;
+            }
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.2_f32, p.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(160),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_size(modal_rect.size());
+                        ui.set_max_size(modal_rect.size());
+                        ui.add_enabled_ui(!has_sub_modal, |ui| {
+                            render_unit_detail(app, ui, p, &unit_id, &mut close);
+                        });
+                    });
+            });
+        });
+
+    if !has_sub_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    if close {
+        app.close_unit();
+    }
+}
+
+fn render_unit_detail(
+    app: &mut LoomApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    unit_id: &str,
+    close: &mut bool,
+) {
     let Some(unit) = app.unit(unit_id).cloned() else {
         return;
     };
@@ -381,61 +447,78 @@ fn render_unit_detail(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, unit_id
             egui::Frame::NONE
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius {
+                    nw: 12,
+                    ne: 12,
+                    sw: 0,
+                    se: 0,
+                })
                 .inner_margin(Margin::symmetric(18, 12)),
         )
         .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "Back to Board", p).clicked() {
-                    app.open_unit_id = None;
-                }
-                ui.add_space(6.0);
-                provider_badge(ui, ticket.as_ref(), p);
-                if let Some(t) = &ticket {
-                    match &t.url {
-                        Some(url) => {
-                            ui.hyperlink_to(
-                                RichText::new(&t.external_key).strong().color(p.text_secondary),
-                                url,
-                            );
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    provider_badge(ui, ticket.as_ref(), p);
+                    if let Some(t) = &ticket {
+                        match &t.url {
+                            Some(url) => {
+                                ui.hyperlink_to(
+                                    RichText::new(&t.external_key).strong().color(p.text_secondary),
+                                    url,
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(&t.external_key).strong().color(p.text_secondary),
+                                );
+                            }
                         }
-                        None => {
-                            ui.label(RichText::new(&t.external_key).strong().color(p.text_secondary));
-                        }
+                        pill_badge(ui, &t.status, p.finished, p.finished_soft);
                     }
-                    pill_badge(ui, &t.status, p.finished, p.finished_soft);
-                }
-                ui.label(RichText::new(&unit.title).size(17.0).strong().color(p.text));
-                if archived {
-                    pill_badge(ui, "Archived", p.text_muted, p.elevated);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if archived {
+                        pill_badge(ui, "Archived", p.text_muted, p.elevated);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&unit.title).size(17.0).strong().color(p.text),
+                        )
+                        .truncate(),
+                    );
+                },
+                |ui| {
                     if archived {
                         if primary_button(ui, "Unarchive", p).clicked() {
                             app.unarchive_unit(unit_id);
                         }
-                        return;
-                    }
-                    if primary_button(ui, "+ Session", p).clicked() {
-                        app.open_add_session(unit_id);
-                    }
-                    if secondary_button(ui, "Archive…", p).clicked() {
-                        app.open_archive(unit_id);
-                    }
-                    if secondary_button(ui, "Link…", p).clicked() {
-                        app.open_link_form(unit_id, None);
-                    }
-                    if ticket.is_some() {
-                        if secondary_button(ui, "Detach Ticket", p).clicked() {
-                            app.detach_ticket(unit_id);
+                    } else {
+                        if ticket.is_some() {
+                            if secondary_button(ui, "Detach Ticket", p).clicked() {
+                                app.detach_ticket(unit_id);
+                            }
+                        } else if secondary_button(ui, "Attach Ticket…", p).clicked() {
+                            app.attach_form.open = true;
+                            app.attach_form.unit_id = unit_id.to_string();
+                            app.attach_form.query.clear();
                         }
-                    } else if secondary_button(ui, "Attach Ticket…", p).clicked() {
-                        app.attach_form.open = true;
-                        app.attach_form.unit_id = unit_id.to_string();
-                        app.attach_form.query.clear();
+                        if secondary_button(ui, "Link…", p).clicked() {
+                            app.open_link_form(unit_id, None);
+                        }
+                        if secondary_button(ui, "Archive…", p).clicked() {
+                            app.open_archive(unit_id);
+                        }
+                        if primary_button(ui, "+ Session", p).clicked() {
+                            app.open_add_session(unit_id);
+                        }
                     }
-                });
-            });
+                    if secondary_button(ui, "✕", p)
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        *close = true;
+                    }
+                },
+            );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -470,12 +553,19 @@ fn render_unit_detail(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, unit_id
         });
 
     let mut clicked = None;
+    let rail_width = (ui.available_width() * 0.28).clamp(220.0, 280.0);
     egui::SidePanel::left("unit_sessions_rail")
-        .exact_width(288.0)
+        .exact_width(rail_width)
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 12,
+                    se: 0,
+                })
                 .inner_margin(Margin::same(12)),
         )
         .show_inside(ui, |ui| {

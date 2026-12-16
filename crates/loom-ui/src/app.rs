@@ -449,10 +449,9 @@ impl LoomApp {
         self.active_messages = self.store.list_messages(sid).unwrap_or_default();
     }
 
-    /// Opens a unit's detail view, selecting `session` or keeping the current
+    /// Opens a unit's detail modal, selecting `session` or keeping the current
     /// selection if it belongs to this unit.
     pub fn open_unit(&mut self, unit_id: &str, session: Option<&str>) {
-        self.tab = Tab::Board;
         self.open_unit_id = Some(unit_id.to_string());
         let target = session.map(str::to_string).or_else(|| {
             let keep = self
@@ -473,6 +472,20 @@ impl LoomApp {
                 self.active_messages.clear();
             }
         }
+    }
+
+    pub fn close_unit(&mut self) {
+        self.open_unit_id = None;
+    }
+
+    /// Whether a secondary dialog modal is currently open above the main UI / unit modal.
+    pub fn has_sub_modal(&self) -> bool {
+        self.new_unit.open
+            || self.add_session.open
+            || self.link_form.open
+            || self.attach_form.open
+            || self.archive_form.unit_id.is_some()
+            || self.pending_delete_session_id.is_some()
     }
 
     // ---- units ----
@@ -1421,5 +1434,56 @@ mod tests {
         assert_eq!(app.unit(&uid).unwrap().status, UnitStatus::Archived);
         assert!(app.blocked_by(&one_off).is_empty(), "archived blockers don't count");
         render_all(&mut app);
+    }
+
+    #[test]
+    fn unit_modal_preserves_tab_and_closes_on_escape() {
+        let mut app = app_with_data();
+        app.open_new_unit(Some("linear:1".into()));
+        app.new_unit.cwd = "/tmp".into();
+        app.create_unit_from_form();
+        let uid = app.open_unit_id.clone().expect("unit opened");
+        app.add_session.open = false;
+        app.close_unit();
+
+        // Opening a unit from Graph keeps Graph active underneath the modal.
+        app.tab = Tab::Graph;
+        app.open_unit(&uid, None);
+        assert_eq!(app.tab, Tab::Graph);
+        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let escape_input = || {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+
+        // Escape does not dismiss the unit modal while a sub-modal is open.
+        app.open_add_session(&uid);
+        assert!(app.has_sub_modal());
+        let _ = ctx.run(escape_input(), |ctx| {
+            let p = palette();
+            egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
+            modals::render_modals(&mut app, ctx, &p);
+        });
+        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+
+        // Once sub-modal closes, Escape dismisses the unit modal.
+        app.add_session.open = false;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let p = palette();
+            egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
+            modals::render_modals(&mut app, ctx, &p);
+        });
+        assert!(app.open_unit_id.is_none());
+        assert_eq!(app.tab, Tab::Graph);
     }
 }
