@@ -12,9 +12,19 @@ pub struct TrackerSettings {
     pub huly_url: Option<String>,
     pub huly_workspace: Option<String>,
     pub huly_token: Option<String>,
+    /// Background sync interval. Defaults to 10 minutes; 0 disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_interval_minutes: Option<u64>,
 }
 
 impl TrackerSettings {
+    pub fn sync_interval(&self) -> Option<std::time::Duration> {
+        match self.sync_interval_minutes.unwrap_or(10) {
+            0 => None,
+            m => Some(std::time::Duration::from_secs(m * 60)),
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -68,21 +78,22 @@ impl TrackerSyncService {
         }
     }
 
+    pub fn is_configured(&self) -> bool {
+        self.linear.is_some() || self.huly.is_some()
+    }
+
+    /// Fetches from every configured tracker, then writes all tickets in one
+    /// transaction so the store lock is never held across network I/O.
     pub async fn sync_all(&self) -> Result<usize> {
-        let mut count = 0;
+        let mut tickets = Vec::new();
         if let Some(linear) = &self.linear {
-            for t in linear.fetch_active_issues().await? {
-                self.store.upsert_ticket(&t)?;
-                count += 1;
-            }
+            tickets.extend(linear.fetch_active_issues().await?);
         }
         if let Some(huly) = &self.huly {
-            for t in huly.fetch_issues().await? {
-                self.store.upsert_ticket(&t)?;
-                count += 1;
-            }
+            tickets.extend(huly.fetch_issues().await?);
         }
-        Ok(count)
+        self.store.upsert_tickets(&tickets)?;
+        Ok(tickets.len())
     }
 
     pub async fn post_comment(&self, ticket: &Ticket, body: &str) -> Result<()> {
@@ -100,7 +111,6 @@ impl TrackerSyncService {
                     huly.post_comment(ext_id, body).await?;
                 }
             }
-            TicketProvider::Local => {}
         }
         Ok(())
     }

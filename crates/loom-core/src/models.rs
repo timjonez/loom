@@ -36,7 +36,6 @@ pub struct Host {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketProvider {
-    Local,
     Linear,
     Huly,
 }
@@ -44,21 +43,27 @@ pub enum TicketProvider {
 impl TicketProvider {
     pub fn as_str(&self) -> &'static str {
         match self {
-            TicketProvider::Local => "local",
             TicketProvider::Linear => "linear",
             TicketProvider::Huly => "huly",
         }
     }
 
+    pub fn label(&self) -> &'static str {
+        match self {
+            TicketProvider::Linear => "Linear",
+            TicketProvider::Huly => "Huly",
+        }
+    }
+
     pub fn from_str(s: &str) -> Self {
         match s {
-            "linear" => TicketProvider::Linear,
             "huly" => TicketProvider::Huly,
-            _ => TicketProvider::Local,
+            _ => TicketProvider::Linear,
         }
     }
 }
 
+/// A read-only issue synced from an external tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
@@ -69,35 +74,75 @@ pub struct Ticket {
     pub description: String,
     pub status: String,
     pub url: Option<String>,
-    pub default_host_id: Option<String>,
-    pub workspace_path: Option<String>,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum NodeRole {
-    Head,
-    Thread,
-    Waiting,
+#[serde(rename_all = "snake_case")]
+pub enum UnitStatus {
+    Active,
+    Archived,
 }
 
-impl NodeRole {
+impl UnitStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
-            NodeRole::Head => "HEAD",
-            NodeRole::Thread => "THREAD",
-            NodeRole::Waiting => "WAITING",
+            UnitStatus::Active => "active",
+            UnitStatus::Archived => "archived",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
-            "HEAD" => NodeRole::Head,
-            "WAITING" => NodeRole::Waiting,
-            _ => NodeRole::Thread,
+            "archived" => UnitStatus::Archived,
+            _ => UnitStatus::Active,
         }
     }
+}
+
+/// A container for one effort: an optional ticket plus default host/cwd,
+/// holding any number of sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unit {
+    pub id: String,
+    pub title: String,
+    pub ticket_id: Option<String>,
+    pub default_host_id: String,
+    pub default_cwd: String,
+    pub status: UnitStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitLinkKind {
+    Related,
+    /// `from_unit_id` blocks `to_unit_id`. Informational only.
+    Blocks,
+}
+
+impl UnitLinkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnitLinkKind::Related => "related",
+            UnitLinkKind::Blocks => "blocks",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "blocks" => UnitLinkKind::Blocks,
+            _ => UnitLinkKind::Related,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitLink {
+    pub from_unit_id: String,
+    pub to_unit_id: String,
+    pub kind: UnitLinkKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +197,6 @@ impl TransportKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
-    WaitingOnSibling,
     Ready,
     Working,
     NeedsYou,
@@ -163,7 +207,6 @@ pub enum SessionStatus {
 impl SessionStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
-            SessionStatus::WaitingOnSibling => "waiting_on_sibling",
             SessionStatus::Ready => "ready",
             SessionStatus::Working => "working",
             SessionStatus::NeedsYou => "needs_you",
@@ -174,7 +217,6 @@ impl SessionStatus {
 
     pub fn display_label(&self) -> &'static str {
         match self {
-            SessionStatus::WaitingOnSibling => "Waiting on sibling",
             SessionStatus::Ready => "Ready",
             SessionStatus::Working => "Working",
             SessionStatus::NeedsYou => "Needs you",
@@ -185,7 +227,6 @@ impl SessionStatus {
 
     pub fn from_str(s: &str) -> Self {
         match s {
-            "waiting_on_sibling" => SessionStatus::WaitingOnSibling,
             "working" => SessionStatus::Working,
             "needs_you" => SessionStatus::NeedsYou,
             "finished" => SessionStatus::Finished,
@@ -198,9 +239,8 @@ impl SessionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
-    pub ticket_id: String,
+    pub unit_id: String,
     pub host_id: String,
-    pub node_role: NodeRole,
     pub title: String,
     pub harness: HarnessKind,
     pub transport: TransportKind,
@@ -213,36 +253,6 @@ pub struct Session {
     pub worktree_path: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeType {
-    Tree,
-    Dependency,
-}
-
-impl EdgeType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            EdgeType::Tree => "tree",
-            EdgeType::Dependency => "dependency",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "dependency" => EdgeType::Dependency,
-            _ => EdgeType::Tree,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionEdge {
-    pub parent_id: String,
-    pub child_id: String,
-    pub edge_type: EdgeType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

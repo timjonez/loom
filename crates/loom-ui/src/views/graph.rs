@@ -1,37 +1,46 @@
-use crate::app::{LoomApp, Tab};
+use crate::app::{GraphSelection, LoomApp};
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
-    danger_button, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
+    centered_column, danger_button, empty_state_card, pill_badge, primary_button,
+    secondary_button, status_pill,
 };
-use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use loom_core::dag::{DagLayout, DagLayoutEngine, NODE_H, NODE_W};
-use loom_core::models::{EdgeType, Session, SessionStatus};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape,
+    Stroke, Vec2,
+};
+use loom_core::layout::{self, GraphLayout, HUB_H, HUB_W, SAT_H, SAT_W};
+use loom_core::models::{Session, SessionStatus, TicketProvider, Unit, UnitLinkKind};
+use std::collections::HashMap;
+
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 2.0;
+
+#[derive(Default)]
+struct Actions {
+    select: Option<GraphSelection>,
+    open_unit: Option<(String, Option<String>)>,
+    add_session: Option<String>,
+    link: Option<(String, Option<String>)>,
+    archive: Option<String>,
+    launch: Option<String>,
+    stop: Option<String>,
+    delete: Option<String>,
+}
 
 pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
-    let scoped_sessions: Vec<_> = app
-        .sessions
-        .iter()
-        .filter(|sess| {
-            app.selected_ticket_id
-                .as_ref()
-                .map(|tid| &sess.ticket_id == tid)
-                .unwrap_or(true)
-        })
-        .cloned()
-        .collect();
-
-    if scoped_sessions.is_empty() {
+    let units = app.active_units();
+    if units.is_empty() {
         let top_pad = ((ui.available_height() - 160.0) * 0.4).max(24.0);
         ui.add_space(top_pad);
-        crate::widgets::centered_column(ui, 440.0, |ui| {
+        centered_column(ui, 440.0, |ui| {
             empty_state_card(
                 ui,
-                "No sessions in this ticket yet",
-                "Create a HEAD or THREAD session to start building your agent workflow graph.",
+                "No active units",
+                "Each active unit appears here as a hub with its sessions around it.",
                 p,
                 |ui| {
-                    if primary_button(ui, "+ Create First Session", p).clicked() {
-                        app.new_session.open = true;
+                    if primary_button(ui, "+ New Unit", p).clicked() {
+                        app.open_new_unit(None);
                     }
                 },
             );
@@ -39,19 +48,24 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         return;
     }
 
-    let layout = DagLayoutEngine::layout(&scoped_sessions, &app.edges).unwrap_or_default();
-    let (avail_rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
+    let sessions = app.active_sessions();
+    let g = layout::layout(&units, &sessions, &app.unit_links);
+    let unit_by_id: HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let sess_by_id: HashMap<&str, &Session> =
+        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
 
-    // Pan by dragging the canvas.
+    let (avail_rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if !app.graph_fitted {
+        fit_graph_to_rect(app, &g, avail_rect);
+        app.graph_fitted = true;
+    }
     if response.dragged() {
         app.graph_pan += response.drag_delta();
     }
-
-    // Zoom around cursor with scroll wheel.
     let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
     if response.hovered() && scroll_delta.abs() > 0.0 {
         let old_zoom = app.graph_zoom;
-        let new_zoom = (old_zoom * (1.0 + scroll_delta * 0.0018)).clamp(0.4, 2.0);
+        let new_zoom = (old_zoom * (1.0 + scroll_delta * 0.0018)).clamp(MIN_ZOOM, MAX_ZOOM);
         if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
             let rel = pointer - avail_rect.min - app.graph_pan;
             app.graph_pan -= rel * (new_zoom / old_zoom - 1.0);
@@ -59,256 +73,460 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         app.graph_zoom = new_zoom;
     }
 
+    let mut actions = Actions::default();
+    if response.clicked() {
+        actions.select = Some(GraphSelection::None);
+    }
+
     let painter = ui.painter_at(avail_rect);
     let zoom = app.graph_zoom;
     let origin = avail_rect.min + app.graph_pan;
+    let to_screen = |pt: [f32; 2]| Pos2::new(origin.x + pt[0] * zoom, origin.y + pt[1] * zoom);
 
-    // Subtle dot-grid background.
-    let step = 24.0 * zoom;
-    if step >= 8.0 {
-        let ox = app.graph_pan.x.rem_euclid(step);
-        let oy = app.graph_pan.y.rem_euclid(step);
-        let mut y = avail_rect.top() + oy;
-        while y < avail_rect.bottom() {
-            let mut x = avail_rect.left() + ox;
-            while x < avail_rect.right() {
-                painter.circle_filled(Pos2::new(x, y), 1.0, p.dot_grid);
-                x += step;
-            }
-            y += step;
+    paint_dot_grid(&painter, avail_rect, app.graph_pan, zoom, p);
+
+    let hub_centers: HashMap<&str, Pos2> = g
+        .hubs
+        .iter()
+        .map(|h| (h.unit_id.as_str(), to_screen(h.center)))
+        .collect();
+    let hub_half = Vec2::new(HUB_W, HUB_H) * 0.5 * zoom;
+    let sat_half = Vec2::new(SAT_W, SAT_H) * 0.5 * zoom;
+
+    // Spokes from each hub to its sessions.
+    for sat in &g.satellites {
+        if let Some(&hc) = hub_centers.get(sat.unit_id.as_str()) {
+            let sc = to_screen(sat.center);
+            painter.line_segment(
+                [rect_edge(hc, sc, hub_half), rect_edge(sc, hc, sat_half)],
+                Stroke::new(1.0_f32, p.border),
+            );
         }
     }
 
-    // Draw Bezier edges + directional arrowheads + port dots.
-    for edge in &layout.edges {
-        let to_screen = |pt: [f32; 2]| Pos2::new(origin.x + pt[0] * zoom, origin.y + pt[1] * zoom);
-        let p0 = to_screen(edge.from);
-        let c1 = to_screen(edge.ctrl1);
-        let c2 = to_screen(edge.ctrl2);
-        let p3 = to_screen(edge.to);
-        let color = if edge.active { p.accent } else { p.border };
-        let width = if edge.active { 2.0 } else { 1.5_f32 };
-
-        if edge.edge_type == EdgeType::Dependency {
-            let segments = 24usize;
-            for i in (0..segments).step_by(2) {
-                let t0 = i as f32 / segments as f32;
-                let t1 = (i + 1) as f32 / segments as f32;
-                painter.line_segment(
-                    [cubic_pt(p0, c1, c2, p3, t0), cubic_pt(p0, c1, c2, p3, t1)],
-                    Stroke::new(width, color),
-                );
+    // Unit links: related = dashed, blocks = solid with arrowhead.
+    for l in &g.links {
+        let a = to_screen(l.from);
+        let b = to_screen(l.to);
+        let start = rect_edge(a, b, hub_half);
+        let end = rect_edge(b, a, hub_half);
+        match l.kind {
+            UnitLinkKind::Related => {
+                painter.extend(Shape::dashed_line(
+                    &[start, end],
+                    Stroke::new(1.6_f32, p.text_muted),
+                    8.0 * zoom,
+                    6.0 * zoom,
+                ));
             }
-        } else {
-            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                [p0, c1, c2, p3],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(width, color),
-            ));
+            UnitLinkKind::Blocks => {
+                let stroke = Stroke::new(2.2_f32, p.failed);
+                painter.line_segment([start, end], stroke);
+                arrowhead(&painter, start, end, 10.0 * zoom.max(0.6), p.failed);
+            }
         }
-
-        // Port dots & subtle downward arrowhead at target
-        painter.circle_filled(p0, 2.8 * zoom, color);
-        let arrow = 5.0 * zoom;
-        painter.line_segment(
-            [p3, Pos2::new(p3.x - arrow * 0.7, p3.y - arrow)],
-            Stroke::new(width, color),
-        );
-        painter.line_segment(
-            [p3, Pos2::new(p3.x + arrow * 0.7, p3.y - arrow)],
-            Stroke::new(width, color),
-        );
     }
 
-    // Draw interactive node cards.
-    let mut select_sid: Option<String> = None;
-    let mut open_chat_sid: Option<String> = None;
-    let mut add_child_from: Option<(String, EdgeType)> = None;
-    let mut launch_sid: Option<String> = None;
-    let mut stop_sid: Option<String> = None;
-    let mut delete_sid: Option<String> = None;
-
-    for node in &layout.nodes {
-        let sess = &node.session;
-        let rect = Rect::from_min_size(
-            Pos2::new(origin.x + node.x * zoom, origin.y + node.y * zoom),
-            Vec2::new(NODE_W * zoom, NODE_H * zoom),
-        );
+    // Satellites (sessions).
+    for sat in &g.satellites {
+        let Some(sess) = sess_by_id.get(sat.session_id.as_str()) else {
+            continue;
+        };
+        let rect = Rect::from_center_size(to_screen(sat.center), sat_half * 2.0);
         if !avail_rect.intersects(rect) {
             continue;
         }
-
-        let is_selected = app.selected_session_id.as_deref() == Some(sess.id.as_str());
-        let is_needs_you = sess.status == SessionStatus::NeedsYou;
-        let status_col = status_color(sess.status, p);
-
-        let node_resp = ui.interact(rect, egui::Id::new(&sess.id), Sense::click());
-        if node_resp.double_clicked() {
-            open_chat_sid = Some(sess.id.clone());
-        } else if node_resp.clicked() {
-            select_sid = Some(sess.id.clone());
+        let resp = ui.interact(rect, egui::Id::new(("graph_sat", &sess.id)), Sense::click());
+        if resp.double_clicked() {
+            actions.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+        } else if resp.clicked() {
+            actions.select = Some(GraphSelection::Session(sess.id.clone()));
         }
-        node_resp.context_menu(|ui| {
-            if ui.button("Open Chat").clicked() {
-                open_chat_sid = Some(sess.id.clone());
-                ui.close_menu();
-            }
-            if sess.status == SessionStatus::Working {
-                if ui.button("Stop Session").clicked() {
-                    stop_sid = Some(sess.id.clone());
-                    ui.close_menu();
-                }
-            } else if ui.button("Launch Session").clicked() {
-                launch_sid = Some(sess.id.clone());
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("+ Add Child Thread").clicked() {
-                add_child_from = Some((sess.id.clone(), EdgeType::Tree));
-                ui.close_menu();
-            }
-            if ui.button("+ Add Blocked Downstream").clicked() {
-                add_child_from = Some((sess.id.clone(), EdgeType::Dependency));
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("Delete Node…").clicked() {
-                delete_sid = Some(sess.id.clone());
-                ui.close_menu();
-            }
-        });
-
-        let fill = if is_selected || node_resp.hovered() {
-            p.card_hover
-        } else {
-            p.card
-        };
-        let border = if is_selected {
-            Stroke::new(1.8_f32, p.accent)
-        } else if is_needs_you {
-            Stroke::new(1.5_f32, p.needs_you)
-        } else {
-            Stroke::new(1.0_f32, p.border)
-        };
-
-        // Subtle selection glow
-        if is_selected {
-            painter.rect_stroke(
-                rect.expand(2.5 * zoom),
-                CornerRadius::same((12.0 * zoom) as u8),
-                Stroke::new(2.0_f32, p.accent_soft),
-                egui::StrokeKind::Outside,
-            );
-        }
-
-        let radius = (10.0 * zoom) as u8;
-        painter.rect(
-            rect,
-            CornerRadius::same(radius),
-            fill,
-            border,
-            egui::StrokeKind::Inside,
-        );
-
-        // Left status accent bar
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.5, rect.top() + 10.0 * zoom),
-            Pos2::new(rect.left() + 4.5 * zoom, rect.bottom() - 10.0 * zoom),
-        );
-        painter.rect_filled(bar_rect, CornerRadius::same(2), status_col);
-
-        let inner = Rect::from_min_max(
-            Pos2::new(rect.left() + 12.0 * zoom, rect.top() + 9.0 * zoom),
-            Pos2::new(rect.right() - 10.0 * zoom, rect.bottom() - 9.0 * zoom),
-        );
-        let status_text = if sess.status == SessionStatus::WaitingOnSibling && node.waiting_total > 1
-        {
-            format!("Waiting {}/{}", node.waiting_done, node.waiting_total)
-        } else {
-            sess.status.display_label().to_string()
-        };
-        let host_tag = app
-            .hosts
-            .iter()
-            .find(|h| h.id == sess.host_id)
-            .map(|h| h.name.clone())
-            .unwrap_or_else(|| "local".into());
-
-        let mut child_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        child_ui.set_clip_rect(inner);
-
-        // Top row: role tag + status dot/label
-        child_ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(sess.node_role.as_str())
-                    .size(10.0 * zoom)
-                    .strong()
-                    .color(p.text_muted),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(&status_text)
-                        .size(10.5 * zoom)
-                        .strong()
-                        .color(status_col),
-                );
-                let (dot_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(6.0 * zoom, 6.0 * zoom),
-                    egui::Sense::hover(),
-                );
-                ui.painter().circle_filled(dot_rect.center(), 2.8 * zoom, status_col);
-            });
-        });
-
-        child_ui.add_space(4.0 * zoom);
-        child_ui.add(
-            egui::Label::new(
-                RichText::new(&sess.title)
-                    .size(13.0 * zoom)
-                    .strong()
-                    .color(p.text),
-            )
-            .truncate(),
-        );
-
-        child_ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} · {} · {}",
-                            sess.harness.as_str(),
-                            sess.model,
-                            host_tag
-                        ))
-                        .size(10.5 * zoom)
-                        .color(p.text_muted),
-                    )
-                    .truncate(),
-                );
-                if node.unblocks_count > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("unblocks {}", node.unblocks_count))
-                                .size(10.0 * zoom)
-                                .strong()
-                                .color(p.accent),
-                        );
-                    });
-                }
-            });
-        });
+        resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
+        let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
+        paint_satellite(&painter, rect, sess, selected, resp.hovered(), zoom, p);
     }
 
-    // Bottom-left floating viewport controls HUD.
+    // Hubs (units). Dragging from one hub to another starts a link.
+    let mut hub_rects: Vec<(String, Rect)> = Vec::with_capacity(g.hubs.len());
+    for hub in &g.hubs {
+        let Some(unit) = unit_by_id.get(hub.unit_id.as_str()) else {
+            continue;
+        };
+        let rect = Rect::from_center_size(to_screen(hub.center), hub_half * 2.0);
+        hub_rects.push((unit.id.clone(), rect));
+        if !avail_rect.intersects(rect) {
+            continue;
+        }
+        let resp = ui.interact(
+            rect,
+            egui::Id::new(("graph_hub", &unit.id)),
+            Sense::click_and_drag(),
+        );
+        if resp.drag_started() {
+            app.graph_link_drag = Some(unit.id.clone());
+        }
+        if resp.double_clicked() {
+            actions.open_unit = Some((unit.id.clone(), None));
+        } else if resp.clicked() {
+            actions.select = Some(GraphSelection::Unit(unit.id.clone()));
+        }
+        resp.context_menu(|ui| unit_menu(ui, unit, &mut actions));
+        let selected = app.graph_selection == GraphSelection::Unit(unit.id.clone());
+        paint_hub(app, &painter, rect, unit, &sessions, selected, resp.hovered(), zoom, p);
+    }
+
+    if let Some(from) = app.graph_link_drag.clone() {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let still_down = ui.input(|i| i.pointer.primary_down());
+        let target = pointer.and_then(|pt| {
+            hub_rects
+                .iter()
+                .find(|(id, r)| *id != from && r.contains(pt))
+                .map(|(id, _)| id.clone())
+        });
+        if still_down {
+            if let (Some(&start), Some(pt)) = (hub_centers.get(from.as_str()), pointer) {
+                let end = target
+                    .as_ref()
+                    .and_then(|t| hub_centers.get(t.as_str()).copied())
+                    .unwrap_or(pt);
+                painter.extend(Shape::dashed_line(
+                    &[rect_edge(start, end, hub_half), end],
+                    Stroke::new(2.0_f32, p.accent),
+                    6.0,
+                    4.0,
+                ));
+            }
+        } else {
+            app.graph_link_drag = None;
+            if let Some(t) = target {
+                actions.link = Some((from, Some(t)));
+            }
+        }
+    }
+
+    render_hud(app, ui, avail_rect, &g, p);
+    render_inspector(app, ui, avail_rect, &sessions, p, &mut actions);
+    apply_actions(app, actions);
+}
+
+fn apply_actions(app: &mut LoomApp, a: Actions) {
+    if let Some(sel) = a.select {
+        if let GraphSelection::Session(sid) = &sel {
+            app.select_session(sid);
+        }
+        app.graph_selection = sel;
+    }
+    if let Some((uid, sid)) = a.open_unit {
+        app.open_unit(&uid, sid.as_deref());
+    }
+    if let Some(uid) = a.add_session {
+        app.open_add_session(&uid);
+    }
+    if let Some((uid, target)) = a.link {
+        app.open_link_form(&uid, target);
+    }
+    if let Some(uid) = a.archive {
+        app.open_archive(&uid);
+    }
+    if let Some(sid) = a.launch {
+        app.launch_session(&sid);
+    }
+    if let Some(sid) = a.stop {
+        app.stop_session(&sid);
+    }
+    if let Some(sid) = a.delete {
+        app.pending_delete_session_id = Some(sid);
+    }
+}
+
+fn unit_menu(ui: &mut egui::Ui, unit: &Unit, a: &mut Actions) {
+    if ui.button("Open Unit").clicked() {
+        a.open_unit = Some((unit.id.clone(), None));
+        ui.close_menu();
+    }
+    if ui.button("+ Add Session").clicked() {
+        a.add_session = Some(unit.id.clone());
+        ui.close_menu();
+    }
+    if ui.button("Link to Unit…").clicked() {
+        a.link = Some((unit.id.clone(), None));
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Archive…").clicked() {
+        a.archive = Some(unit.id.clone());
+        ui.close_menu();
+    }
+}
+
+fn is_running(s: &Session) -> bool {
+    matches!(s.status, SessionStatus::Working | SessionStatus::NeedsYou)
+}
+
+fn session_menu(ui: &mut egui::Ui, sess: &Session, a: &mut Actions) {
+    if ui.button("Open in Unit").clicked() {
+        a.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+        ui.close_menu();
+    }
+    if is_running(sess) {
+        if ui.button("Stop Session").clicked() {
+            a.stop = Some(sess.id.clone());
+            ui.close_menu();
+        }
+    } else {
+        if ui.button("Launch Session").clicked() {
+            a.launch = Some(sess.id.clone());
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Delete Session…").clicked() {
+            a.delete = Some(sess.id.clone());
+            ui.close_menu();
+        }
+    }
+}
+
+fn paint_dot_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32, p: &Palette) {
+    let step = 24.0 * zoom;
+    if step < 8.0 {
+        return;
+    }
+    let mut y = rect.top() + pan.y.rem_euclid(step);
+    while y < rect.bottom() {
+        let mut x = rect.left() + pan.x.rem_euclid(step);
+        while x < rect.right() {
+            painter.circle_filled(Pos2::new(x, y), 1.0, p.dot_grid);
+            x += step;
+        }
+        y += step;
+    }
+}
+
+/// Point where the ray from `center` toward `toward` exits a box of `half` size.
+fn rect_edge(center: Pos2, toward: Pos2, half: Vec2) -> Pos2 {
+    let d = toward - center;
+    if d.length_sq() < 1e-6 {
+        return center;
+    }
+    let tx = if d.x.abs() > 1e-6 { half.x / d.x.abs() } else { f32::INFINITY };
+    let ty = if d.y.abs() > 1e-6 { half.y / d.y.abs() } else { f32::INFINITY };
+    center + d * tx.min(ty).min(1.0)
+}
+
+fn arrowhead(painter: &egui::Painter, from: Pos2, tip: Pos2, size: f32, color: Color32) {
+    let dir = (tip - from).normalized();
+    if !dir.x.is_finite() {
+        return;
+    }
+    let perp = Vec2::new(-dir.y, dir.x);
+    let base = tip - dir * size;
+    painter.add(Shape::convex_polygon(
+        vec![tip, base + perp * size * 0.55, base - perp * size * 0.55],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Single-line text clipped to `max_w` with a trailing ellipsis.
+fn text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
+fn paint_satellite(
+    painter: &egui::Painter,
+    rect: Rect,
+    sess: &Session,
+    selected: bool,
+    hovered: bool,
+    zoom: f32,
+    p: &Palette,
+) {
+    let status_col = status_color(sess.status, p);
+    let fill = if selected || hovered { p.card_hover } else { p.card };
+    let border = if selected {
+        Stroke::new(1.8_f32, p.accent)
+    } else if sess.status == SessionStatus::NeedsYou {
+        Stroke::new(1.5_f32, p.needs_you)
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same((8.0 * zoom) as u8),
+        fill,
+        border,
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 1.5, rect.top() + 8.0 * zoom),
+            Pos2::new(rect.left() + 4.0 * zoom, rect.bottom() - 8.0 * zoom),
+        ),
+        CornerRadius::same(2),
+        status_col,
+    );
+    if zoom < 0.4 {
+        return;
+    }
+    let clip = painter.with_clip_rect(rect.shrink(4.0));
+    let x = rect.left() + 11.0 * zoom;
+    let max_w = rect.right() - x - 8.0 * zoom;
+    text_elided(
+        &clip,
+        Pos2::new(x, rect.top() + 8.0 * zoom),
+        Align2::LEFT_TOP,
+        &sess.title,
+        FontId::proportional(12.0 * zoom),
+        p.text,
+        max_w,
+    );
+    text_elided(
+        &clip,
+        Pos2::new(x, rect.top() + 28.0 * zoom),
+        Align2::LEFT_TOP,
+        format!("{} · {}", sess.harness.as_str(), sess.status.display_label()),
+        FontId::proportional(10.5 * zoom),
+        status_col,
+        max_w,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_hub(
+    app: &LoomApp,
+    painter: &egui::Painter,
+    rect: Rect,
+    unit: &Unit,
+    sessions: &[Session],
+    selected: bool,
+    hovered: bool,
+    zoom: f32,
+    p: &Palette,
+) {
+    let ticket = app.ticket_for_unit(unit);
+    let own: Vec<&Session> = sessions.iter().filter(|s| s.unit_id == unit.id).collect();
+    let needs_you = own.iter().filter(|s| s.status == SessionStatus::NeedsYou).count();
+    let blocked = !app.blocked_by(&unit.id).is_empty();
+
+    let fill = if selected || hovered { p.card_hover } else { p.elevated };
+    let border = if selected {
+        Stroke::new(2.0_f32, p.accent)
+    } else if needs_you > 0 {
+        Stroke::new(1.6_f32, p.needs_you)
+    } else {
+        Stroke::new(1.2_f32, p.border_active.gamma_multiply(0.5))
+    };
+    if selected {
+        painter.rect_stroke(
+            rect.expand(3.0 * zoom),
+            CornerRadius::same((14.0 * zoom) as u8),
+            Stroke::new(2.0_f32, p.accent_soft),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.rect(
+        rect,
+        CornerRadius::same((12.0 * zoom) as u8),
+        fill,
+        border,
+        egui::StrokeKind::Inside,
+    );
+    if zoom < 0.35 {
+        return;
+    }
+
+    let clip = painter.with_clip_rect(rect.shrink(4.0));
+    let x = rect.left() + 14.0 * zoom;
+    let (kind_label, kind_col) = match ticket {
+        Some(t) => (
+            format!(
+                "{} {}",
+                match t.provider {
+                    TicketProvider::Linear => "LINEAR",
+                    TicketProvider::Huly => "HULY",
+                },
+                t.external_key
+            ),
+            if t.provider == TicketProvider::Linear { p.working } else { p.accent },
+        ),
+        None => ("ONE-OFF".to_string(), p.ready),
+    };
+    let max_w = rect.right() - x - 12.0 * zoom;
+    text_elided(
+        &clip,
+        Pos2::new(x, rect.top() + 10.0 * zoom),
+        Align2::LEFT_TOP,
+        kind_label,
+        FontId::proportional(10.5 * zoom),
+        kind_col,
+        max_w * 0.55,
+    );
+    let badge = if needs_you > 0 {
+        Some((format!("{needs_you} needs you"), p.needs_you))
+    } else if blocked {
+        Some(("Blocked".to_string(), p.failed))
+    } else {
+        None
+    };
+    if let Some((text, col)) = badge {
+        text_elided(
+            &clip,
+            Pos2::new(rect.right() - 12.0 * zoom, rect.top() + 10.0 * zoom),
+            Align2::RIGHT_TOP,
+            text,
+            FontId::proportional(10.5 * zoom),
+            col,
+            max_w * 0.42,
+        );
+    }
+    text_elided(
+        &clip,
+        Pos2::new(x, rect.top() + 30.0 * zoom),
+        Align2::LEFT_TOP,
+        &unit.title,
+        FontId::proportional(14.5 * zoom),
+        p.text,
+        max_w,
+    );
+    text_elided(
+        &clip,
+        Pos2::new(x, rect.top() + 56.0 * zoom),
+        Align2::LEFT_TOP,
+        format!(
+            "{} session{} · {}",
+            own.len(),
+            if own.len() == 1 { "" } else { "s" },
+            app.host_label(&unit.default_host_id)
+        ),
+        FontId::proportional(11.0 * zoom),
+        p.text_muted,
+        max_w,
+    );
+}
+
+fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphLayout, p: &Palette) {
     let hud_rect = Rect::from_min_size(
         Pos2::new(avail_rect.left() + 16.0, avail_rect.bottom() - 48.0),
-        Vec2::new(280.0, 34.0),
+        Vec2::new(520.0, 34.0),
     );
     let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(hud_rect));
     egui::Frame::NONE
@@ -319,15 +537,11 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         .show(&mut hud_ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.small_button("Fit").on_hover_text("Fit graph to viewport").clicked() {
-                    fit_graph_to_rect(app, &layout, avail_rect);
-                }
-                if ui.small_button("Reset").clicked() {
-                    app.graph_pan = Vec2::new(40.0, 32.0);
-                    app.graph_zoom = 1.0;
+                    fit_graph_to_rect(app, g, avail_rect);
                 }
                 ui.separator();
                 if ui.small_button("-").clicked() {
-                    app.graph_zoom = (app.graph_zoom - 0.15).clamp(0.4, 2.0);
+                    app.graph_zoom = (app.graph_zoom - 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
                 }
                 ui.label(
                     RichText::new(format!("{:.0}%", app.graph_zoom * 100.0))
@@ -335,74 +549,44 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         .color(p.text_secondary),
                 );
                 if ui.small_button("+").clicked() {
-                    app.graph_zoom = (app.graph_zoom + 0.15).clamp(0.4, 2.0);
+                    app.graph_zoom = (app.graph_zoom + 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
                 }
+                ui.separator();
+                ui.label(
+                    RichText::new("Drag one unit onto another to link")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
             });
         });
-
-    // Floating right-hand Inspector card for the selected session.
-    if let Some(sid) = app.selected_session_id.clone() {
-        if let Some(sess) = scoped_sessions.iter().find(|s| s.id == sid).cloned() {
-            render_inspector_card(
-                app,
-                ui,
-                avail_rect,
-                &sess,
-                p,
-                &mut open_chat_sid,
-                &mut add_child_from,
-                &mut launch_sid,
-                &mut stop_sid,
-                &mut delete_sid,
-            );
-        }
-    }
-
-    if let Some(sid) = select_sid {
-        app.select_session(&sid);
-    }
-    if let Some(sid) = open_chat_sid {
-        app.select_session(&sid);
-        app.tab = Tab::Chats;
-    }
-    if let Some((pid, et)) = add_child_from {
-        app.new_session.parent_id = Some(pid);
-        app.new_session.edge_type = et;
-        app.new_session.open = true;
-    }
-    if let Some(sid) = launch_sid {
-        app.select_session(&sid);
-        app.launch_selected_session();
-    }
-    if let Some(sid) = stop_sid {
-        app.select_session(&sid);
-        app.stop_selected_session();
-    }
-    if let Some(sid) = delete_sid {
-        app.pending_delete_session_id = Some(sid);
-    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_inspector_card(
+fn render_inspector(
     app: &mut LoomApp,
     ui: &mut egui::Ui,
     avail_rect: Rect,
-    sess: &Session,
+    sessions: &[Session],
     p: &Palette,
-    open_chat_sid: &mut Option<String>,
-    add_child_from: &mut Option<(String, EdgeType)>,
-    launch_sid: &mut Option<String>,
-    stop_sid: &mut Option<String>,
-    delete_sid: &mut Option<String>,
+    a: &mut Actions,
 ) {
-    let card_w = 290.0_f32.min(avail_rect.width() - 32.0);
+    let card_w = 300.0_f32.min(avail_rect.width() - 32.0);
     if card_w < 200.0 {
         return;
     }
+    let content = match &app.graph_selection {
+        GraphSelection::None => return,
+        GraphSelection::Unit(uid) => match app.unit(uid).cloned() {
+            Some(u) => Ok(u),
+            None => return,
+        },
+        GraphSelection::Session(sid) => match sessions.iter().find(|s| &s.id == sid).cloned() {
+            Some(s) => Err(s),
+            None => return,
+        },
+    };
     let insp_rect = Rect::from_min_size(
         Pos2::new(avail_rect.right() - card_w - 16.0, avail_rect.top() + 16.0),
-        Vec2::new(card_w, (avail_rect.height() - 32.0).min(380.0)),
+        Vec2::new(card_w, (avail_rect.height() - 32.0).min(400.0)),
     );
     let mut insp_ui = ui.new_child(egui::UiBuilder::new().max_rect(insp_rect));
     egui::Frame::NONE
@@ -412,71 +596,121 @@ fn render_inspector_card(
         .inner_margin(Margin::same(14))
         .show(&mut insp_ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                status_pill(ui, sess.status, None, p);
-                pill_badge(ui, sess.node_role.as_str(), p.text_secondary, p.elevated);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Deselect").clicked() {
-                        app.selected_session_id = None;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
-            ui.add_space(6.0);
-
-            let host_name = app
-                .hosts
-                .iter()
-                .find(|h| h.id == sess.host_id)
-                .map(|h| h.ssh_uri.clone().unwrap_or_else(|| h.name.clone()))
-                .unwrap_or_else(|| "local".into());
-
-            egui::Grid::new("insp_meta")
-                .num_columns(2)
-                .spacing([10.0, 4.0])
-                .show(ui, |ui| {
-                    meta_row(ui, "Harness", sess.harness.as_str(), p);
-                    meta_row(ui, "Model", &sess.model, p);
-                    meta_row(ui, "Transport", sess.transport.as_str(), p);
-                    meta_row(ui, "Host", &host_name, p);
-                    meta_row(ui, "CWD", &sess.cwd, p);
-                    if let Some(wt) = &sess.worktree_path {
-                        meta_row(ui, "Worktree", wt, p);
-                    }
-                });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                if primary_button(ui, "Open Chat", p).clicked() {
-                    *open_chat_sid = Some(sess.id.clone());
-                }
-                if sess.status == SessionStatus::Working {
-                    if secondary_button(ui, "Stop", p).clicked() {
-                        *stop_sid = Some(sess.id.clone());
-                    }
-                } else if secondary_button(ui, "Launch", p).clicked() {
-                    *launch_sid = Some(sess.id.clone());
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "+ Child", p).clicked() {
-                    *add_child_from = Some((sess.id.clone(), EdgeType::Tree));
-                }
-                if secondary_button(ui, "+ Blocker", p).clicked() {
-                    *add_child_from = Some((sess.id.clone(), EdgeType::Dependency));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if danger_button(ui, "Delete", p).clicked() {
-                        *delete_sid = Some(sess.id.clone());
-                    }
-                });
-            });
+            match content {
+                Ok(unit) => unit_inspector(app, ui, &unit, sessions, p, a),
+                Err(sess) => session_inspector(app, ui, &sess, p, a),
+            }
         });
+}
+
+fn close_button(ui: &mut egui::Ui, a: &mut Actions) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.small_button("×").on_hover_text("Deselect").clicked() {
+            a.select = Some(GraphSelection::None);
+        }
+    });
+}
+
+fn unit_inspector(
+    app: &LoomApp,
+    ui: &mut egui::Ui,
+    unit: &Unit,
+    sessions: &[Session],
+    p: &Palette,
+    a: &mut Actions,
+) {
+    let ticket = app.ticket_for_unit(unit);
+    ui.horizontal(|ui| {
+        crate::views::board::provider_badge(ui, ticket, p);
+        if let Some(t) = ticket {
+            pill_badge(ui, &t.status, p.finished, p.finished_soft);
+        }
+        close_button(ui, a);
+    });
+    ui.add_space(6.0);
+    ui.label(RichText::new(app.unit_label(unit)).size(14.5).strong().color(p.text));
+    ui.add_space(6.0);
+    let own: Vec<&Session> = sessions.iter().filter(|s| s.unit_id == unit.id).collect();
+    egui::Grid::new("insp_unit_meta")
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            meta_row(ui, "Host", &app.host_label(&unit.default_host_id), p);
+            meta_row(ui, "Directory", &unit.default_cwd, p);
+            meta_row(ui, "Sessions", &own.len().to_string(), p);
+        });
+    for b in app.blocked_by(&unit.id) {
+        ui.add_space(4.0);
+        pill_badge(ui, &format!("Blocked by {}", app.unit_label(&b)), p.failed, p.failed_soft);
+    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if primary_button(ui, "Open", p).clicked() {
+            a.open_unit = Some((unit.id.clone(), None));
+        }
+        if secondary_button(ui, "+ Session", p).clicked() {
+            a.add_session = Some(unit.id.clone());
+        }
+        if secondary_button(ui, "Link…", p).clicked() {
+            a.link = Some((unit.id.clone(), None));
+        }
+    });
+    ui.add_space(6.0);
+    if danger_button(ui, "Archive…", p).clicked() {
+        a.archive = Some(unit.id.clone());
+    }
+}
+
+fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palette, a: &mut Actions) {
+    ui.horizontal(|ui| {
+        status_pill(ui, sess.status, None, p);
+        pill_badge(ui, sess.harness.as_str(), p.text_secondary, p.elevated);
+        close_button(ui, a);
+    });
+    ui.add_space(6.0);
+    ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
+    if let Some(u) = app.unit(&sess.unit_id) {
+        ui.label(RichText::new(app.unit_label(u)).size(11.5).color(p.text_muted));
+    }
+    ui.add_space(6.0);
+    let host = app
+        .host(&sess.host_id)
+        .map(|h| h.ssh_uri.clone().unwrap_or_else(|| h.name.clone()))
+        .unwrap_or_else(|| "local".into());
+    egui::Grid::new("insp_sess_meta")
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            meta_row(ui, "Model", &sess.model, p);
+            meta_row(ui, "Transport", sess.transport.as_str(), p);
+            meta_row(ui, "Host", &host, p);
+            meta_row(ui, "CWD", &sess.cwd, p);
+            if let Some(wt) = &sess.worktree_path {
+                meta_row(ui, "Worktree", wt, p);
+            }
+        });
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if primary_button(ui, "Open Chat", p).clicked() {
+            a.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+        }
+        if is_running(sess) {
+            if secondary_button(ui, "Stop", p).clicked() {
+                a.stop = Some(sess.id.clone());
+            }
+        } else {
+            if secondary_button(ui, "Launch", p).clicked() {
+                a.launch = Some(sess.id.clone());
+            }
+            if danger_button(ui, "Delete", p).clicked() {
+                a.delete = Some(sess.id.clone());
+            }
+        }
+    });
 }
 
 fn meta_row(ui: &mut egui::Ui, key: &str, val: &str, p: &Palette) {
@@ -485,41 +719,33 @@ fn meta_row(ui: &mut egui::Ui, key: &str, val: &str, p: &Palette) {
     ui.end_row();
 }
 
-fn fit_graph_to_rect(app: &mut LoomApp, layout: &DagLayout, avail_rect: Rect) {
-    if layout.nodes.is_empty() {
+fn fit_graph_to_rect(app: &mut LoomApp, g: &GraphLayout, avail_rect: Rect) {
+    let mut min = Pos2::new(f32::MAX, f32::MAX);
+    let mut max = Pos2::new(f32::MIN, f32::MIN);
+    let mut grow = |c: [f32; 2], w: f32, h: f32| {
+        min.x = min.x.min(c[0] - w * 0.5);
+        min.y = min.y.min(c[1] - h * 0.5);
+        max.x = max.x.max(c[0] + w * 0.5);
+        max.y = max.y.max(c[1] + h * 0.5);
+    };
+    for h in &g.hubs {
+        grow(h.center, HUB_W, HUB_H);
+    }
+    for s in &g.satellites {
+        grow(s.center, SAT_W, SAT_H);
+    }
+    if min.x > max.x {
         return;
     }
-    let mut min_x = f32::MAX;
-    let mut min_y = f32::MAX;
-    let mut max_x = f32::MIN;
-    let mut max_y = f32::MIN;
-    for n in &layout.nodes {
-        min_x = min_x.min(n.x);
-        min_y = min_y.min(n.y);
-        max_x = max_x.max(n.x + NODE_W);
-        max_y = max_y.max(n.y + NODE_H);
-    }
-    let gw = (max_x - min_x).max(1.0);
-    let gh = (max_y - min_y).max(1.0);
+    let gw = (max.x - min.x).max(1.0);
+    let gh = (max.y - min.y).max(1.0);
     let pad = 48.0;
     let zx = (avail_rect.width() - pad * 2.0) / gw;
     let zy = (avail_rect.height() - pad * 2.0) / gh;
-    let zoom = zx.min(zy).clamp(0.45, 1.25);
+    let zoom = zx.min(zy).clamp(MIN_ZOOM, 1.25);
     app.graph_zoom = zoom;
     app.graph_pan = Vec2::new(
-        (avail_rect.width() - gw * zoom) * 0.5 - min_x * zoom,
-        (avail_rect.height() - gh * zoom) * 0.5 - min_y * zoom,
+        (avail_rect.width() - gw * zoom) * 0.5 - min.x * zoom,
+        (avail_rect.height() - gh * zoom) * 0.5 - min.y * zoom,
     );
-}
-
-fn cubic_pt(p0: Pos2, c1: Pos2, c2: Pos2, p3: Pos2, t: f32) -> Pos2 {
-    let u = 1.0 - t;
-    let tt = t * t;
-    let uu = u * u;
-    let uuu = uu * u;
-    let ttt = tt * t;
-    Pos2::new(
-        uuu * p0.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + ttt * p3.x,
-        uuu * p0.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + ttt * p3.y,
-    )
 }
