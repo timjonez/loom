@@ -7,18 +7,20 @@ Native Linux GUI for organizing **Claude Code**, **OpenCode**, and **Antigravity
 - **Session**: one agent run inside a unit, on its own host and directory, optionally isolated in its own git worktree (`loom/<unit-slug>-<unit-id>/<session-id>`).
 - **Ticket**: read-only, synced in the background from Linear and Huly.
 
-See [`docs/plans/units-of-work.md`](docs/plans/units-of-work.md) for the design.
+See [`docs/plans/units-of-work.md`](docs/plans/units-of-work.md) and [`docs/plans/native-tui.md`](docs/plans/native-tui.md) for the design.
 
 ## Features
-- **Board**: Cards for active units with session status counts, "needs you" and "Blocked by" badges, and filters by provider, host, needs-you and archived. Opening a unit shows its sessions next to the chat.
-- **Inbox**: One queue across all active units for sessions that need you, have failed, or are ready to launch.
+- **Board**: Cards for active units with session status counts, "needs you" and "Blocked by" badges, and filters by provider, host, needs-you and archived. Opening a unit shows its sessions next to the selected session's terminal.
+- **Inbox**: One queue across all active units for sessions that need you, are waiting for their next prompt, have failed, or are ready to launch.
 - **Graph**: Pan/zoom canvas with each active unit as a hub and its sessions arranged around it. `related` links are dashed and `blocks` links are solid arrows. Drag one unit onto another to link them.
-- **Chats**: Structured chat & permission approval UI (`agy acp`, `opencode acp`, `claude --output-format stream-json` over local stdio or `ssh -T`), plus live `RexPty` terminal output (`rex -S ssh://...` + OSC 7501 status) and summary writeback to Linear/Huly.
+- **Terminals**: Each session runs the harness's own TUI (`claude`, `opencode`, `agy`) in an embedded terminal. Sessions run inside [Rex](https://www.superlogical.com/rex/) sessions, locally or on SSH hosts, so they keep running when Loom closes and Loom reattaches on startup. Status (working, idle, needs you) comes from the Program Status Protocol (OSC 7501), which all three harnesses report themselves. Hosts without Rex fall back to a plain PTY (`ssh -t` for remote hosts) that ends when Loom closes. Finished sessions can post a summary to Linear/Huly.
 - **Archive**: Stops running sessions, optionally posts a unit summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
 - **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open unit.
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
 
-Upgrading from an earlier build migrates `~/.local/share/loom/loom.db` automatically: each ticket that has sessions becomes a unit (local tickets become one-off units) and chat history is preserved.
+## Requirements
+- [Rex](https://www.superlogical.com/rex/docs/linux/installation) on this machine and on any SSH host that should keep sessions running. Loom starts the Rex server if it isn't running, and reaches remote servers over Loom's shared ssh connection.
+- The harness CLIs you use, on each host's `PATH`.
 
 ## Run
 ```bash
@@ -28,4 +30,6 @@ cargo run -p loom-ui
 ## Test
 ```bash
 cargo test --workspace
+# Against the local Rex server and the installed harnesses:
+cargo test -p loom-harness -- --ignored --test-threads=1
 ```

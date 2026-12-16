@@ -17,6 +17,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Loom",
         options,
-        Box::new(|_cc| Ok(Box::new(LoomApp::default()))),
+        Box::new(|cc| Ok(Box::new(LoomApp::new(cc.egui_ctx.clone())))),
     )
 }

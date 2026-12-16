@@ -1,273 +1,415 @@
-use crate::acp::AcpAdapter;
-use crate::adapter::{
-    AdapterCommand, HarnessAdapter, HarnessEvent, LaunchConfig, PermissionRequest, RunningSession,
-};
-use crate::claude::ClaudeStreamAdapter;
-use crate::rex::RexBackend;
-use anyhow::Result;
+use crate::command::{HarnessCommand, harness_command, shell_line, should_resume};
+use crate::osc::Osc7501StreamParser;
+use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
+use anyhow::{Context, Result};
 use chrono::Utc;
-use loom_core::models::{
-    ChatMessage, HarnessKind, Host, MessageRole, Session, SessionStatus, TransportKind,
-};
+use loom_core::hosts::{ssh_master_opts, ssh_target};
+use loom_core::models::{HarnessKind, Host, HostKind, Session, SessionStatus};
 use loom_core::store::SqliteStore;
+use loom_term::{PtyChild, PtyCommand, TermFeeder, TermIo, TerminalBackend, spawn_pty};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use vte::{Params, Perform};
 
-const MAX_PTY_CHARS: usize = 32_768;
+/// Erases the screen, scrollback and modes before a repaint.
+const FULL_RESET: &[u8] = b"\x1bc";
+
+#[derive(Debug, Clone)]
+pub enum HarnessEvent {
+    /// A new run started.
+    Launched,
+    StatusChanged(SessionStatus),
+    HarnessSessionId(String),
+    RexAssigned(RexTarget),
+    /// The harness process exited.
+    Exited(i32),
+    /// The connection to a running session was lost, or the session was
+    /// already gone when Loom tried to reattach.
+    Detached(String),
+    LaunchFailed(String),
+}
+
+struct RexLink {
+    sock: PathBuf,
+    target: RexTarget,
+}
+
+/// A session's terminal: the emulator Loom draws, and what feeds it.
+pub struct LiveTerminal {
+    pub backend: Mutex<TerminalBackend>,
+    attached: AtomicBool,
+    rex: Option<RexLink>,
+    pty: Mutex<Option<PtyChild>>,
+}
+
+impl LiveTerminal {
+    /// Whether output is still streaming in.
+    pub fn is_attached(&self) -> bool {
+        self.attached.load(Ordering::Relaxed)
+    }
+
+    /// Whether the session runs in Rex and survives Loom closing.
+    pub fn is_persistent(&self) -> bool {
+        self.rex.is_some()
+    }
+
+    fn kill_pty(&self) {
+        if let Some(child) = self.pty.lock().expect("pty slot").as_ref() {
+            child.kill();
+        }
+    }
+}
 
 pub struct SessionManager {
     store: SqliteStore,
-    running: Arc<Mutex<HashMap<String, RunningSession>>>,
-    pending_permissions: Arc<Mutex<HashMap<String, PermissionRequest>>>,
-    pty_buffers: Arc<Mutex<HashMap<String, String>>>,
-    event_tx: mpsc::Sender<(String, HarnessEvent)>,
+    ctx: egui::Context,
+    live: Mutex<HashMap<String, Arc<LiveTerminal>>>,
+    event_tx: mpsc::UnboundedSender<(String, HarnessEvent)>,
+    next_term_id: AtomicU64,
 }
 
 impl SessionManager {
-    pub fn new(store: SqliteStore) -> (Self, mpsc::Receiver<(String, HarnessEvent)>) {
-        let (event_tx, event_rx) = mpsc::channel(256);
-        let mgr = Self {
-            store,
-            running: Arc::new(Mutex::new(HashMap::new())),
-            pending_permissions: Arc::new(Mutex::new(HashMap::new())),
-            pty_buffers: Arc::new(Mutex::new(HashMap::new())),
-            event_tx,
-        };
-        (mgr, event_rx)
+    pub fn new(
+        store: SqliteStore,
+        ctx: egui::Context,
+    ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                store,
+                ctx,
+                live: Mutex::new(HashMap::new()),
+                event_tx,
+                next_term_id: AtomicU64::new(1),
+            },
+            event_rx,
+        )
     }
 
-    pub fn event_sender(&self) -> mpsc::Sender<(String, HarnessEvent)> {
-        self.event_tx.clone()
+    pub fn terminal(&self, session_id: &str) -> Option<Arc<LiveTerminal>> {
+        self.live.lock().expect("live lock").get(session_id).cloned()
     }
 
-    pub async fn launch_session(&self, session: &Session, host: &Host, prompt: Option<String>) -> Result<()> {
-        let cfg = LaunchConfig {
-            session_id: session.id.clone(),
-            harness: session.harness,
-            transport: session.transport,
-            host: host.clone(),
-            cwd: session.worktree_path.clone().unwrap_or_else(|| session.cwd.clone()),
-            model: session.model.clone(),
-            mode: session.mode.clone(),
-            initial_prompt: prompt.clone(),
-            resume_session_id: session.harness_session_id.clone(),
-            rex_block_id: session.rex_block_id.clone(),
-        };
+    fn emit(&self, sid: &str, ev: HarnessEvent) {
+        let _ = self.event_tx.send((sid.to_string(), ev));
+        self.ctx.request_repaint();
+    }
 
-        if let Some(p) = prompt {
-            if !p.is_empty() {
-                let _ = self.store.append_message(&ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    session_id: session.id.clone(),
-                    role: MessageRole::User,
-                    content_json: serde_json::json!({ "text": p }).to_string(),
-                    created_at: Utc::now().timestamp(),
-                });
-            }
+    /// Starts the session's harness, continuing its earlier conversation if
+    /// it ran before. Any previous run is ended first.
+    pub async fn launch(&self, session: &Session, host: &Host, prompt: Option<String>) {
+        let sid = session.id.clone();
+        if let Err(e) = self.try_launch(session, host, prompt).await {
+            self.emit(&sid, HarnessEvent::LaunchFailed(format!("{e:#}")));
         }
+    }
 
-        let handle = match (session.transport, session.harness) {
-            (TransportKind::RexPty, _) => RexBackend.spawn(cfg, self.event_tx.clone()).await?,
-            (TransportKind::Structured, HarnessKind::Claude) => {
-                ClaudeStreamAdapter.spawn(cfg, self.event_tx.clone()).await?
+    async fn try_launch(&self, session: &Session, host: &Host, prompt: Option<String>) -> Result<()> {
+        let sid = session.id.clone();
+        self.end_previous_run(session, host).await;
+
+        let harness_sid = match (&session.harness_session_id, session.harness) {
+            (Some(id), _) => id.clone(),
+            (None, HarnessKind::Claude) => {
+                let id = uuid::Uuid::new_v4().to_string();
+                self.emit(&sid, HarnessEvent::HarnessSessionId(id.clone()));
+                id
             }
-            (TransportKind::Structured, HarnessKind::Agy | HarnessKind::OpenCode) => {
-                AcpAdapter.spawn(cfg, self.event_tx.clone()).await?
-            }
+            (None, _) => String::new(),
         };
+        let cmd = harness_command(session, &harness_sid, prompt.as_deref(), should_resume(session));
 
-        self.running
-            .lock()
-            .expect("running lock")
-            .insert(session.id.clone(), handle);
-        let _ = self
-            .store
-            .update_session_status(&session.id, SessionStatus::Working, Utc::now().timestamp());
-        Ok(())
-    }
-
-    pub async fn stop_session(&self, session_id: &str) {
-        let tx = self
-            .running
-            .lock()
-            .expect("running lock")
-            .remove(session_id)
-            .map(|r| r.cmd_tx);
-        if let Some(tx) = tx {
-            let _ = tx.send(AdapterCommand::Stop).await;
+        match rex::link::server_socket(host).await {
+            Ok(sock) => {
+                let target = rex::create_session(&sock, &format!("loom {}", session.title), &cmd, (120, 40))
+                    .await
+                    .context("create Rex session")?;
+                self.emit(&sid, HarnessEvent::RexAssigned(target.clone()));
+                self.emit(&sid, HarnessEvent::Launched);
+                self.attach_rex(&sid, sock, target).await
+            }
+            Err(LinkError::NotInstalled) => {
+                tracing::info!("rex isn't installed on {}; the session won't survive Loom closing", host.name);
+                self.emit(&sid, HarnessEvent::Launched);
+                self.start_pty(&sid, host, &cmd)
+            }
+            Err(LinkError::Other(e)) => Err(e.context(format!("reach Rex on {}", host.name))),
         }
-        let _ = self
-            .store
-            .update_session_status(session_id, SessionStatus::Finished, Utc::now().timestamp());
     }
 
-    pub async fn send_message(&self, session_id: &str, text: String) -> Result<()> {
-        let _ = self.store.append_message(&ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_id: session_id.to_string(),
-            role: MessageRole::User,
-            content_json: serde_json::json!({ "text": text }).to_string(),
-            created_at: Utc::now().timestamp(),
+    async fn end_previous_run(&self, session: &Session, host: &Host) {
+        let old = self.live.lock().expect("live lock").remove(&session.id);
+        if let Some(t) = &old {
+            t.kill_pty();
+        }
+        if let Some(rex_sid) = &session.rex_session_id
+            && let Ok(sock) = rex::link::server_socket(host).await
+            && let Err(e) = rex::destroy_session(&sock, rex_sid).await
+        {
+            tracing::warn!("couldn't end previous Rex session {rex_sid}: {e:#}");
+        }
+    }
+
+    /// Reconnects to a session still running in Rex, such as after Loom
+    /// restarts. Marks it detached if it's gone.
+    pub async fn reattach(&self, session: &Session, host: &Host) {
+        let sid = session.id.clone();
+        let (Some(rex_sid), Some(bid)) = (&session.rex_session_id, &session.rex_block_id) else {
+            self.emit(&sid, HarnessEvent::Detached("the session ended when Loom closed".into()));
+            return;
+        };
+        let target = RexTarget {
+            session_id: rex_sid.clone(),
+            block_id: bid.clone(),
+        };
+        let result = async {
+            let sock = rex::link::server_socket(host).await?;
+            if !rex::session_exists(&sock, rex_sid).await? {
+                return Ok(false);
+            }
+            self.attach_rex(&sid, sock, target).await?;
+            Ok::<_, anyhow::Error>(true)
+        }
+        .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) => self.emit(&sid, HarnessEvent::Detached("the Rex session has ended".into())),
+            Err(e) => self.emit(&sid, HarnessEvent::Detached(format!("couldn't reattach: {e:#}"))),
+        }
+    }
+
+    async fn attach_rex(&self, sid: &str, sock: PathBuf, target: RexTarget) -> Result<()> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let attachment = rex::attach(sock.clone(), target.clone(), tx).await?;
+        let (live, mut feeder) = self.new_terminal(attachment.io, false, Some(RexLink { sock, target }));
+        self.live
+            .lock()
+            .expect("live lock")
+            .insert(sid.to_string(), live.clone());
+
+        let event_tx = self.event_tx.clone();
+        let ctx = self.ctx.clone();
+        let sid = sid.to_string();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let out = match ev {
+                    RexEvent::Repaint { content, size } => {
+                        if let Some((cols, rows)) = size {
+                            feeder.resize(cols, rows);
+                        }
+                        feeder.feed(FULL_RESET);
+                        feeder.feed(content.as_bytes());
+                        continue;
+                    }
+                    RexEvent::Output(bytes) => {
+                        feeder.feed(&bytes);
+                        continue;
+                    }
+                    RexEvent::Status(s) => HarnessEvent::StatusChanged(s),
+                    RexEvent::Exited(code) => HarnessEvent::Exited(code),
+                    RexEvent::Closed(reason) => {
+                        live.attached.store(false, Ordering::Relaxed);
+                        let _ = event_tx.send((sid.clone(), HarnessEvent::Detached(reason)));
+                        ctx.request_repaint();
+                        break;
+                    }
+                };
+                let _ = event_tx.send((sid.clone(), out));
+                ctx.request_repaint();
+            }
         });
-        let tx = self
-            .running
-            .lock()
-            .expect("running lock")
-            .get(session_id)
-            .map(|r| r.cmd_tx.clone());
-        if let Some(tx) = tx {
-            let _ = tx.send(AdapterCommand::SendUserMessage(text)).await;
-        }
         Ok(())
     }
 
-    pub async fn send_pty_bytes(&self, session_id: &str, bytes: Vec<u8>) -> Result<()> {
-        let tx = self
-            .running
-            .lock()
-            .expect("running lock")
-            .get(session_id)
-            .map(|r| r.cmd_tx.clone());
-        if let Some(tx) = tx {
-            let _ = tx.send(AdapterCommand::SendPtyBytes(bytes)).await;
-        }
+    fn start_pty(&self, sid: &str, host: &Host, cmd: &HarnessCommand) -> Result<()> {
+        let pty_cmd = match host.kind {
+            HostKind::Local => PtyCommand {
+                program: cmd.argv[0].clone(),
+                args: cmd.argv[1..].to_vec(),
+                cwd: Some(PathBuf::from(&cmd.cwd)),
+                env: cmd.env.clone(),
+            },
+            HostKind::Ssh => {
+                let target = ssh_target(host).context("missing ssh target")?;
+                let mut args = vec!["-t".to_string()];
+                args.extend(ssh_master_opts());
+                args.extend([target, shell_line(cmd)]);
+                PtyCommand {
+                    program: "ssh".into(),
+                    args,
+                    cwd: None,
+                    env: Vec::new(),
+                }
+            }
+        };
+
+        // The terminal is built before the PTY so the reader thread can feed
+        // it from the first byte; its input side connects once the PTY exists.
+        let (io_tx, io_rx) = std::sync::mpsc::channel::<Arc<dyn TermIo>>();
+        let lazy_io: Arc<dyn TermIo> = Arc::new(LazyIo::new(io_rx));
+        let (live, mut feeder) = self.new_terminal(lazy_io, true, None);
+
+        let event_tx = self.event_tx.clone();
+        let ctx = self.ctx.clone();
+        let out_sid = sid.to_string();
+        let mut osc = Osc7501StreamParser::default();
+        let on_output = move |bytes: &[u8]| {
+            feeder.feed(bytes);
+            for s in osc.feed(bytes) {
+                let _ = event_tx.send((out_sid.clone(), HarnessEvent::StatusChanged(s)));
+                ctx.request_repaint();
+            }
+        };
+        let event_tx = self.event_tx.clone();
+        let ctx = self.ctx.clone();
+        let exit_sid = sid.to_string();
+        let exit_live = live.clone();
+        let on_exit = move |code: i32| {
+            exit_live.attached.store(false, Ordering::Relaxed);
+            let _ = event_tx.send((exit_sid, HarnessEvent::Exited(code)));
+            ctx.request_repaint();
+        };
+
+        let (io, child) = spawn_pty(&pty_cmd, on_output, on_exit)?;
+        let _ = io_tx.send(io);
+        *live.pty.lock().expect("pty slot") = Some(child);
+        self.live.lock().expect("live lock").insert(sid.to_string(), live);
         Ok(())
     }
 
-    pub async fn respond_permission(
+    fn new_terminal(
         &self,
-        session_id: &str,
-        request_id: String,
-        allow: bool,
-        always: bool,
-    ) -> Result<()> {
-        self.pending_permissions
-            .lock()
-            .expect("perm lock")
-            .remove(session_id);
-        let tx = self
-            .running
-            .lock()
-            .expect("running lock")
-            .get(session_id)
-            .map(|r| r.cmd_tx.clone());
-        if let Some(tx) = tx {
-            let _ = tx
-                .send(AdapterCommand::RespondPermission {
-                    request_id,
-                    allow,
-                    always,
-                })
-                .await;
-        }
-        Ok(())
+        io: Arc<dyn TermIo>,
+        answer_queries: bool,
+        rex: Option<RexLink>,
+    ) -> (Arc<LiveTerminal>, TermFeeder) {
+        let id = self.next_term_id.fetch_add(1, Ordering::Relaxed);
+        let (backend, feeder) = TerminalBackend::new(id, self.ctx.clone(), io, answer_queries);
+        (
+            Arc::new(LiveTerminal {
+                backend: Mutex::new(backend),
+                attached: AtomicBool::new(true),
+                rex,
+                pty: Mutex::new(None),
+            }),
+            feeder,
+        )
     }
 
+    /// Ends the harness and its Rex session.
+    pub async fn stop(&self, session: &Session, host: &Host) {
+        let live = self.live.lock().expect("live lock").remove(&session.id);
+        if let Some(l) = &live {
+            l.kill_pty();
+        }
+        match live.as_ref().and_then(|l| l.rex.as_ref()) {
+            Some(link) => {
+                if let Err(e) = rex::destroy_session(&link.sock, &link.target.session_id).await {
+                    tracing::warn!("stop {}: {e:#}", session.id);
+                }
+            }
+            None => {
+                if let Some(rex_sid) = &session.rex_session_id
+                    && let Ok(sock) = rex::link::server_socket(host).await
+                {
+                    let _ = rex::destroy_session(&sock, rex_sid).await;
+                }
+            }
+        }
+        self.emit(&session.id, HarnessEvent::Exited(0));
+    }
+
+    /// Records an event in the store. Runs on the UI thread.
     pub fn apply_event(&self, session_id: &str, event: &HarnessEvent) {
         let now = Utc::now().timestamp();
+        let Ok(Some(mut s)) = self.store.get_session(session_id) else {
+            return;
+        };
+        let before = s.status;
         match event {
+            HarnessEvent::Launched => s.status = SessionStatus::Working,
             HarnessEvent::StatusChanged(status) => {
-                let _ = self.store.update_session_status(session_id, *status, now);
-                if matches!(status, SessionStatus::NeedsYou | SessionStatus::Finished) {
-                    if let Ok(Some(s)) = self.store.get_session(session_id) {
-                        send_desktop_notification(&s.title, *status);
-                    }
+                // A status reported after exit comes from the last output.
+                if before.is_running() {
+                    s.status = *status;
                 }
             }
-            HarnessEvent::Message {
-                role,
-                text,
-                raw_json: _,
-            } => {
-                let _ = self.store.append_message(&ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    session_id: session_id.to_string(),
-                    role: *role,
-                    content_json: serde_json::json!({ "text": text }).to_string(),
-                    created_at: now,
-                });
+            HarnessEvent::HarnessSessionId(id) => s.harness_session_id = Some(id.clone()),
+            HarnessEvent::RexAssigned(t) => {
+                s.rex_session_id = Some(t.session_id.clone());
+                s.rex_block_id = Some(t.block_id.clone());
             }
-            HarnessEvent::PermissionRequested(req) => {
-                self.pending_permissions
-                    .lock()
-                    .expect("perm lock")
-                    .insert(session_id.to_string(), req.clone());
-                let _ = self.store.append_message(&ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    session_id: session_id.to_string(),
-                    role: MessageRole::Permission,
-                    content_json: serde_json::json!({
-                        "request_id": req.request_id,
-                        "tool": req.tool_name,
-                        "summary": req.summary,
-                    })
-                    .to_string(),
-                    created_at: now,
-                });
-            }
-            HarnessEvent::SessionIdAssigned(ext_id) => {
-                if let Ok(Some(mut s)) = self.store.get_session(session_id) {
-                    s.harness_session_id = Some(ext_id.clone());
-                    s.updated_at = now;
-                    let _ = self.store.upsert_session(&s);
-                }
-            }
-            HarnessEvent::RexBlockAssigned(bid) => {
-                if let Ok(Some(mut s)) = self.store.get_session(session_id) {
-                    s.rex_block_id = Some(bid.clone());
-                    s.updated_at = now;
-                    let _ = self.store.upsert_session(&s);
-                }
-            }
-            HarnessEvent::PtyBytes(bytes) => {
-                let clean = strip_ansi_to_text(bytes);
-                if !clean.is_empty() {
-                    let mut map = self.pty_buffers.lock().expect("pty lock");
-                    let buf = map.entry(session_id.to_string()).or_default();
-                    buf.push_str(&clean);
-                    if buf.len() > MAX_PTY_CHARS {
-                        let drop_at = buf.len() - MAX_PTY_CHARS;
-                        let safe = buf.ceil_char_boundary(drop_at);
-                        buf.drain(..safe);
-                    }
-                }
-            }
-            HarnessEvent::Finished { exit_code } => {
-                self.running.lock().expect("running lock").remove(session_id);
-                let status = if *exit_code == 0 {
+            HarnessEvent::Exited(code) => {
+                s.status = if *code == 0 {
                     SessionStatus::Finished
                 } else {
                     SessionStatus::Failed
                 };
-                let _ = self.store.update_session_status(session_id, status, now);
             }
+            HarnessEvent::Detached(_) => {
+                let attached = self.terminal(session_id).is_some_and(|t| t.is_attached());
+                if before.is_running() && !attached {
+                    s.status = SessionStatus::Finished;
+                }
+            }
+            HarnessEvent::LaunchFailed(_) => s.status = SessionStatus::Failed,
+        }
+        s.updated_at = now;
+        let _ = self.store.upsert_session(&s);
+        if s.status != before
+            && matches!(s.status, SessionStatus::NeedsYou | SessionStatus::Idle)
+        {
+            send_desktop_notification(&s.title, s.status);
+        }
+    }
+}
+
+/// A [`TermIo`] whose target arrives after the terminal is built, so the PTY
+/// can be spawned with callbacks that already refer to the terminal.
+struct LazyIo {
+    rx: Mutex<Option<std::sync::mpsc::Receiver<Arc<dyn TermIo>>>>,
+    io: Mutex<Option<Arc<dyn TermIo>>>,
+}
+
+impl LazyIo {
+    fn new(rx: std::sync::mpsc::Receiver<Arc<dyn TermIo>>) -> Self {
+        Self {
+            rx: Mutex::new(Some(rx)),
+            io: Mutex::new(None),
         }
     }
 
-    pub fn pending_permission(&self, session_id: &str) -> Option<PermissionRequest> {
-        self.pending_permissions
-            .lock()
-            .expect("perm lock")
-            .get(session_id)
-            .cloned()
+    fn get(&self) -> Option<Arc<dyn TermIo>> {
+        let mut io = self.io.lock().expect("lazy io");
+        if io.is_none()
+            && let Some(rx) = self.rx.lock().expect("lazy rx").take()
+        {
+            *io = rx.recv().ok();
+        }
+        io.clone()
+    }
+}
+
+impl TermIo for LazyIo {
+    fn write(&self, data: Vec<u8>) {
+        if let Some(io) = self.get() {
+            io.write(data);
+        }
     }
 
-    pub fn pty_output(&self, session_id: &str) -> String {
-        self.pty_buffers
-            .lock()
-            .expect("pty lock")
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default()
+    fn resize(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        if let Some(io) = self.get() {
+            io.resize(cols, rows, cell_width, cell_height);
+        }
     }
 }
 
 fn send_desktop_notification(title: &str, status: SessionStatus) {
     let summary = match status {
         SessionStatus::NeedsYou => format!("Loom · Needs you: {title}"),
-        SessionStatus::Finished => format!("Loom · Finished: {title}"),
+        SessionStatus::Idle => format!("Loom · Ready for you: {title}"),
         _ => return,
     };
     let _ = std::process::Command::new("notify-send")
@@ -275,26 +417,76 @@ fn send_desktop_notification(title: &str, status: SessionStatus) {
         .spawn();
 }
 
-fn strip_ansi_to_text(bytes: &[u8]) -> String {
-    struct PlainSink(String);
-    impl Perform for PlainSink {
-        fn print(&mut self, c: char) {
-            self.0.push(c);
-        }
-        fn execute(&mut self, byte: u8) {
-            if byte == b'\n' || byte == b'\t' {
-                self.0.push(byte as char);
-            }
-        }
-        fn hook(&mut self, _p: &Params, _i: &[u8], _ig: bool, _a: char) {}
-        fn put(&mut self, _b: u8) {}
-        fn unhook(&mut self) {}
-        fn osc_dispatch(&mut self, _p: &[&[u8]], _bt: bool) {}
-        fn csi_dispatch(&mut self, _p: &Params, _i: &[u8], _ig: bool, _a: char) {}
-        fn esc_dispatch(&mut self, _i: &[u8], _ig: bool, _b: u8) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::hosts::local_host;
+    use loom_core::models::{Unit, UnitStatus};
+
+    #[test]
+    fn status_follows_runs_and_ignores_reports_after_exit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.upsert_host(&local_host()).unwrap();
+        store
+            .upsert_unit(&Unit {
+                id: "u".into(),
+                title: "u".into(),
+                ticket_id: None,
+                default_host_id: "local".into(),
+                default_cwd: "/tmp".into(),
+                status: UnitStatus::Active,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        store
+            .upsert_session(&Session {
+                id: "s".into(),
+                unit_id: "u".into(),
+                host_id: "local".into(),
+                title: "s".into(),
+                harness: HarnessKind::Claude,
+                model: String::new(),
+                mode: String::new(),
+                status: SessionStatus::Finished,
+                harness_session_id: None,
+                rex_session_id: None,
+                rex_block_id: None,
+                cwd: "/tmp".into(),
+                worktree_path: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let (mgr, _rx) = SessionManager::new(store.clone(), egui::Context::default());
+        let status = || store.get_session("s").unwrap().unwrap().status;
+
+        mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::Working));
+        assert_eq!(status(), SessionStatus::Finished, "no run is active");
+
+        mgr.apply_event("s", &HarnessEvent::Launched);
+        assert_eq!(status(), SessionStatus::Working);
+        mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::Idle));
+        assert_eq!(status(), SessionStatus::Idle);
+        mgr.apply_event(
+            "s",
+            &HarnessEvent::RexAssigned(RexTarget {
+                session_id: "session:1".into(),
+                block_id: "block:1".into(),
+            }),
+        );
+        assert_eq!(
+            store.get_session("s").unwrap().unwrap().rex_block_id.as_deref(),
+            Some("block:1")
+        );
+
+        mgr.apply_event("s", &HarnessEvent::Exited(2));
+        assert_eq!(status(), SessionStatus::Failed);
+        mgr.apply_event("s", &HarnessEvent::Detached("block closed".into()));
+        assert_eq!(status(), SessionStatus::Failed);
+
+        mgr.apply_event("s", &HarnessEvent::Launched);
+        mgr.apply_event("s", &HarnessEvent::Detached("gone".into()));
+        assert_eq!(status(), SessionStatus::Finished, "a lost run without a terminal ends");
     }
-    let mut parser = vte::Parser::new();
-    let mut sink = PlainSink(String::with_capacity(bytes.len()));
-    parser.advance(&mut sink, bytes);
-    sink.0
 }

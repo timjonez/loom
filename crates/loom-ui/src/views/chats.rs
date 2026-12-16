@@ -4,7 +4,9 @@ use crate::widgets::{
     danger_button, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
-use loom_core::models::{MessageRole, Session, SessionStatus, TransportKind};
+use loom_core::models::{Session, SessionStatus};
+use loom_harness::command::should_resume;
+use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
 /// Session cards for a unit's left rail. Returns the clicked session id.
 pub fn render_session_list(
@@ -68,7 +70,7 @@ pub fn render_session_list(
     clicked
 }
 
-/// Header, permission banner, transcript/PTY output and composer for one session.
+/// Header and the harness's own TUI for one session.
 pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess: &Session) {
     let host_name = app
         .host(&sess.host_id)
@@ -77,7 +79,9 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
     let has_ticket = app
         .unit(&sess.unit_id)
         .is_some_and(|u| u.ticket_id.is_some());
-    let running = matches!(sess.status, SessionStatus::Working | SessionStatus::NeedsYou);
+    let running = sess.status.is_running();
+    let terminal = app.manager.terminal(&sess.id);
+    let attached = terminal.as_ref().is_some_and(|t| t.is_attached());
 
     egui::Frame::NONE
         .inner_margin(Margin::same(18))
@@ -91,9 +95,15 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         pill_badge(ui, sess.harness.as_str(), p.text_secondary, p.elevated);
-                        pill_badge(ui, &sess.model, p.text_secondary, p.elevated);
-                        pill_badge(ui, sess.transport.as_str(), p.text_muted, p.surface);
+                        if !sess.model.is_empty() {
+                            pill_badge(ui, &sess.model, p.text_secondary, p.elevated);
+                        }
                         pill_badge(ui, &host_name, p.text_muted, p.surface);
+                        match &terminal {
+                            Some(t) if t.is_persistent() => pill_badge(ui, "rex", p.ready, p.ready_soft),
+                            Some(_) => pill_badge(ui, "ends with Loom", p.text_muted, p.surface),
+                            None => {}
+                        }
                         if sess.worktree_path.is_some() {
                             pill_badge(ui, "worktree", p.ready, p.ready_soft);
                         }
@@ -106,16 +116,24 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         if secondary_button(ui, "Stop", p).clicked() {
                             app.stop_session(&sess.id);
                         }
+                        if !attached
+                            && sess.rex_session_id.is_some()
+                            && secondary_button(ui, "Reattach", p).clicked()
+                        {
+                            app.reattach_session(&sess.id);
+                        }
                     } else {
                         if danger_button(ui, "Delete", p).clicked() {
                             app.pending_delete_session_id = Some(sess.id.clone());
                         }
-                        if primary_button(ui, "Launch", p).clicked() {
+                        let label = if should_resume(sess) { "Resume" } else { "Launch" };
+                        if primary_button(ui, label, p).clicked() {
                             app.launch_session(&sess.id);
                         }
                     }
                     if has_ticket
-                        && sess.status == SessionStatus::Finished
+                        && !running
+                        && sess.status != SessionStatus::Ready
                         && secondary_button(ui, "Post Summary", p).clicked()
                     {
                         app.post_summary_to_tracker(&sess.id);
@@ -123,169 +141,65 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                 });
             });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            if let Some(perm) = app.manager.pending_permission(&sess.id) {
-                egui::Frame::NONE
-                    .fill(p.needs_you_soft)
-                    .stroke(Stroke::new(1.2_f32, p.needs_you))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Permission Required · {}", perm.tool_name))
-                                        .size(13.0)
-                                        .strong()
-                                        .color(p.needs_you),
-                                );
-                                ui.label(RichText::new(&perm.summary).size(12.5).color(p.text));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if primary_button(ui, "Allow", p).clicked() {
-                                    app.respond_permission(&sess.id, perm.request_id.clone(), true);
-                                }
-                                if secondary_button(ui, "Deny", p).clicked() {
-                                    app.respond_permission(&sess.id, perm.request_id.clone(), false);
-                                }
-                            });
+            match terminal {
+                Some(term) => {
+                    let mut backend = term.backend.lock().expect("terminal backend");
+                    let size = ui.available_size();
+                    egui::Frame::NONE
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
+                        .show(ui, |ui| {
+                            let view = TerminalView::new(ui, &mut backend)
+                                .set_size(size - egui::vec2(14.0, 14.0))
+                                .set_theme(terminal_theme())
+                                .set_font(TerminalFont::new(FontSettings {
+                                    font_type: egui::FontId::monospace(13.0),
+                                }))
+                                .set_focus(app.focus_terminal);
+                            ui.add(view);
                         });
-                    });
-                ui.add_space(10.0);
+                    app.focus_terminal = false;
+                }
+                None if running => {
+                    ui.add_space(24.0);
+                    empty_state_card(
+                        ui,
+                        "Connecting…",
+                        "Attaching to the session's terminal.",
+                        p,
+                        |_| {},
+                    );
+                }
+                None => {
+                    ui.add_space(24.0);
+                    empty_state_card(
+                        ui,
+                        "Not running",
+                        "Launch the session to start the harness in its own terminal.",
+                        p,
+                        |ui| {
+                            let label = if should_resume(sess) { "Resume Session" } else { "Launch Session" };
+                            if primary_button(ui, label, p).clicked() {
+                                app.launch_session(&sess.id);
+                            }
+                        },
+                    );
+                }
             }
-
-            let pty_chips_h = if sess.transport == TransportKind::RexPty {
-                28.0
-            } else {
-                0.0
-            };
-            let composer_h = 74.0 + pty_chips_h;
-            egui::ScrollArea::vertical()
-                .max_height((ui.available_height() - composer_h - 12.0).max(140.0))
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if sess.transport == TransportKind::RexPty {
-                        let pty_txt = app.manager.pty_output(&sess.id);
-                        let display = if pty_txt.is_empty() {
-                            "Rex PTY ready. Click Launch to attach and stream terminal output."
-                                .to_string()
-                        } else {
-                            pty_txt
-                        };
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(10, 11, 14))
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(14))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(display)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(p.text_secondary),
-                                );
-                            });
-                    } else if app.active_messages.is_empty() {
-                        ui.add_space(24.0);
-                        empty_state_card(
-                            ui,
-                            "No messages yet",
-                            "Launch the session or send a prompt below to start conversing with the agent.",
-                            p,
-                            |ui| {
-                                if !running && primary_button(ui, "Launch Session", p).clicked() {
-                                    app.launch_session(&sess.id);
-                                }
-                            },
-                        );
-                    } else {
-                        for m in &app.active_messages {
-                            render_message(ui, p, m.role, &m.content_json);
-                            ui.add_space(8.0);
-                        }
-                    }
-                });
-
-            ui.add_space(8.0);
-            if sess.transport == TransportKind::RexPty {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("PTY Quick Keys:").size(11.0).color(p.text_muted));
-                    if ui.small_button("Ctrl+C").clicked() {
-                        app.send_pty_raw(vec![0x03]);
-                    }
-                    if ui.small_button("y + Enter").clicked() {
-                        app.send_pty_raw(b"y\n".to_vec());
-                    }
-                    if ui.small_button("n + Enter").clicked() {
-                        app.send_pty_raw(b"n\n".to_vec());
-                    }
-                });
-                ui.add_space(4.0);
-            }
-
-            egui::Frame::NONE
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let send_shortcut =
-                            ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                        let edit = egui::TextEdit::multiline(&mut app.composer_text)
-                            .hint_text("Send prompt to session… (Enter to send, Shift+Enter for newline)")
-                            .desired_rows(2)
-                            .desired_width((ui.available_width() - 88.0).max(120.0));
-                        let resp = ui.add(edit);
-                        let should_send = (resp.has_focus() && send_shortcut)
-                            || primary_button(ui, "Send", p).clicked();
-                        if should_send {
-                            app.send_composer_message();
-                        }
-                    });
-                });
         });
 }
 
-fn render_message(ui: &mut egui::Ui, p: &Palette, role: MessageRole, content_json: &str) {
-    let (role_label, role_col, card_fill, card_border) = match role {
-        MessageRole::User => (
-            "You",
-            p.accent,
-            Color32::from_rgb(28, 25, 24),
-            Color32::from_rgba_unmultiplied(245, 126, 46, 90),
-        ),
-        MessageRole::Assistant => ("Agent", p.ready, p.card, p.border),
-        MessageRole::Tool => ("Tool", p.working, p.surface, p.border_subtle),
-        MessageRole::Permission => ("Permission", p.needs_you, p.needs_you_soft, p.needs_you),
-        MessageRole::System => ("System", p.text_muted, p.surface, p.border_subtle),
-    };
-    let body_text = serde_json::from_str::<serde_json::Value>(content_json)
-        .ok()
-        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-        .unwrap_or_else(|| content_json.to_string());
+const TERM_BG: (u8, u8, u8) = (10, 11, 14);
 
-    egui::Frame::NONE
-        .fill(card_fill)
-        .stroke(Stroke::new(1.0_f32, card_border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(role_label).size(11.0).strong().color(role_col));
-            ui.add_space(3.0);
-            let text = if role == MessageRole::Tool {
-                RichText::new(body_text)
-                    .monospace()
-                    .size(12.0)
-                    .color(p.text_secondary)
-            } else {
-                RichText::new(body_text).size(13.0).color(p.text)
-            };
-            ui.label(text);
-        });
+fn terminal_theme() -> TerminalTheme {
+    TerminalTheme::new(Box::new(ColorPalette {
+        background: format!("#{:02x}{:02x}{:02x}", TERM_BG.0, TERM_BG.1, TERM_BG.2),
+        foreground: "#e6e9ef".into(),
+        black: format!("#{:02x}{:02x}{:02x}", TERM_BG.0, TERM_BG.1, TERM_BG.2),
+        ..ColorPalette::default()
+    }))
 }

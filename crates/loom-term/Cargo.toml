@@ -1,0 +1,13 @@
+[package]
+name = "loom-term"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "Terminal widget for Loom, vendored from egui_term 0.1.0 (MIT) with a pluggable byte transport."
+
+[dependencies]
+alacritty_terminal = "0.25"
+anyhow.workspace = true
+egui = "0.31"
+open = "5"
+portable-pty = "0.9"

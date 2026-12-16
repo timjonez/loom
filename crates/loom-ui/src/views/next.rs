@@ -6,13 +6,15 @@ use crate::widgets::{
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 
-/// Cross-unit inbox: sessions in active units that need approval, recovery or launch.
+/// Cross-unit inbox: sessions in active units that need you, are waiting for
+/// their next prompt, failed, or haven't been launched.
 pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let active = app.active_sessions();
     let by_status = |st: SessionStatus| -> Vec<Session> {
         active.iter().filter(|s| s.status == st).cloned().collect()
     };
     let needs_you = by_status(SessionStatus::NeedsYou);
+    let idle = by_status(SessionStatus::Idle);
     let failed = by_status(SessionStatus::Failed);
     let ready = by_status(SessionStatus::Ready);
 
@@ -23,13 +25,13 @@ pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                 centered_column(ui, 860.0, |ui| {
                     ui.label(RichText::new("Inbox").size(20.0).strong().color(p.text));
                     ui.label(
-                        RichText::new("Sessions across all active units waiting on your approval, recovery, or launch.")
+                        RichText::new("Sessions across all active units waiting on you.")
                             .size(12.5)
                             .color(p.text_muted),
                     );
                     ui.add_space(18.0);
 
-                    if needs_you.is_empty() && failed.is_empty() && ready.is_empty() {
+                    if needs_you.is_empty() && idle.is_empty() && failed.is_empty() && ready.is_empty() {
                         empty_state_card(
                             ui,
                             "All caught up",
@@ -46,6 +48,7 @@ pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                     for (title, list, accent) in [
                         ("Needs Your Input", &needs_you, p.needs_you),
+                        ("Waiting for Your Next Prompt", &idle, p.idle),
                         ("Failed — Needs Attention", &failed, p.failed),
                         ("Ready to Launch", &ready, p.ready),
                     ] {
@@ -79,20 +82,13 @@ fn section_header(
 }
 
 fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palette) {
-    let is_needs_you = sess.status == SessionStatus::NeedsYou;
+    let is_running = sess.status.is_running();
     let is_failed = sess.status == SessionStatus::Failed;
-    let border_col = if is_needs_you {
-        p.needs_you
-    } else if is_failed {
-        p.failed
-    } else {
-        p.border
-    };
-
-    let perm = if is_needs_you {
-        app.manager.pending_permission(&sess.id)
-    } else {
-        None
+    let border_col = match sess.status {
+        SessionStatus::NeedsYou => p.needs_you,
+        SessionStatus::Idle => p.idle,
+        SessionStatus::Failed => p.failed,
+        _ => p.border,
     };
     let host_name = app.host_label(&sess.host_id);
     let unit_label = app
@@ -121,34 +117,22 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                     ui.add_space(6.0);
                     ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
                     ui.label(RichText::new(&unit_label).size(11.5).color(p.text_muted));
-                    if let Some(ref req) = perm {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Permission ({}) : {}", req.tool_name, req.summary))
-                                .size(12.0)
-                                .color(p.needs_you),
-                        );
-                    }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(req) = perm {
-                        if primary_button(ui, "Allow", p).clicked() {
-                            app.respond_permission(&sess.id, req.request_id.clone(), true);
+                    if is_running {
+                        if primary_button(ui, "Open", p).clicked() {
+                            app.open_unit(&sess.unit_id, Some(&sess.id));
                         }
-                        if secondary_button(ui, "Deny", p).clicked() {
-                            app.respond_permission(&sess.id, req.request_id.clone(), false);
-                        }
-                    } else if is_failed {
-                        if primary_button(ui, "Retry", p).clicked() {
+                    } else {
+                        let label = if is_failed { "Retry" } else { "Launch" };
+                        if primary_button(ui, label, p).clicked() {
                             app.launch_session(&sess.id);
+                            app.open_unit(&sess.unit_id, Some(&sess.id));
                         }
-                    } else if !is_needs_you && primary_button(ui, "Launch", p).clicked() {
-                        app.launch_session(&sess.id);
-                    }
-                    let open_label = if is_needs_you { "Review" } else { "Open" };
-                    if secondary_button(ui, open_label, p).clicked() {
-                        app.open_unit(&sess.unit_id, Some(&sess.id));
+                        if secondary_button(ui, "Open", p).clicked() {
+                            app.open_unit(&sess.unit_id, Some(&sess.id));
+                        }
                     }
                 });
             });

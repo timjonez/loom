@@ -15,7 +15,10 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         .filter(|s| {
             matches!(
                 s.status,
-                SessionStatus::NeedsYou | SessionStatus::Ready | SessionStatus::Failed
+                SessionStatus::NeedsYou
+                    | SessionStatus::Idle
+                    | SessionStatus::Ready
+                    | SessionStatus::Failed
             )
         })
         .count();

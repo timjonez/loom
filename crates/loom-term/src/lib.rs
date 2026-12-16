@@ -1,0 +1,20 @@
+//! Terminal widget for Loom.
+//!
+//! Vendored from `egui_term` 0.1.0 (MIT, Copyright (c) Ilya Shvyryalkin), with
+//! the PTY replaced by a pluggable [`TermIo`] so a terminal can show a local
+//! process or a remote stream such as a Rex block.
+
+mod backend;
+mod bindings;
+mod font;
+mod pty;
+mod theme;
+mod types;
+mod view;
+
+pub use backend::{BackendCommand, TermFeeder, TermIo, TerminalBackend, TerminalMode};
+pub use bindings::{Binding, BindingAction, InputKind, KeyboardBinding};
+pub use font::{FontSettings, TerminalFont};
+pub use pty::{PtyChild, PtyCommand, spawn_pty};
+pub use theme::{ColorPalette, TerminalTheme};
+pub use view::TerminalView;

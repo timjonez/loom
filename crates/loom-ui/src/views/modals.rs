@@ -3,7 +3,8 @@ use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_unit_detail_modal};
 use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
 use eframe::egui::{self, RichText, Stroke};
-use loom_core::models::{HarnessKind, Host, Ticket, TransportKind, UnitStatus};
+use loom_core::models::{HarnessKind, Host, Ticket, UnitStatus};
+use loom_harness::command::DEFAULT_MODE;
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_unit_detail_modal(app, ctx, p);
@@ -239,15 +240,31 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     });
                     ui.end_row();
 
-                    field_label(ui, "Transport", p);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.transport, TransportKind::Structured, "Structured Chat");
-                        ui.selectable_value(&mut form.transport, TransportKind::RexPty, "Rex PTY (SSH-safe)");
-                    });
+                    field_label(ui, "Model", p);
+                    if form.harness == HarnessKind::OpenCode {
+                        ui.label(
+                            RichText::new("Set in opencode's own config")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0));
+                    }
                     ui.end_row();
 
-                    field_label(ui, "Model", p);
-                    ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0));
+                    field_label(ui, "Permissions", p);
+                    let modes = permission_modes(form.harness);
+                    if !modes.contains(&form.mode.as_str()) {
+                        form.mode = DEFAULT_MODE.into();
+                    }
+                    egui::ComboBox::from_id_salt("add_sess_mode")
+                        .selected_text(form.mode.clone())
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            for m in modes {
+                                ui.selectable_value(&mut form.mode, (*m).to_string(), *m);
+                            }
+                        });
                     ui.end_row();
 
                     field_label(ui, "Host", p);
@@ -586,7 +603,7 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Delete \"{title}\" and its chat history? This cannot be undone."
+                    "Delete \"{title}\"? Its terminal is closed and this cannot be undone."
                 ))
                 .size(13.0)
                 .color(p.text_secondary),
@@ -613,5 +630,14 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         });
     if !open {
         app.pending_delete_session_id = None;
+    }
+}
+
+/// The permission modes each harness accepts, as its CLI spells them.
+fn permission_modes(harness: HarnessKind) -> &'static [&'static str] {
+    match harness {
+        HarnessKind::Claude => &[DEFAULT_MODE, "acceptEdits", "auto", "plan", "bypassPermissions"],
+        HarnessKind::Agy => &[DEFAULT_MODE, "accept-edits", "auto", "plan"],
+        HarnessKind::OpenCode => &[DEFAULT_MODE, "auto"],
     }
 }
