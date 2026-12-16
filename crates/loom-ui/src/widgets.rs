@@ -182,6 +182,113 @@ pub fn text_input(
     ui.add(edit)
 }
 
+/// Filter dropdown that automatically adds an inline search bar when there are
+/// more than 6 options. Ephemeral search text is stored in egui memory and
+/// cleared when a selection is made.
+#[allow(clippy::too_many_arguments)]
+pub fn searchable_filter_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    prefix: &str,
+    all_label: &str,
+    selected: &mut Option<String>,
+    pinned_options: &[&str],
+    options: &std::collections::BTreeSet<String>,
+    width: f32,
+    p: &Palette,
+) {
+    let selected_text = match selected.as_deref() {
+        Some(v) => format!("{prefix}: {v}"),
+        None => format!("{prefix}: {all_label}"),
+    };
+    let query_id = egui::Id::new((id, "dropdown_search_query"));
+    let show_search = options.len() + pinned_options.len() > 6;
+
+    let mut combo = egui::ComboBox::from_id_salt(id)
+        .selected_text(selected_text)
+        .width(width);
+    if show_search {
+        combo = combo.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    }
+    combo.show_ui(ui, |ui| {
+            let mut query = if show_search {
+                ui.data(|d| d.get_temp::<String>(query_id).unwrap_or_default())
+            } else {
+                String::new()
+            };
+
+            if show_search {
+                let popup_w = (width.max(210.0)).min(280.0);
+                search_bar(
+                    ui,
+                    &mut query,
+                    &format!("Filter {}…", prefix.to_lowercase()),
+                    popup_w,
+                    p,
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+            }
+
+            let q = query.trim().to_lowercase();
+            let mut picked = false;
+
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if q.is_empty() || all_label.to_lowercase().contains(&q) {
+                        if ui.selectable_label(selected.is_none(), all_label).clicked() {
+                            *selected = None;
+                            picked = true;
+                        }
+                    }
+
+                    let mut any_shown = q.is_empty() || all_label.to_lowercase().contains(&q);
+
+                    for &pin in pinned_options {
+                        if q.is_empty() || pin.to_lowercase().contains(&q) {
+                            any_shown = true;
+                            let is_sel = selected.as_deref() == Some(pin);
+                            if ui.selectable_label(is_sel, pin).clicked() {
+                                *selected = Some(pin.to_string());
+                                picked = true;
+                            }
+                        }
+                    }
+
+                    for opt in options {
+                        if q.is_empty() || opt.to_lowercase().contains(&q) {
+                            any_shown = true;
+                            let is_sel = selected.as_deref() == Some(opt.as_str());
+                            if ui.selectable_label(is_sel, opt).clicked() {
+                                *selected = Some(opt.clone());
+                                picked = true;
+                            }
+                        }
+                    }
+
+                    if !any_shown {
+                        ui.label(
+                            RichText::new("No matches")
+                                .size(12.0)
+                                .italics()
+                                .color(p.text_muted),
+                        );
+                    }
+                });
+
+            if show_search {
+                if picked {
+                    ui.data_mut(|d| d.remove::<String>(query_id));
+                    ui.memory_mut(|m| m.close_popup());
+                } else {
+                    ui.data_mut(|d| d.insert_temp(query_id, query));
+                }
+            }
+        });
+}
+
 /// Centers a column of content up to `max_width`, never hugging the left edge on wide windows.
 pub fn centered_column(
     ui: &mut egui::Ui,

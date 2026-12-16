@@ -1,7 +1,10 @@
 use crate::app::{LoomApp, Tab, TicketUnitFilter};
 use crate::theme::Palette;
 use crate::views::board::provider_badge;
-use crate::widgets::{centered_column, pill_badge, primary_button, search_bar, secondary_button};
+use crate::widgets::{
+    centered_column, pill_badge, primary_button, search_bar, searchable_filter_dropdown,
+    secondary_button,
+};
 use chrono::DateTime;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use loom_core::models::{Ticket, TicketProvider, UnitStatus};
@@ -120,53 +123,32 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             toggle_pill_btn(ui, &mut app.tracker_open_only, "Open only", p);
-                            // Project filter
-                            let proj_label = app
-                                .tracker_project_filter
-                                .as_deref()
-                                .unwrap_or("All projects");
-                            egui::ComboBox::from_id_salt("tracker_project_filter")
-                                .selected_text(format!("Project: {proj_label}"))
-                                .width(175.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut app.tracker_project_filter,
-                                        None,
-                                        "All projects",
-                                    );
-                                    for proj in &projects {
-                                        ui.selectable_value(
-                                            &mut app.tracker_project_filter,
-                                            Some(proj.clone()),
-                                            proj,
-                                        );
-                                    }
-                                });
 
-                            // Status filter
-                            let status_label = app
-                                .tracker_status_filter
-                                .as_deref()
-                                .unwrap_or("All statuses");
-                            egui::ComboBox::from_id_salt("tracker_status_filter")
-                                .selected_text(format!("Status: {status_label}"))
-                                .width(165.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut app.tracker_status_filter,
-                                        None,
-                                        "All statuses",
-                                    );
-                                    for st in &statuses {
-                                        ui.selectable_value(
-                                            &mut app.tracker_status_filter,
-                                            Some(st.clone()),
-                                            st,
-                                        );
-                                    }
-                                });
+                            searchable_filter_dropdown(
+                                ui,
+                                "tracker_project_filter",
+                                "Project",
+                                "All projects",
+                                &mut app.tracker_project_filter,
+                                &[],
+                                &projects,
+                                180.0,
+                                p,
+                            );
 
-                            // Priority filter
+                            searchable_filter_dropdown(
+                                ui,
+                                "tracker_status_filter",
+                                "Status",
+                                "All statuses",
+                                &mut app.tracker_status_filter,
+                                &[],
+                                &statuses,
+                                165.0,
+                                p,
+                            );
+
+                            // Priority filter (5 fixed items)
                             let prio_label = app
                                 .tracker_priority_filter
                                 .as_deref()
@@ -189,61 +171,29 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     }
                                 });
 
-                            // Assignee filter
-                            let assignee_label = app
-                                .tracker_assignee_filter
-                                .as_deref()
-                                .unwrap_or("All assignees");
-                            egui::ComboBox::from_id_salt("tracker_assignee_filter")
-                                .selected_text(format!("Assignee: {assignee_label}"))
-                                .width(175.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut app.tracker_assignee_filter,
-                                        None,
-                                        "All assignees",
-                                    );
-                                    ui.selectable_value(
-                                        &mut app.tracker_assignee_filter,
-                                        Some("Unassigned".to_string()),
-                                        "Unassigned",
-                                    );
-                                    for person in &assignees {
-                                        ui.selectable_value(
-                                            &mut app.tracker_assignee_filter,
-                                            Some(person.clone()),
-                                            person,
-                                        );
-                                    }
-                                });
+                            searchable_filter_dropdown(
+                                ui,
+                                "tracker_assignee_filter",
+                                "Assignee",
+                                "All assignees",
+                                &mut app.tracker_assignee_filter,
+                                &["Unassigned"],
+                                &assignees,
+                                180.0,
+                                p,
+                            );
 
-                            // Label filter
-                            let label_text = app
-                                .tracker_label_filter
-                                .as_deref()
-                                .unwrap_or("All labels");
-                            egui::ComboBox::from_id_salt("tracker_label_filter")
-                                .selected_text(format!("Label: {label_text}"))
-                                .width(165.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut app.tracker_label_filter,
-                                        None,
-                                        "All labels",
-                                    );
-                                    ui.selectable_value(
-                                        &mut app.tracker_label_filter,
-                                        Some("No labels".to_string()),
-                                        "No labels",
-                                    );
-                                    for lbl in &all_labels {
-                                        ui.selectable_value(
-                                            &mut app.tracker_label_filter,
-                                            Some(lbl.clone()),
-                                            lbl,
-                                        );
-                                    }
-                                });
+                            searchable_filter_dropdown(
+                                ui,
+                                "tracker_label_filter",
+                                "Label",
+                                "All labels",
+                                &mut app.tracker_label_filter,
+                                &["No labels"],
+                                &all_labels,
+                                170.0,
+                                p,
+                            );
 
                             // Unit link filter
                             let unit_label = match app.tracker_unit_filter {
