@@ -1,6 +1,7 @@
 mod app;
 mod theme;
 mod views;
+mod widgets;
 
 use app::LoomApp;
 use eframe::egui;

@@ -1,5 +1,6 @@
-use crate::theme::{configure_theme, palette};
+use crate::theme::{Palette, configure_theme, palette};
 use crate::views::{chats, graph, next, topbar, tracker};
+use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
 use chrono::Utc;
 use eframe::egui;
 use loom_core::hosts::{discover_ssh_hosts, local_host};
@@ -91,6 +92,10 @@ pub struct LoomApp {
     pub huly_token_input: String,
     pub new_ticket_key: String,
     pub new_ticket_title: String,
+    pub pending_delete_session_id: Option<String>,
+    pub chat_search: String,
+    pub tracker_search: String,
+    pub tracker_provider_filter: Option<TicketProvider>,
     theme_configured: bool,
 }
 
@@ -164,9 +169,17 @@ impl LoomApp {
             huly_token_input: tracker_cfg.huly_token.unwrap_or_default(),
             new_ticket_key: String::new(),
             new_ticket_title: String::new(),
+            pending_delete_session_id: None,
+            chat_search: String::new(),
+            tracker_search: String::new(),
+            tracker_provider_filter: None,
             theme_configured: false,
         };
         app.reload();
+        if app.selected_ticket_id.is_none() {
+            app.selected_ticket_id = app.tickets.first().map(|t| t.id.clone());
+            app.reload();
+        }
         app
     }
 
@@ -188,9 +201,6 @@ impl LoomApp {
     pub fn reload(&mut self) {
         self.hosts = self.store.list_hosts().unwrap_or_default();
         self.tickets = self.store.list_tickets().unwrap_or_default();
-        if self.selected_ticket_id.is_none() {
-            self.selected_ticket_id = self.tickets.first().map(|t| t.id.clone());
-        }
         self.sessions = self
             .store
             .list_sessions(self.selected_ticket_id.as_deref())
@@ -533,19 +543,36 @@ impl eframe::App for LoomApp {
 
         let p = palette();
         egui::TopBottomPanel::top("loom_topbar")
-            .exact_height(50.0)
-            .frame(egui::Frame::NONE.fill(p.surface).inner_margin(egui::Margin::symmetric(16, 8)))
+            .exact_height(52.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
             .show(ctx, |ui| {
                 topbar::render_topbar(self, ui, &p);
             });
 
         if let Some(banner) = self.status_banner.clone() {
             egui::TopBottomPanel::bottom("loom_status_bar")
-                .exact_height(28.0)
-                .frame(egui::Frame::NONE.fill(p.surface).inner_margin(egui::Margin::symmetric(16, 4)))
+                .exact_height(32.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .inner_margin(egui::Margin::symmetric(16, 6)),
+                )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(banner).size(11.5).color(p.text_muted));
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
+                        ui.label(
+                            egui::RichText::new(banner)
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
                                 self.status_banner = None;
@@ -564,14 +591,15 @@ impl eframe::App for LoomApp {
                 Tab::Tracker => tracker::render_tracker(self, ui, &p),
             });
 
-        render_new_session_modal(self, ctx);
-        render_hosts_modal(self, ctx);
+        render_new_session_modal(self, ctx, &p);
+        render_hosts_modal(self, ctx, &p);
+        render_delete_confirm_modal(self, ctx, &p);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 
-fn render_new_session_modal(app: &mut LoomApp, ctx: &egui::Context) {
+fn render_new_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     if !app.new_session.open {
         return;
     }
@@ -580,85 +608,104 @@ fn render_new_session_modal(app: &mut LoomApp, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(420.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(460.0)
         .show(ctx, |ui| {
-            egui::Grid::new("new_sess_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Title");
-                ui.text_edit_singleline(&mut app.new_session.title);
-                ui.end_row();
+            egui::Grid::new("new_sess_grid")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Title").color(p.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_session.title)
+                            .hint_text("e.g. Implement auth middleware")
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
 
-                ui.label("Harness");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut app.new_session.harness, HarnessKind::Claude, "claude");
-                    ui.selectable_value(&mut app.new_session.harness, HarnessKind::OpenCode, "opencode");
-                    ui.selectable_value(&mut app.new_session.harness, HarnessKind::Agy, "agy");
-                });
-                ui.end_row();
-
-                ui.label("Transport");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut app.new_session.transport, TransportKind::Structured, "Structured Chat");
-                    ui.selectable_value(&mut app.new_session.transport, TransportKind::RexPty, "Rex PTY (SSH-safe)");
-                });
-                ui.end_row();
-
-                ui.label("Role");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut app.new_session.role, NodeRole::Head, "HEAD");
-                    ui.selectable_value(&mut app.new_session.role, NodeRole::Thread, "THREAD");
-                    ui.selectable_value(&mut app.new_session.role, NodeRole::Waiting, "WAITING");
-                });
-                ui.end_row();
-
-                ui.label("Model");
-                ui.text_edit_singleline(&mut app.new_session.model);
-                ui.end_row();
-
-                ui.label("Directory (cwd)");
-                ui.text_edit_singleline(&mut app.new_session.cwd);
-                ui.end_row();
-
-                ui.label("Parent / Blocker");
-                let parent_lbl = app
-                    .new_session
-                    .parent_id
-                    .as_ref()
-                    .and_then(|pid| app.sessions.iter().find(|s| &s.id == pid))
-                    .map(|s| s.title.clone())
-                    .unwrap_or_else(|| "None (root)".into());
-                egui::ComboBox::from_id_salt("new_sess_parent")
-                    .selected_text(parent_lbl)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.new_session.parent_id, None, "None (root)");
-                        for s in &app.sessions {
-                            ui.selectable_value(&mut app.new_session.parent_id, Some(s.id.clone()), &s.title);
-                        }
-                    });
-                ui.end_row();
-
-                if app.new_session.parent_id.is_some() {
-                    ui.label("Edge Type");
+                    ui.label(egui::RichText::new("Harness").color(p.text_secondary));
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Tree, "Tree");
-                        ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Dependency, "Blocks (Dependency)");
+                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::Claude, "claude");
+                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::OpenCode, "opencode");
+                        ui.selectable_value(&mut app.new_session.harness, HarnessKind::Agy, "agy");
                     });
                     ui.end_row();
-                }
 
-                ui.label("Initial Prompt");
-                ui.text_edit_multiline(&mut app.new_session.prompt);
-                ui.end_row();
-            });
+                    ui.label(egui::RichText::new("Transport").color(p.text_secondary));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut app.new_session.transport, TransportKind::Structured, "Structured Chat");
+                        ui.selectable_value(&mut app.new_session.transport, TransportKind::RexPty, "Rex PTY (SSH-safe)");
+                    });
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Role").color(p.text_secondary));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut app.new_session.role, NodeRole::Head, "HEAD");
+                        ui.selectable_value(&mut app.new_session.role, NodeRole::Thread, "THREAD");
+                        ui.selectable_value(&mut app.new_session.role, NodeRole::Waiting, "WAITING");
+                    });
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Model").color(p.text_secondary));
+                    ui.add(egui::TextEdit::singleline(&mut app.new_session.model).desired_width(300.0));
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Directory (cwd)").color(p.text_secondary));
+                    ui.add(egui::TextEdit::singleline(&mut app.new_session.cwd).desired_width(300.0));
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Parent / Blocker").color(p.text_secondary));
+                    let parent_lbl = app
+                        .new_session
+                        .parent_id
+                        .as_ref()
+                        .and_then(|pid| app.sessions.iter().find(|s| &s.id == pid))
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| "None (root)".into());
+                    egui::ComboBox::from_id_salt("new_sess_parent")
+                        .selected_text(parent_lbl)
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.new_session.parent_id, None, "None (root)");
+                            for s in &app.sessions {
+                                ui.selectable_value(&mut app.new_session.parent_id, Some(s.id.clone()), &s.title);
+                            }
+                        });
+                    ui.end_row();
+
+                    if app.new_session.parent_id.is_some() {
+                        ui.label(egui::RichText::new("Edge Type").color(p.text_secondary));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Tree, "Tree");
+                            ui.selectable_value(&mut app.new_session.edge_type, EdgeType::Dependency, "Blocks (Dependency)");
+                        });
+                        ui.end_row();
+                    }
+
+                    ui.label(egui::RichText::new("Initial Prompt").color(p.text_secondary));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut app.new_session.prompt)
+                            .hint_text("Optional instructions for the agent…")
+                            .desired_rows(3)
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
             ui.checkbox(&mut app.new_session.use_worktree, "Isolate in git worktree");
             ui.checkbox(&mut app.new_session.auto_launch, "Launch immediately if Ready");
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Create Session").clicked() {
-                    app.create_session_from_form();
-                }
-                if ui.button("Cancel").clicked() {
-                    app.new_session.open = false;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, "Create Session", p).clicked() {
+                        app.create_session_from_form();
+                    }
+                    if secondary_button(ui, "Cancel", p).clicked() {
+                        app.new_session.open = false;
+                    }
+                });
             });
         });
     if !open {
@@ -666,7 +713,7 @@ fn render_new_session_modal(app: &mut LoomApp, ctx: &egui::Context) {
     }
 }
 
-fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context) {
+fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     if !app.show_hosts_modal {
         return;
     }
@@ -679,27 +726,63 @@ fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context) {
     egui::Window::new("Hosts & Rex Servers")
         .open(&mut open)
         .collapsible(false)
-        .default_width(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(500.0)
         .show(ctx, |ui| {
-            if ui.button("Check Rex Availability").clicked() {
-                refresh = true;
-            }
-            ui.separator();
-            for h in hosts {
-                ui.horizontal(|ui| {
-                    let uri = h.ssh_uri.as_deref().unwrap_or("local");
-                    ui.label(egui::RichText::new(&h.name).strong());
-                    ui.label(uri);
-                    let status_txt = match rex_map.get(&h.id) {
-                        Some(true) => "rex: ok",
-                        Some(false) => "rex: missing",
-                        None => "rex: unchecked",
-                    };
-                    ui.label(status_txt);
-                    if h.ssh_uri.is_some() && ui.small_button("Install Rex").clicked() {
-                        install_target = Some(h);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Discovered from ~/.ssh/config")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, "Check Rex Availability", p).clicked() {
+                        refresh = true;
                     }
                 });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            for h in hosts {
+                egui::Frame::NONE
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let uri = h.ssh_uri.as_deref().unwrap_or("local");
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&h.name).strong().color(p.text));
+                                ui.label(egui::RichText::new(uri).size(11.5).color(p.text_muted));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if h.ssh_uri.is_some()
+                                    && secondary_button(ui, "Install Rex", p).clicked()
+                                {
+                                    install_target = Some(h.clone());
+                                }
+                                match rex_map.get(&h.id) {
+                                    Some(true) => {
+                                        pill_badge(ui, "rex ready", p.finished, p.finished_soft)
+                                    }
+                                    Some(false) => {
+                                        pill_badge(ui, "rex missing", p.needs_you, p.needs_you_soft)
+                                    }
+                                    None => pill_badge(
+                                        ui,
+                                        "unchecked",
+                                        p.text_muted,
+                                        p.elevated,
+                                    ),
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
             }
         });
     app.show_hosts_modal = open;
@@ -708,6 +791,50 @@ fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context) {
     }
     if let Some(h) = install_target {
         app.install_rex_on_host(h);
+    }
+}
+
+fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    let Some(sid) = app.pending_delete_session_id.clone() else {
+        return;
+    };
+    let title = app
+        .sessions
+        .iter()
+        .find(|s| s.id == sid)
+        .map(|s| s.title.clone())
+        .unwrap_or_else(|| "this session".into());
+
+    let mut open = true;
+    egui::Window::new("Delete Session?")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Are you sure you want to delete \"{title}\"? This removes the node and its edges from the graph."
+                ))
+                .size(13.0)
+                .color(p.text_secondary),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if danger_button(ui, "Delete Session", p).clicked() {
+                        app.delete_session(&sid);
+                        app.pending_delete_session_id = None;
+                    }
+                    if secondary_button(ui, "Cancel", p).clicked() {
+                        app.pending_delete_session_id = None;
+                    }
+                });
+            });
+        });
+    if !open {
+        app.pending_delete_session_id = None;
     }
 }
 
