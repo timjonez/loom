@@ -1,12 +1,14 @@
 use crate::app::{LinkChoice, LoomApp};
 use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_unit_detail_modal};
+use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
 use eframe::egui::{self, RichText, Stroke};
 use loom_core::models::{Host, Ticket, UnitStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_unit_detail_modal(app, ctx, p);
+    render_ticket_detail_modal(app, ctx, p);
     render_new_unit_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
