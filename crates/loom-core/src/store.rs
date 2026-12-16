@@ -1,13 +1,13 @@
 use crate::models::{
-    HarnessKind, Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink,
-    UnitLinkKind, UnitStatus,
+    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
+    UnitStatus,
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -61,11 +61,7 @@ CREATE TABLE sessions (
     unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
     host_id TEXT NOT NULL REFERENCES hosts(id),
     title TEXT NOT NULL,
-    harness TEXT NOT NULL,
-    model TEXT NOT NULL,
-    mode TEXT NOT NULL,
     status TEXT NOT NULL,
-    harness_session_id TEXT,
     rex_session_id TEXT,
     rex_block_id TEXT,
     cwd TEXT NOT NULL,
@@ -76,7 +72,7 @@ CREATE TABLE sessions (
 CREATE INDEX idx_sessions_unit ON sessions(unit_id);
 "#;
 
-const SESSION_COLS: &str = "id, unit_id, host_id, title, harness, model, mode, status, harness_session_id, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at";
+const SESSION_COLS: &str = "id, unit_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at";
 const UNIT_COLS: &str =
     "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at";
 const TICKET_COLS: &str =
@@ -373,16 +369,12 @@ impl SqliteStore {
             &format!(
                 r#"
             INSERT INTO sessions ({SESSION_COLS})
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 unit_id = excluded.unit_id,
                 host_id = excluded.host_id,
                 title = excluded.title,
-                harness = excluded.harness,
-                model = excluded.model,
-                mode = excluded.mode,
                 status = excluded.status,
-                harness_session_id = excluded.harness_session_id,
                 rex_session_id = excluded.rex_session_id,
                 rex_block_id = excluded.rex_block_id,
                 cwd = excluded.cwd,
@@ -395,11 +387,7 @@ impl SqliteStore {
                 s.unit_id,
                 s.host_id,
                 s.title,
-                s.harness.as_str(),
-                s.model,
-                s.mode,
                 s.status.as_str(),
-                s.harness_session_id,
                 s.rex_session_id,
                 s.rex_block_id,
                 s.cwd,
@@ -490,17 +478,13 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         unit_id: r.get(1)?,
         host_id: r.get(2)?,
         title: r.get(3)?,
-        harness: HarnessKind::from_str(&r.get::<_, String>(4)?),
-        model: r.get(5)?,
-        mode: r.get(6)?,
-        status: SessionStatus::from_str(&r.get::<_, String>(7)?),
-        harness_session_id: r.get(8)?,
-        rex_session_id: r.get(9)?,
-        rex_block_id: r.get(10)?,
-        cwd: r.get(11)?,
-        worktree_path: r.get(12)?,
-        created_at: r.get(13)?,
-        updated_at: r.get(14)?,
+        status: SessionStatus::from_str(&r.get::<_, String>(4)?),
+        rex_session_id: r.get(5)?,
+        rex_block_id: r.get(6)?,
+        cwd: r.get(7)?,
+        worktree_path: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
     })
 }
 
@@ -515,6 +499,17 @@ fn unique_ticket_err(e: rusqlite::Error, ticket_id: Option<&str>) -> anyhow::Err
     }
 }
 
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for c in cols {
+        if c? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -527,6 +522,42 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(TICKETS_SQL)?;
         tx.execute_batch(UNITS_SQL)?;
         tx.execute_batch(SESSIONS_SQL)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
+    } else if version == 1 {
+        let has_rex_sid = table_has_column(conn, "sessions", "rex_session_id")?;
+        let rex_sid_expr = if has_rex_sid { "rex_session_id" } else { "NULL" };
+        let tx = conn.transaction()?;
+        tx.execute_batch("DROP TABLE IF EXISTS messages;")?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE sessions_v2 (
+                id TEXT PRIMARY KEY,
+                unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+                host_id TEXT NOT NULL REFERENCES hosts(id),
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rex_session_id TEXT,
+                rex_block_id TEXT,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            "#,
+        )?;
+        tx.execute_batch(&format!(
+            "INSERT INTO sessions_v2 ({SESSION_COLS})
+             SELECT id, unit_id, host_id, title, status, {rex_sid_expr}, rex_block_id, cwd, worktree_path, created_at, updated_at
+             FROM sessions;"
+        ))?;
+        tx.execute_batch(
+            r#"
+            DROP TABLE sessions;
+            ALTER TABLE sessions_v2 RENAME TO sessions;
+            CREATE INDEX idx_sessions_unit ON sessions(unit_id);
+            "#,
+        )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -581,11 +612,7 @@ mod tests {
             unit_id: unit_id.into(),
             host_id: "local".into(),
             title: id.into(),
-            harness: HarnessKind::Claude,
-            model: "sonnet".into(),
-            mode: "auto".into(),
             status: SessionStatus::Ready,
-            harness_session_id: None,
             rex_session_id: None,
             rex_block_id: None,
             cwd: "/tmp".into(),
@@ -747,11 +774,7 @@ mod tests {
                 unit_id: "u1".into(),
                 host_id: "ssh:devbox".into(),
                 title: "Remote".into(),
-                harness: HarnessKind::Claude,
-                model: "sonnet-4".into(),
-                mode: "auto".into(),
                 status: SessionStatus::Ready,
-                harness_session_id: None,
                 rex_session_id: None,
                 rex_block_id: None,
                 cwd: "/tmp".into(),
@@ -769,5 +792,100 @@ mod tests {
 
         store.delete_host("local").unwrap();
         assert_eq!(store.list_hosts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_without_rex_session_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(TICKETS_SQL).unwrap();
+        conn.execute_batch(UNITS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+                host_id TEXT NOT NULL REFERENCES hosts(id),
+                title TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                model TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                status TEXT NOT NULL,
+                harness_session_id TEXT,
+                rex_block_id TEXT,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                body TEXT NOT NULL
+            );
+            INSERT INTO hosts VALUES ('local', 'Local', 'local', NULL, 1, '/tmp');
+            INSERT INTO units VALUES ('u1', 'Unit', NULL, 'local', '/tmp', 'active', 1, 1);
+            INSERT INTO sessions VALUES ('s1', 'u1', 'local', 'Old', 'claude', 'sonnet', 'default', 'structured', 'ready', NULL, NULL, '/tmp', NULL, 1, 2);
+            INSERT INTO messages VALUES ('m1', 's1', 'hello');
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+        let s = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s.title, "Old");
+        assert_eq!(s.rex_session_id, None);
+        // Inserting a new session with rex_session_id now succeeds.
+        store
+            .upsert_session(&Session {
+                rex_session_id: Some("rex-1".into()),
+                ..session("s2", "u1")
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_session("s2").unwrap().unwrap().rex_session_id.as_deref(),
+            Some("rex-1")
+        );
+    }
+
+    #[test]
+    fn migrates_v1_with_rex_session_id_preserving_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(TICKETS_SQL).unwrap();
+        conn.execute_batch(UNITS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+                host_id TEXT NOT NULL REFERENCES hosts(id),
+                title TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                model TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                harness_session_id TEXT,
+                rex_session_id TEXT,
+                rex_block_id TEXT,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO hosts VALUES ('local', 'Local', 'local', NULL, 1, '/tmp');
+            INSERT INTO units VALUES ('u1', 'Unit', NULL, 'local', '/tmp', 'active', 1, 1);
+            INSERT INTO sessions VALUES ('s1', 'u1', 'local', 'Existing', 'claude', 'sonnet', 'default', 'working', 'h1', 'rex-s1', 'rex-b1', '/tmp', NULL, 1, 2);
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+        let s = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s.rex_session_id.as_deref(), Some("rex-s1"));
+        assert_eq!(s.rex_block_id.as_deref(), Some("rex-b1"));
     }
 }

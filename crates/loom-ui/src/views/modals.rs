@@ -3,8 +3,7 @@ use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_unit_detail_modal};
 use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
 use eframe::egui::{self, RichText, Stroke};
-use loom_core::models::{HarnessKind, Host, Ticket, UnitStatus};
-use loom_harness::command::DEFAULT_MODE;
+use loom_core::models::{Host, Ticket, UnitStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_unit_detail_modal(app, ctx, p);
@@ -207,14 +206,12 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
         app.add_session.open = false;
         return;
     };
-    let has_ticket = unit.ticket_id.is_some();
     let hosts = app.hosts.clone();
     let mut open = true;
     let mut create = false;
     let mut new_host: Option<String> = None;
-    let mut insert_ticket = false;
 
-    modal("Add Session", 480.0)
+    modal("Add Session", 460.0)
         .open(&mut open)
         .show(ctx, |ui| {
             ui.label(RichText::new(app.unit_label(&unit)).size(12.5).color(p.text_muted));
@@ -227,44 +224,9 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     field_label(ui, "Title", p);
                     ui.add(
                         egui::TextEdit::singleline(&mut form.title)
-                            .hint_text("e.g. Implement auth middleware")
+                            .hint_text("e.g. Shell, Tests, Agent")
                             .desired_width(300.0),
                     );
-                    ui.end_row();
-
-                    field_label(ui, "Harness", p);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut form.harness, HarnessKind::Claude, "claude");
-                        ui.selectable_value(&mut form.harness, HarnessKind::OpenCode, "opencode");
-                        ui.selectable_value(&mut form.harness, HarnessKind::Agy, "agy");
-                    });
-                    ui.end_row();
-
-                    field_label(ui, "Model", p);
-                    if form.harness == HarnessKind::OpenCode {
-                        ui.label(
-                            RichText::new("Set in opencode's own config")
-                                .size(12.0)
-                                .color(p.text_muted),
-                        );
-                    } else {
-                        ui.add(egui::TextEdit::singleline(&mut form.model).desired_width(300.0));
-                    }
-                    ui.end_row();
-
-                    field_label(ui, "Permissions", p);
-                    let modes = permission_modes(form.harness);
-                    if !modes.contains(&form.mode.as_str()) {
-                        form.mode = DEFAULT_MODE.into();
-                    }
-                    egui::ComboBox::from_id_salt("add_sess_mode")
-                        .selected_text(form.mode.clone())
-                        .width(300.0)
-                        .show_ui(ui, |ui| {
-                            for m in modes {
-                                ui.selectable_value(&mut form.mode, (*m).to_string(), *m);
-                            }
-                        });
                     ui.end_row();
 
                     field_label(ui, "Host", p);
@@ -272,33 +234,25 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     ui.end_row();
 
                     field_label(ui, "Directory", p);
-                    ui.add(egui::TextEdit::singleline(&mut form.cwd).desired_width(300.0));
-                    ui.end_row();
-
-                    field_label(ui, "Initial prompt", p);
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut form.prompt)
-                                .hint_text("Optional instructions for the agent…")
-                                .desired_rows(4)
-                                .desired_width(300.0),
-                        );
-                        if has_ticket && ui.small_button("Insert ticket context").clicked() {
-                            insert_ticket = true;
-                        }
-                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.cwd)
+                            .hint_text("/path/to/repo")
+                            .desired_width(300.0),
+                    );
                     ui.end_row();
                 });
             ui.add_space(6.0);
             ui.checkbox(&mut form.use_worktree, "Isolate in its own git worktree");
-            ui.checkbox(&mut form.auto_launch, "Launch immediately");
+            let can_create = !form.cwd.trim().is_empty();
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
             button_row(ui, |ui| {
-                if primary_button(ui, "Create Session", p).clicked() {
-                    create = true;
-                }
+                ui.add_enabled_ui(can_create, |ui| {
+                    if primary_button(ui, "Create Session", p).clicked() {
+                        create = true;
+                    }
+                });
                 if secondary_button(ui, "Cancel", p).clicked() {
                     form.open = false;
                 }
@@ -307,9 +261,6 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
 
     if let Some(h) = new_host {
         app.set_add_session_host(h);
-    }
-    if insert_ticket {
-        app.insert_ticket_context();
     }
     app.probe_worktree_default();
     if !open {
@@ -630,14 +581,5 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         });
     if !open {
         app.pending_delete_session_id = None;
-    }
-}
-
-/// The permission modes each harness accepts, as its CLI spells them.
-fn permission_modes(harness: HarnessKind) -> &'static [&'static str] {
-    match harness {
-        HarnessKind::Claude => &[DEFAULT_MODE, "acceptEdits", "auto", "plan", "bypassPermissions"],
-        HarnessKind::Agy => &[DEFAULT_MODE, "accept-edits", "auto", "plan"],
-        HarnessKind::OpenCode => &[DEFAULT_MODE, "auto"],
     }
 }

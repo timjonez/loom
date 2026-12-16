@@ -403,7 +403,7 @@ fn paint_satellite(
         &clip,
         Pos2::new(x, rect.top() + 28.0 * zoom),
         Align2::LEFT_TOP,
-        format!("{} · {}", sess.harness.as_str(), sess.status.display_label()),
+        sess.status.display_label(),
         FontId::proportional(10.5 * zoom),
         status_col,
         max_w,
@@ -666,7 +666,6 @@ fn unit_inspector(
 fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palette, a: &mut Actions) {
     ui.horizontal(|ui| {
         status_pill(ui, sess.status, None, p);
-        pill_badge(ui, sess.harness.as_str(), p.text_secondary, p.elevated);
         close_button(ui, a);
     });
     ui.add_space(6.0);
@@ -683,8 +682,6 @@ fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palet
         .num_columns(2)
         .spacing([10.0, 4.0])
         .show(ui, |ui| {
-            meta_row(ui, "Model", &sess.model, p);
-            meta_row(ui, "Permissions", &sess.mode, p);
             meta_row(ui, "Host", &host, p);
             meta_row(ui, "CWD", &sess.cwd, p);
             if let Some(wt) = &sess.worktree_path {

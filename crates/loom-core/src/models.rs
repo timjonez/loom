@@ -147,32 +147,6 @@ pub struct UnitLink {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Claude,
-    OpenCode,
-    Agy,
-}
-
-impl HarnessKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            HarnessKind::Claude => "claude",
-            HarnessKind::OpenCode => "opencode",
-            HarnessKind::Agy => "agy",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "opencode" => HarnessKind::OpenCode,
-            "agy" => HarnessKind::Agy,
-            _ => HarnessKind::Claude,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Ready,
     Working,
@@ -232,12 +206,8 @@ pub struct Session {
     pub unit_id: String,
     pub host_id: String,
     pub title: String,
-    pub harness: HarnessKind,
-    pub model: String,
-    pub mode: String,
     pub status: SessionStatus,
-    pub harness_session_id: Option<String>,
-    /// The Rex session and block the harness runs in, when the host has Rex.
+    /// The Rex session and block the terminal runs in, when the host has Rex.
     pub rex_session_id: Option<String>,
     pub rex_block_id: Option<String>,
     pub cwd: String,
