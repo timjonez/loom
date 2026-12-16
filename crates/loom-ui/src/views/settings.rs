@@ -288,6 +288,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.huly_workspace_input)
+                                            .hint_text("workspace-slug")
                                             .desired_width(360.0),
                                     );
                                     ui.end_row();
@@ -300,6 +301,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.huly_token_input)
                                             .password(true)
+                                            .hint_text("Bearer API token")
                                             .desired_width(360.0),
                                     );
                                     ui.end_row();
