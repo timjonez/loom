@@ -211,6 +211,7 @@ pub struct LoomApp {
     pub tracker_status_filter: Option<String>,
     pub tracker_priority_filter: Option<String>,
     pub tracker_assignee_filter: Option<String>,
+    pub tracker_label_filter: Option<String>,
     pub tracker_open_only: bool,
     pub tracker_unit_filter: TicketUnitFilter,
     pub tracker_visible_limit: usize,
@@ -312,6 +313,7 @@ impl LoomApp {
             tracker_status_filter: None,
             tracker_priority_filter: None,
             tracker_assignee_filter: None,
+            tracker_label_filter: None,
             tracker_open_only: false,
             tracker_unit_filter: TicketUnitFilter::All,
             tracker_visible_limit: 100,
@@ -1349,6 +1351,7 @@ mod tests {
                 project: Some("ENG".into()),
                 priority: None,
                 assignee: None,
+                labels: Vec::new(),
                 url: None,
                 updated_at: 1,
             })

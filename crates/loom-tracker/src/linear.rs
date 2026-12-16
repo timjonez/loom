@@ -84,6 +84,7 @@ impl LinearClient {
                     project,
                     priority: None,
                     assignee: None,
+                    labels: Vec::new(),
                     url: n.url,
                     updated_at: now,
                 }

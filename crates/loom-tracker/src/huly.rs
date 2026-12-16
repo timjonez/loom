@@ -89,6 +89,9 @@ struct HulyStatusItem {
 
 #[derive(Debug, Deserialize)]
 struct HulyTagItem {
+    #[serde(rename = "attachedTo", default)]
+    attached_to: String,
+    #[serde(default)]
     title: String,
 }
 
@@ -470,6 +473,7 @@ impl HulyClient {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
         )
     }
 
@@ -480,6 +484,7 @@ impl HulyClient {
         status_names: &HashMap<String, String>,
         project_names: &HashMap<String, String>,
         person_names: &HashMap<String, String>,
+        issue_labels: &HashMap<String, Vec<String>>,
     ) -> Result<Vec<Ticket>> {
         let items: Vec<HulyIssueItem> = parse_find_all(raw, "parse self-hosted huly issues")?;
         let now = Utc::now().timestamp();
@@ -516,6 +521,7 @@ impl HulyClient {
                     .assignee
                     .as_deref()
                     .and_then(|pid| person_names.get(pid).cloned());
+                let labels = issue_labels.get(&item.id).cloned().unwrap_or_default();
                 Ticket {
                     id: format!("huly:{}", item.id),
                     provider: TicketProvider::Huly,
@@ -527,6 +533,7 @@ impl HulyClient {
                     project,
                     priority,
                     assignee,
+                    labels,
                     url: Some(url),
                     updated_at,
                 }
@@ -698,6 +705,38 @@ impl HulyClient {
             .collect()
     }
 
+    async fn fetch_issue_labels(
+        &self,
+        session: &WorkspaceSession,
+    ) -> HashMap<String, Vec<String>> {
+        let Ok(raw) = self
+            .find_all_raw(
+                session,
+                "tags:class:TagReference",
+                json!({ "attachedToClass": "tracker:class:Issue" }),
+                json!({ "projection": { "attachedTo": 1, "title": 1 } }),
+            )
+            .await
+        else {
+            return HashMap::new();
+        };
+        let Ok(tags) = parse_find_all::<HulyTagItem>(&raw, "parse huly tags") else {
+            return HashMap::new();
+        };
+        let mut by_issue: HashMap<String, Vec<String>> = HashMap::new();
+        for tag in tags {
+            let title = tag.title.trim();
+            if tag.attached_to.is_empty() || title.is_empty() {
+                continue;
+            }
+            let entry = by_issue.entry(tag.attached_to).or_default();
+            if !entry.iter().any(|existing| existing == title) {
+                entry.push(title.to_string());
+            }
+        }
+        by_issue
+    }
+
     async fn fetch_description_blob(&self, session: &WorkspaceSession, blob_id: &str) -> Option<String> {
         let base = self.cfg.base_url.trim_end_matches('/');
         let url = format!("{base}/files/{}/{blob_id}", session.workspace_id);
@@ -721,10 +760,11 @@ impl HulyClient {
 
     pub async fn fetch_issues(&self) -> Result<Vec<Ticket>> {
         let session = self.select_workspace().await?;
-        let (status_names, project_names, person_names) = tokio::join!(
+        let (status_names, project_names, person_names, issue_labels) = tokio::join!(
             self.fetch_status_names(&session),
             self.fetch_project_names(&session),
             self.fetch_person_names(&session),
+            self.fetch_issue_labels(&session),
         );
         let raw = self
             .find_all_raw(
@@ -754,6 +794,7 @@ impl HulyClient {
             &status_names,
             &project_names,
             &person_names,
+            &issue_labels,
         )
     }
 
@@ -987,6 +1028,7 @@ mod tests {
             "https://huly.internal.example/",
             "eng",
             &statuses,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
         )

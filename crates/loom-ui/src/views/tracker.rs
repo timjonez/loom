@@ -70,6 +70,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
                             app.tracker_assignee_filter.clone(),
+                            app.tracker_label_filter.clone(),
                             app.tracker_open_only,
                             app.tracker_unit_filter,
                         );
@@ -78,6 +79,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         let mut projects = BTreeSet::new();
                         let mut statuses = BTreeSet::new();
                         let mut assignees = BTreeSet::new();
+                        let mut all_labels = BTreeSet::new();
                         for t in &app.tickets {
                             if app
                                 .tracker_provider_filter
@@ -93,6 +95,11 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             }
                             if let Some(a) = t.assignee.as_deref().filter(|s| !s.is_empty()) {
                                 assignees.insert(a.to_string());
+                            }
+                            for lbl in &t.labels {
+                                if !lbl.is_empty() {
+                                    all_labels.insert(lbl.clone());
+                                }
                             }
                         }
 
@@ -234,6 +241,34 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     }
                                 });
 
+                            // Label filter
+                            let label_text = app
+                                .tracker_label_filter
+                                .as_deref()
+                                .unwrap_or("All labels");
+                            egui::ComboBox::from_id_salt("tracker_label_filter")
+                                .selected_text(format!("Label: {label_text}"))
+                                .width(165.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_label_filter,
+                                        None,
+                                        "All labels",
+                                    );
+                                    ui.selectable_value(
+                                        &mut app.tracker_label_filter,
+                                        Some("No labels".to_string()),
+                                        "No labels",
+                                    );
+                                    for lbl in &all_labels {
+                                        ui.selectable_value(
+                                            &mut app.tracker_label_filter,
+                                            Some(lbl.clone()),
+                                            lbl,
+                                        );
+                                    }
+                                });
+
                             // Unit link filter
                             let unit_label = match app.tracker_unit_filter {
                                 TicketUnitFilter::All => "All",
@@ -267,6 +302,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 || app.tracker_status_filter.is_some()
                                 || app.tracker_priority_filter.is_some()
                                 || app.tracker_assignee_filter.is_some()
+                                || app.tracker_label_filter.is_some()
                                 || app.tracker_open_only
                                 || app.tracker_unit_filter != TicketUnitFilter::All;
 
@@ -279,6 +315,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 app.tracker_status_filter = None;
                                 app.tracker_priority_filter = None;
                                 app.tracker_assignee_filter = None;
+                                app.tracker_label_filter = None;
                                 app.tracker_open_only = false;
                                 app.tracker_unit_filter = TicketUnitFilter::All;
                             }
@@ -291,6 +328,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
                             app.tracker_assignee_filter.clone(),
+                            app.tracker_label_filter.clone(),
                             app.tracker_open_only,
                             app.tracker_unit_filter,
                         );
@@ -342,6 +380,16 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         return false;
                                     }
                                 }
+                                if let Some(lbl) = app.tracker_label_filter.as_deref() {
+                                    let matches_lbl = if lbl == "No labels" {
+                                        t.labels.is_empty()
+                                    } else {
+                                        t.labels.iter().any(|l| l == lbl)
+                                    };
+                                    if !matches_lbl {
+                                        return false;
+                                    }
+                                }
                                 match app.tracker_unit_filter {
                                     TicketUnitFilter::All => {}
                                     TicketUnitFilter::HasUnit => {
@@ -368,6 +416,9 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     || t.assignee
                                         .as_deref()
                                         .is_some_and(|a| a.to_lowercase().contains(&q))
+                                    || t.labels
+                                        .iter()
+                                        .any(|l| l.to_lowercase().contains(&q))
                             })
                             .collect();
 
@@ -455,6 +506,14 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                                         RichText::new(assignee)
                                                             .size(11.5)
                                                             .color(p.text_muted),
+                                                    );
+                                                }
+                                                for lbl in t.labels.iter().take(3) {
+                                                    pill_badge(
+                                                        ui,
+                                                        lbl,
+                                                        p.text_secondary,
+                                                        p.elevated,
                                                     );
                                                 }
                                             });
@@ -758,7 +817,11 @@ fn render_ticket_detail(
                     ui.end_row();
                 });
 
-            if let Some(labels) = details.map(|d| &d.labels).filter(|l| !l.is_empty()) {
+            let labels = details
+                .map(|d| d.labels.as_slice())
+                .filter(|l| !l.is_empty())
+                .unwrap_or(ticket.labels.as_slice());
+            if !labels.is_empty() {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     for lbl in labels {

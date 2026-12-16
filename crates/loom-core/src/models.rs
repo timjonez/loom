@@ -79,6 +79,8 @@ pub struct Ticket {
     pub priority: Option<String>,
     #[serde(default)]
     pub assignee: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub url: Option<String>,
     pub updated_at: i64,
 }

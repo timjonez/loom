@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -32,6 +32,7 @@ CREATE TABLE tickets (
     project TEXT,
     priority TEXT,
     assignee TEXT,
+    labels TEXT NOT NULL DEFAULT '[]',
     url TEXT,
     updated_at INTEGER NOT NULL
 );
@@ -79,7 +80,7 @@ const SESSION_COLS: &str = "id, unit_id, host_id, title, status, rex_session_id,
 const UNIT_COLS: &str =
     "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at";
 const TICKET_COLS: &str =
-    "id, provider, external_id, external_key, title, description, status, project, priority, assignee, url, updated_at";
+    "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at";
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -179,8 +180,8 @@ impl SqliteStore {
         {
             let mut stmt = tx.prepare(
                 r#"
-                INSERT INTO tickets (id, provider, external_id, external_key, title, description, status, project, priority, assignee, url, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                INSERT INTO tickets (id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 ON CONFLICT(id) DO UPDATE SET
                     provider = excluded.provider,
                     external_id = excluded.external_id,
@@ -191,11 +192,13 @@ impl SqliteStore {
                     project = excluded.project,
                     priority = excluded.priority,
                     assignee = excluded.assignee,
+                    labels = excluded.labels,
                     url = excluded.url,
                     updated_at = excluded.updated_at
                 "#,
             )?;
             for t in tickets {
+                let labels_json = serde_json::to_string(&t.labels).unwrap_or_else(|_| "[]".into());
                 stmt.execute(params![
                     t.id,
                     t.provider.as_str(),
@@ -207,6 +210,7 @@ impl SqliteStore {
                     t.project,
                     t.priority,
                     t.assignee,
+                    labels_json,
                     t.url,
                     t.updated_at,
                 ])?;
@@ -455,6 +459,8 @@ impl SqliteStore {
 }
 
 fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
+    let labels_raw: String = r.get(10)?;
+    let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
     Ok(Ticket {
         id: r.get(0)?,
         provider: TicketProvider::from_str(&r.get::<_, String>(1)?),
@@ -466,8 +472,9 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         project: r.get(7)?,
         priority: r.get(8)?,
         assignee: r.get(9)?,
-        url: r.get(10)?,
-        updated_at: r.get(11)?,
+        labels,
+        url: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -589,6 +596,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_assignee {
             tx.execute_batch("ALTER TABLE tickets ADD COLUMN assignee TEXT;")?;
         }
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.commit()?;
+    }
+
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 3 {
+        let has_labels = table_has_column(conn, "tickets", "labels")?;
+        let tx = conn.transaction()?;
+        if !has_labels {
+            tx.execute_batch("ALTER TABLE tickets ADD COLUMN labels TEXT NOT NULL DEFAULT '[]';")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -622,6 +640,7 @@ mod tests {
             project: None,
             priority: None,
             assignee: None,
+            labels: Vec::new(),
             url: None,
             updated_at: 100,
         }
