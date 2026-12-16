@@ -55,6 +55,10 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         sessions.iter().map(|s| (s.id.as_str(), s)).collect();
 
     let (avail_rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if !app.graph_fitted {
+        fit_graph_to_rect(app, &g, avail_rect);
+        app.graph_fitted = true;
+    }
     if response.dragged() {
         app.graph_pan += response.drag_delta();
     }
@@ -325,6 +329,28 @@ fn arrowhead(painter: &egui::Painter, from: Pos2, tip: Pos2, size: f32, color: C
     ));
 }
 
+/// Single-line text clipped to `max_w` with a trailing ellipsis.
+fn text_elided(
+    painter: &egui::Painter,
+    pos: Pos2,
+    anchor: Align2,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 fn paint_satellite(
     painter: &egui::Painter,
     rect: Rect,
@@ -363,19 +389,24 @@ fn paint_satellite(
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0));
     let x = rect.left() + 11.0 * zoom;
-    clip.text(
+    let max_w = rect.right() - x - 8.0 * zoom;
+    text_elided(
+        &clip,
         Pos2::new(x, rect.top() + 8.0 * zoom),
         Align2::LEFT_TOP,
         &sess.title,
         FontId::proportional(12.0 * zoom),
         p.text,
+        max_w,
     );
-    clip.text(
+    text_elided(
+        &clip,
         Pos2::new(x, rect.top() + 28.0 * zoom),
         Align2::LEFT_TOP,
         format!("{} · {}", sess.harness.as_str(), sess.status.display_label()),
         FontId::proportional(10.5 * zoom),
         status_col,
+        max_w,
     );
 }
 
@@ -439,12 +470,15 @@ fn paint_hub(
         ),
         None => ("ONE-OFF".to_string(), p.ready),
     };
-    clip.text(
+    let max_w = rect.right() - x - 12.0 * zoom;
+    text_elided(
+        &clip,
         Pos2::new(x, rect.top() + 10.0 * zoom),
         Align2::LEFT_TOP,
         kind_label,
         FontId::proportional(10.5 * zoom),
         kind_col,
+        max_w * 0.55,
     );
     let badge = if needs_you > 0 {
         Some((format!("{needs_you} needs you"), p.needs_you))
@@ -454,22 +488,27 @@ fn paint_hub(
         None
     };
     if let Some((text, col)) = badge {
-        clip.text(
+        text_elided(
+            &clip,
             Pos2::new(rect.right() - 12.0 * zoom, rect.top() + 10.0 * zoom),
             Align2::RIGHT_TOP,
             text,
             FontId::proportional(10.5 * zoom),
             col,
+            max_w * 0.42,
         );
     }
-    clip.text(
+    text_elided(
+        &clip,
         Pos2::new(x, rect.top() + 30.0 * zoom),
         Align2::LEFT_TOP,
         &unit.title,
         FontId::proportional(14.5 * zoom),
         p.text,
+        max_w,
     );
-    clip.text(
+    text_elided(
+        &clip,
         Pos2::new(x, rect.top() + 56.0 * zoom),
         Align2::LEFT_TOP,
         format!(
@@ -480,6 +519,7 @@ fn paint_hub(
         ),
         FontId::proportional(11.0 * zoom),
         p.text_muted,
+        max_w,
     );
 }
 
@@ -499,10 +539,6 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
                 if ui.small_button("Fit").on_hover_text("Fit graph to viewport").clicked() {
                     fit_graph_to_rect(app, g, avail_rect);
                 }
-                if ui.small_button("Reset").clicked() {
-                    app.graph_pan = Vec2::new(40.0, 32.0);
-                    app.graph_zoom = 0.8;
-                }
                 ui.separator();
                 if ui.small_button("-").clicked() {
                     app.graph_zoom = (app.graph_zoom - 0.15).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -517,7 +553,7 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Drag unit → unit to link")
+                    RichText::new("Drag one unit onto another to link")
                         .size(11.0)
                         .color(p.text_muted),
                 );

@@ -23,6 +23,14 @@ fn modal(title: &str, width: f32) -> egui::Window<'_> {
         .default_width(width)
 }
 
+/// Right-aligned action buttons on a single row. A bare right-to-left layout
+/// would expand to fill the window's remaining height.
+fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+    });
+}
+
 fn field_label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(RichText::new(text).color(p.text_secondary));
 }
@@ -169,7 +177,7 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if primary_button(ui, "Create Unit", p).clicked() {
                     create = true;
                 }
@@ -270,7 +278,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if primary_button(ui, "Create Session", p).clicked() {
                     create = true;
                 }
@@ -350,7 +358,7 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 ui.add_enabled_ui(form.target_id.is_some(), |ui| {
                     if primary_button(ui, "Save Link", p).clicked() {
                         save = true;
@@ -541,7 +549,7 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
             ui.separator();
             ui.add_space(6.0);
             let inspecting = form.inspecting;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 ui.add_enabled_ui(!inspecting, |ui| {
                     if danger_button(ui, "Archive Unit", p).clicked() {
                         confirm = true;
@@ -667,7 +675,7 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
                 );
             }
             ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if danger_button(ui, "Delete Session", p).clicked() {
                     app.delete_session(&sid);
                     app.pending_delete_session_id = None;

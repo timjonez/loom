@@ -56,6 +56,38 @@ fn ring_radius(n: usize) -> f32 {
     min_r.max(chord / (2.0 * (PI / n as f32).sin()))
 }
 
+fn angular_distance(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(TAU);
+    d.min(TAU - d)
+}
+
+/// Rotation for a ring of `n` satellites that keeps them as far as possible
+/// from the directions of the hub's unit links, so link lines don't run
+/// through session cards. With no links, satellites sit on the diagonals,
+/// leaving the lanes to grid neighbours clear.
+fn ring_offset(n: usize, link_dirs: &[f32]) -> f32 {
+    let base = PI * 0.25;
+    if n == 0 || link_dirs.is_empty() {
+        return base;
+    }
+    let step = TAU / n as f32;
+    const SAMPLES: usize = 48;
+    let mut best = (base, f32::MIN);
+    for i in 0..SAMPLES {
+        let off = base + step * i as f32 / SAMPLES as f32;
+        let score = (0..n)
+            .flat_map(|k| {
+                let a = off + step * k as f32;
+                link_dirs.iter().map(move |&d| angular_distance(a, d))
+            })
+            .fold(f32::MAX, f32::min);
+        if score > best.1 + 1e-4 {
+            best = (off, score);
+        }
+    }
+    best.0
+}
+
 /// Orders units so that linked units are adjacent: connected components in
 /// input order, breadth-first within each component.
 fn order_units<'a>(units: &'a [Unit], links: &[UnitLink]) -> Vec<&'a Unit> {
@@ -135,14 +167,31 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
             unit_id: unit.id.clone(),
             center,
         });
+    }
+
+    for unit in &ordered {
+        let center = centers[unit.id.as_str()];
+        let link_dirs: Vec<f32> = links
+            .iter()
+            .filter_map(|l| {
+                let other = if l.from_unit_id == unit.id {
+                    &l.to_unit_id
+                } else if l.to_unit_id == unit.id {
+                    &l.from_unit_id
+                } else {
+                    return None;
+                };
+                let o = centers.get(other.as_str())?;
+                Some((o[1] - center[1]).atan2(o[0] - center[0]))
+            })
+            .collect();
 
         let sats = by_unit.get(unit.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let n = sats.len();
         let r = ring_radius(n);
+        let offset = ring_offset(n, &link_dirs);
         for (k, s) in sats.iter().enumerate() {
-            // Start below the hub and go clockwise, so a single session sits
-            // directly underneath its unit.
-            let angle = PI * 0.5 + TAU * k as f32 / n as f32;
+            let angle = offset + TAU * k as f32 / n as f32;
             satellites.push(SatelliteNode {
                 session_id: s.id.clone(),
                 unit_id: unit.id.clone(),
@@ -256,6 +305,68 @@ mod tests {
         assert_eq!(g.links.len(), 1);
         assert_eq!(g.links[0].kind, UnitLinkKind::Blocks);
         assert!(g.width > 0.0 && g.height > 0.0);
+    }
+
+    #[test]
+    fn link_lanes_between_adjacent_hubs_are_clear() {
+        let units = vec![unit("a"), unit("b")];
+        let sessions: Vec<_> = (0..4)
+            .map(|i| session(&format!("a{i}"), "a", i))
+            .chain((0..4).map(|i| session(&format!("b{i}"), "b", i)))
+            .collect();
+        let g = layout(&units, &sessions, &[]);
+        let y = g.hubs[0].center[1];
+        assert_eq!(y, g.hubs[1].center[1], "hubs share a row");
+        let (x0, x1) = (g.hubs[0].center[0], g.hubs[1].center[0]);
+        for s in &g.satellites {
+            let spans_lane = s.center[0] + SAT_W * 0.5 > x0 && s.center[0] - SAT_W * 0.5 < x1;
+            let crosses_y = (s.center[1] - y).abs() < SAT_H * 0.5;
+            assert!(!(spans_lane && crosses_y), "{} sits on the hub-to-hub line", s.session_id);
+        }
+    }
+
+    /// Whether segment a-b passes through an axis-aligned box.
+    fn segment_hits_box(a: [f32; 2], b: [f32; 2], c: [f32; 2], w: f32, h: f32) -> bool {
+        (0..=200).any(|i| {
+            let t = i as f32 / 200.0;
+            let x = a[0] + (b[0] - a[0]) * t;
+            let y = a[1] + (b[1] - a[1]) * t;
+            (x - c[0]).abs() < w * 0.5 && (y - c[1]).abs() < h * 0.5
+        })
+    }
+
+    #[test]
+    fn diagonal_links_avoid_satellites() {
+        // Three units in a 2x2 grid: "a" links to both others, one of them diagonally.
+        let units = vec![unit("x"), unit("a"), unit("b")];
+        let links = vec![
+            UnitLink {
+                from_unit_id: "x".into(),
+                to_unit_id: "a".into(),
+                kind: UnitLinkKind::Blocks,
+            },
+            UnitLink {
+                from_unit_id: "a".into(),
+                to_unit_id: "b".into(),
+                kind: UnitLinkKind::Related,
+            },
+        ];
+        let sessions: Vec<_> = ["x", "a", "b"]
+            .iter()
+            .flat_map(|u| (0..4).map(move |i| session(&format!("{u}{i}"), u, i)))
+            .collect();
+        let g = layout(&units, &sessions, &links);
+        for l in &g.links {
+            for s in &g.satellites {
+                assert!(
+                    !segment_hits_box(l.from, l.to, s.center, SAT_W, SAT_H),
+                    "link {}->{} crosses {}",
+                    l.from_unit_id,
+                    l.to_unit_id,
+                    s.session_id
+                );
+            }
+        }
     }
 
     #[test]

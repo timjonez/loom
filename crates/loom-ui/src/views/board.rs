@@ -385,7 +385,7 @@ fn render_unit_detail(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, unit_id
         )
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                if secondary_button(ui, "← Board", p).clicked() {
+                if secondary_button(ui, "Back to Board", p).clicked() {
                     app.open_unit_id = None;
                 }
                 ui.add_space(6.0);

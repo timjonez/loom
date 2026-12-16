@@ -175,6 +175,8 @@ pub struct LoomApp {
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
     pub graph_link_drag: Option<String>,
+    /// Cleared to make the graph fit itself to the viewport on next render.
+    pub graph_fitted: bool,
     pub tracker_cfg_path: PathBuf,
     pub graph_pan: egui::Vec2,
     pub graph_zoom: f32,
@@ -264,6 +266,7 @@ impl LoomApp {
             selected_session_id: None,
             graph_selection: GraphSelection::None,
             graph_link_drag: None,
+            graph_fitted: false,
             tracker_cfg_path: cfg_path,
             graph_pan: egui::Vec2::new(40.0, 32.0),
             graph_zoom: 0.8,
@@ -915,7 +918,7 @@ impl LoomApp {
         self.runtime.spawn(async move {
             let svc = TrackerSyncService::from_settings(store, &cfg);
             let msg = if !svc.is_configured() {
-                "No tracker configured. Add credentials in Tracker → Settings.".to_string()
+                "No tracker configured. Add credentials under Tracker > Settings.".to_string()
             } else {
                 match svc.sync_all().await {
                     Ok(n) => format!("Synced {n} tickets from Linear & Huly."),
