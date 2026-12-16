@@ -1,0 +1,21 @@
+mod app;
+mod theme;
+mod views;
+
+use app::LoomApp;
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    tracing_subscriber::fmt::init();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 820.0])
+            .with_title("Loom"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Loom",
+        options,
+        Box::new(|_cc| Ok(Box::new(LoomApp::default()))),
+    )
+}
