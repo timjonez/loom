@@ -242,6 +242,7 @@ fn status_counts(sessions: &[Session]) -> Vec<(SessionStatus, usize)> {
     [
         SessionStatus::NeedsYou,
         SessionStatus::Working,
+        SessionStatus::Idle,
         SessionStatus::Failed,
         SessionStatus::Ready,
         SessionStatus::Finished,

@@ -83,44 +83,43 @@ pub fn local_host() -> Host {
     }
 }
 
-/// Builds arguments for `rex` targeting either local or an `ssh://` host.
-pub fn rex_args(host: &Host, sub_args: &[&str]) -> Vec<String> {
-    let mut args = Vec::new();
-    if host.kind == HostKind::Ssh {
-        if let Some(uri) = &host.ssh_uri {
-            args.push("-S".into());
-            args.push(uri.clone());
-        }
-    }
-    args.extend(sub_args.iter().map(|s| (*s).to_string()));
-    args
-}
-
-/// Builds `ssh -T` arguments with ControlMaster connection multiplexing
-/// for low-latency structured ACP / `stream-json` sessions on remote hosts.
-pub fn ssh_exec_args(host: &Host, remote_cmd: &str) -> Option<Vec<String>> {
+/// The `[user@]host[:port]` part of an SSH host's URI.
+pub fn ssh_target(host: &Host) -> Option<String> {
     if host.kind != HostKind::Ssh {
         return None;
     }
-    let target = host
-        .ssh_uri
-        .as_deref()
-        .map(|u| u.strip_prefix("ssh://").unwrap_or(u))
-        .unwrap_or(&host.name);
+    Some(
+        host.ssh_uri
+            .as_deref()
+            .map(|u| u.strip_prefix("ssh://").unwrap_or(u))
+            .unwrap_or(&host.name)
+            .to_string(),
+    )
+}
 
-    Some(vec![
-        "-T".into(),
-        "-o".into(),
-        "ControlMaster=auto".into(),
-        "-o".into(),
-        "ControlPersist=600".into(),
-        "-o".into(),
-        "ControlPath=/tmp/loom-ssh-%r@%h:%p".into(),
-        "-o".into(),
-        "BatchMode=yes".into(),
-        target.to_string(),
-        remote_cmd.to_string(),
-    ])
+/// `ssh` options shared by every Loom connection to a host: one multiplexed
+/// master connection, kept for 10 minutes after the last use.
+pub fn ssh_master_opts() -> Vec<String> {
+    [
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPersist=600",
+        "-o",
+        "ControlPath=/tmp/loom-ssh-%r@%h:%p",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Builds non-interactive `ssh -T` arguments that run `remote_cmd` on `host`.
+pub fn ssh_exec_args(host: &Host, remote_cmd: &str) -> Option<Vec<String>> {
+    let target = ssh_target(host)?;
+    let mut args = vec!["-T".to_string()];
+    args.extend(ssh_master_opts());
+    args.extend(["-o".into(), "BatchMode=yes".into(), target, remote_cmd.to_string()]);
+    Some(args)
 }
 
 #[cfg(test)]
@@ -150,7 +149,7 @@ Host *
     }
 
     #[test]
-    fn builds_rex_and_ssh_exec_args() {
+    fn builds_ssh_exec_args() {
         let h = Host {
             id: "ssh:devbox".into(),
             name: "devbox".into(),
@@ -159,10 +158,6 @@ Host *
             rex_enabled: true,
             default_repo_root: None,
         };
-        assert_eq!(
-            rex_args(&h, &["ls", "--json"]),
-            vec!["-S", "ssh://tim@devbox", "ls", "--json"]
-        );
         let ssh = ssh_exec_args(&h, "agy acp").unwrap();
         assert!(ssh.contains(&"tim@devbox".to_string()));
         assert!(ssh.contains(&"agy acp".to_string()));

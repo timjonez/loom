@@ -262,7 +262,7 @@ fn unit_menu(ui: &mut egui::Ui, unit: &Unit, a: &mut Actions) {
 }
 
 fn is_running(s: &Session) -> bool {
-    matches!(s.status, SessionStatus::Working | SessionStatus::NeedsYou)
+    s.status.is_running()
 }
 
 fn session_menu(ui: &mut egui::Ui, sess: &Session, a: &mut Actions) {
@@ -684,7 +684,7 @@ fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palet
         .spacing([10.0, 4.0])
         .show(ui, |ui| {
             meta_row(ui, "Model", &sess.model, p);
-            meta_row(ui, "Transport", sess.transport.as_str(), p);
+            meta_row(ui, "Permissions", &sess.mode, p);
             meta_row(ui, "Host", &host, p);
             meta_row(ui, "CWD", &sess.cwd, p);
             if let Some(wt) = &sess.worktree_path {
@@ -695,7 +695,7 @@ fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palet
     ui.separator();
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if primary_button(ui, "Open Chat", p).clicked() {
+        if primary_button(ui, "Open Terminal", p).clicked() {
             a.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
         }
         if is_running(sess) {

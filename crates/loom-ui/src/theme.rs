@@ -25,6 +25,8 @@ pub struct Palette {
     pub finished_soft: Color32,
     pub failed: Color32,
     pub failed_soft: Color32,
+    pub idle: Color32,
+    pub idle_soft: Color32,
     pub dot_grid: Color32,
 }
 
@@ -53,6 +55,8 @@ pub fn palette() -> Palette {
         finished_soft: Color32::from_rgba_unmultiplied(56, 204, 138, 30),
         failed: Color32::from_rgb(240, 82, 82),
         failed_soft: Color32::from_rgba_unmultiplied(240, 82, 82, 34),
+        idle: Color32::from_rgb(167, 139, 250),
+        idle_soft: Color32::from_rgba_unmultiplied(167, 139, 250, 32),
         dot_grid: Color32::from_rgba_unmultiplied(68, 74, 92, 95),
     }
 }
@@ -62,6 +66,7 @@ pub fn status_color(status: SessionStatus, p: &Palette) -> Color32 {
         SessionStatus::NeedsYou => p.needs_you,
         SessionStatus::Ready => p.ready,
         SessionStatus::Working => p.working,
+        SessionStatus::Idle => p.idle,
         SessionStatus::Finished => p.finished,
         SessionStatus::Failed => p.failed,
     }
@@ -72,6 +77,7 @@ pub fn status_soft_bg(status: SessionStatus, p: &Palette) -> Color32 {
         SessionStatus::NeedsYou => p.needs_you_soft,
         SessionStatus::Ready => p.ready_soft,
         SessionStatus::Working => p.working_soft,
+        SessionStatus::Idle => p.idle_soft,
         SessionStatus::Finished => p.finished_soft,
         SessionStatus::Failed => p.failed_soft,
     }

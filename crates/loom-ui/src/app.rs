@@ -4,16 +4,17 @@ use chrono::Utc;
 use eframe::egui;
 use loom_core::hosts::local_host;
 use loom_core::models::{
-    ChatMessage, HarnessKind, Host, HostKind, MessageRole, Session, SessionStatus, Ticket,
-    TicketProvider, TransportKind, Unit, UnitLink, UnitLinkKind, UnitStatus,
+    HarnessKind, Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink,
+    UnitLinkKind, UnitStatus,
 };
 use loom_core::store::SqliteStore;
 use loom_core::worktree::{
     WorktreeState, create_session_worktree, inspect_session_worktree, remove_session_worktree,
 };
-use loom_harness::adapter::HarnessEvent;
-use loom_harness::manager::SessionManager;
-use loom_harness::rex::RexBackend;
+use loom_harness::command::DEFAULT_MODE;
+use loom_harness::manager::{HarnessEvent, SessionManager};
+use loom_harness::rex::link::server_socket;
+use loom_harness::summary::{last_claude_reply, terminal_excerpt};
 use loom_tracker::sync::{TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -84,8 +85,8 @@ pub struct AddSessionForm {
     pub unit_id: String,
     pub title: String,
     pub harness: HarnessKind,
-    pub transport: TransportKind,
     pub model: String,
+    pub mode: String,
     pub host_id: String,
     pub cwd: String,
     pub prompt: String,
@@ -103,8 +104,8 @@ impl Default for AddSessionForm {
             unit_id: String::new(),
             title: String::new(),
             harness: HarnessKind::Claude,
-            transport: TransportKind::Structured,
             model: "sonnet".into(),
+            mode: DEFAULT_MODE.into(),
             host_id: "local".into(),
             cwd: String::new(),
             prompt: String::new(),
@@ -162,7 +163,7 @@ pub struct LoomApp {
     pub store: SqliteStore,
     pub manager: Arc<SessionManager>,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub event_rx: mpsc::Receiver<(String, HarnessEvent)>,
+    pub event_rx: mpsc::UnboundedReceiver<(String, HarnessEvent)>,
     pub ui_tx: mpsc::Sender<UiEvent>,
     pub ui_rx: mpsc::Receiver<UiEvent>,
     pub hosts: Vec<Host>,
@@ -171,7 +172,8 @@ pub struct LoomApp {
     pub units: Vec<Unit>,
     pub unit_links: Vec<UnitLink>,
     pub sessions: Vec<Session>,
-    pub active_messages: Vec<ChatMessage>,
+    /// Initial prompts for sessions created without launching.
+    pub pending_prompts: HashMap<String, String>,
     pub open_unit_id: Option<String>,
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
@@ -181,7 +183,8 @@ pub struct LoomApp {
     pub tracker_cfg_path: PathBuf,
     pub graph_pan: egui::Vec2,
     pub graph_zoom: f32,
-    pub composer_text: String,
+    /// Set to give the selected session's terminal keyboard focus.
+    pub focus_terminal: bool,
     pub status_banner: Option<String>,
     pub new_unit: NewUnitForm,
     pub add_session: AddSessionForm,
@@ -209,8 +212,8 @@ pub struct LoomApp {
     theme_configured: bool,
 }
 
-impl Default for LoomApp {
-    fn default() -> Self {
+impl LoomApp {
+    pub fn new(ctx: egui::Context) -> Self {
         let db_path = dirs_db_path();
         let store = match SqliteStore::open_path(&db_path) {
             Ok(s) => s,
@@ -219,21 +222,20 @@ impl Default for LoomApp {
                 SqliteStore::open_in_memory().expect("in-memory store")
             }
         };
-        let app = Self::with_store(store);
+        let app = Self::with_store(store, ctx);
         app.start_background_sync();
+        app.reattach_running_sessions();
         app
     }
-}
 
-impl LoomApp {
-    pub fn with_store(store: SqliteStore) -> Self {
+    pub fn with_store(store: SqliteStore, ctx: egui::Context) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("tokio runtime"),
         );
-        let (manager, event_rx) = SessionManager::new(store.clone());
+        let (manager, event_rx) = SessionManager::new(store.clone(), ctx);
         let manager = Arc::new(manager);
         let (ui_tx, ui_rx) = mpsc::channel(64);
 
@@ -259,7 +261,7 @@ impl LoomApp {
             units: Vec::new(),
             unit_links: Vec::new(),
             sessions: Vec::new(),
-            active_messages: Vec::new(),
+            pending_prompts: HashMap::new(),
             open_unit_id: None,
             selected_session_id: None,
             graph_selection: GraphSelection::None,
@@ -268,7 +270,7 @@ impl LoomApp {
             tracker_cfg_path: cfg_path,
             graph_pan: egui::Vec2::new(40.0, 32.0),
             graph_zoom: 0.8,
-            composer_text: String::new(),
+            focus_terminal: false,
             status_banner: None,
             new_unit: NewUnitForm::default(),
             add_session: AddSessionForm::default(),
@@ -402,6 +404,10 @@ impl LoomApp {
         let mut dirty = false;
         while let Ok((sid, ev)) = self.event_rx.try_recv() {
             self.manager.apply_event(&sid, &ev);
+            if let HarnessEvent::LaunchFailed(msg) = &ev {
+                let title = self.session(&sid).map(|s| s.title.clone()).unwrap_or_default();
+                self.status_banner = Some(format!("Couldn't launch \"{title}\": {msg}"));
+            }
             dirty = true;
         }
         while let Ok(ev) = self.ui_rx.try_recv() {
@@ -428,13 +434,10 @@ impl LoomApp {
         self.units = self.store.list_units(true).unwrap_or_default();
         self.unit_links = self.store.list_unit_links().unwrap_or_default();
         self.sessions = self.store.list_sessions(None).unwrap_or_default();
-        if let Some(sid) = &self.selected_session_id {
-            if self.sessions.iter().any(|s| &s.id == sid) {
-                self.active_messages = self.store.list_messages(sid).unwrap_or_default();
-            } else {
-                self.selected_session_id = None;
-                self.active_messages.clear();
-            }
+        if let Some(sid) = &self.selected_session_id
+            && !self.sessions.iter().any(|s| &s.id == sid)
+        {
+            self.selected_session_id = None;
         }
         if let Some(uid) = &self.open_unit_id
             && !self.units.iter().any(|u| &u.id == uid) {
@@ -446,7 +449,7 @@ impl LoomApp {
 
     pub fn select_session(&mut self, sid: &str) {
         self.selected_session_id = Some(sid.to_string());
-        self.active_messages = self.store.list_messages(sid).unwrap_or_default();
+        self.focus_terminal = true;
     }
 
     /// Opens a unit's detail view, selecting `session` or keeping the current
@@ -468,10 +471,7 @@ impl LoomApp {
         });
         match target {
             Some(sid) => self.select_session(&sid),
-            None => {
-                self.selected_session_id = None;
-                self.active_messages.clear();
-            }
+            None => self.selected_session_id = None,
         }
     }
 
@@ -644,8 +644,8 @@ impl LoomApp {
             prompt,
             // Remember the last harness/model choices between sessions.
             harness: prev.harness,
-            transport: prev.transport,
             model: prev.model,
+            mode: prev.mode,
             auto_launch: prev.auto_launch,
             ..AddSessionForm::default()
         };
@@ -735,11 +735,11 @@ impl LoomApp {
             host_id: host.id.clone(),
             title,
             harness: form.harness,
-            transport: form.transport,
             model: form.model.trim().to_string(),
-            mode: "auto".into(),
+            mode: form.mode.clone(),
             status: SessionStatus::Ready,
             harness_session_id: None,
+            rex_session_id: None,
             rex_block_id: None,
             cwd,
             worktree_path,
@@ -764,13 +764,14 @@ impl LoomApp {
         if auto_launch {
             self.launch_session_obj(sess, prompt);
         } else if let Some(p) = prompt {
-            self.composer_text = p;
+            self.pending_prompts.insert(sid, p);
         }
     }
 
     pub fn launch_session(&mut self, sid: &str) {
         if let Some(sess) = self.session(sid).cloned() {
-            self.launch_session_obj(sess, None);
+            let prompt = self.pending_prompts.remove(sid);
+            self.launch_session_obj(sess, prompt);
         }
     }
 
@@ -780,89 +781,63 @@ impl LoomApp {
             .cloned()
             .unwrap_or_else(local_host);
         let mgr = self.manager.clone();
-        let tx = mgr.event_sender();
-        let sid = sess.id.clone();
+        self.focus_terminal = true;
         self.runtime.spawn(async move {
-            if let Err(err) = mgr.launch_session(&sess, &host, prompt).await {
-                let _ = tx
-                    .send((
-                        sid.clone(),
-                        HarnessEvent::Message {
-                            role: MessageRole::System,
-                            text: format!("Launch failed: {err:#}"),
-                            raw_json: "{}".into(),
-                        },
-                    ))
-                    .await;
-                let _ = tx
-                    .send((sid, HarnessEvent::StatusChanged(SessionStatus::Failed)))
-                    .await;
-            }
+            mgr.launch(&sess, &host, prompt).await;
         });
-        self.reload();
     }
 
     pub fn stop_session(&mut self, sid: &str) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
         let mgr = self.manager.clone();
-        let sid = sid.to_string();
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            mgr.stop_session(&sid).await;
-            let _ = tx.send(UiEvent::Reload).await;
+            mgr.stop(&sess, &host).await;
         });
     }
 
-    pub fn send_composer_message(&mut self) {
-        let msg = self.composer_text.trim().to_string();
-        if msg.is_empty() {
+    pub fn reattach_session(&mut self, sid: &str) {
+        let Some(sess) = self.session(sid).cloned() else {
             return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        let mgr = self.manager.clone();
+        self.runtime.spawn(async move {
+            mgr.reattach(&sess, &host).await;
+        });
+    }
+
+    /// Reconnects to the sessions that were running when Loom last closed.
+    pub fn reattach_running_sessions(&self) {
+        let targets: Vec<(Session, Host)> = self
+            .store
+            .list_sessions(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.status.is_running())
+            .map(|s| {
+                let host = self.host(&s.host_id).cloned().unwrap_or_else(local_host);
+                (s, host)
+            })
+            .collect();
+        for (sess, host) in targets {
+            let mgr = self.manager.clone();
+            self.runtime.spawn(async move {
+                mgr.reattach(&sess, &host).await;
+            });
         }
-        let Some(sid) = self.selected_session_id.clone() else {
-            return;
-        };
-        self.composer_text.clear();
-        let is_pty = self
-            .session(&sid)
-            .is_some_and(|s| s.transport == TransportKind::RexPty);
-        let mgr = self.manager.clone();
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            if is_pty {
-                let mut bytes = msg.into_bytes();
-                bytes.push(b'\n');
-                let _ = mgr.send_pty_bytes(&sid, bytes).await;
-            } else {
-                let _ = mgr.send_message(&sid, msg).await;
-            }
-            let _ = tx.send(UiEvent::Reload).await;
-        });
-    }
-
-    pub fn respond_permission(&mut self, sid: &str, request_id: String, allow: bool) {
-        let mgr = self.manager.clone();
-        let sid = sid.to_string();
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let _ = mgr.respond_permission(&sid, request_id, allow, false).await;
-            let _ = tx.send(UiEvent::Reload).await;
-        });
-    }
-
-    pub fn send_pty_raw(&mut self, bytes: Vec<u8>) {
-        let Some(sid) = self.selected_session_id.clone() else {
-            return;
-        };
-        let mgr = self.manager.clone();
-        self.runtime.spawn(async move {
-            let _ = mgr.send_pty_bytes(&sid, bytes).await;
-        });
     }
 
     pub fn delete_session(&mut self, sid: &str) {
+        if self.session(sid).is_some_and(|s| s.rex_session_id.is_some()) {
+            self.stop_session(sid);
+        }
         let _ = self.store.delete_session(sid);
+        self.pending_prompts.remove(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
-            self.active_messages.clear();
         }
         if self.graph_selection == GraphSelection::Session(sid.to_string()) {
             self.graph_selection = GraphSelection::None;
@@ -888,7 +863,7 @@ impl LoomApp {
             "**Loom Session ({} · {})**\n\n{}",
             sess.title,
             sess.harness.as_str(),
-            last_assistant_text(&self.store, sid).unwrap_or_else(|| format!(
+            self.session_summary(&sess).unwrap_or_else(|| format!(
                 "Session '{}' finished on {}.",
                 sess.title,
                 sess.harness.as_str()
@@ -1095,17 +1070,18 @@ impl LoomApp {
             return;
         };
 
-        for s in self.unit_sessions(&unit_id) {
-            if matches!(s.status, SessionStatus::Working | SessionStatus::NeedsYou) {
-                self.stop_session(&s.id);
-            }
-        }
-
+        // Summarize before stopping, while the terminals are still there.
         if form.post_summary
             && let Some(ticket) = self.ticket_for_unit(&unit).cloned() {
                 let body = self.unit_summary(&unit);
                 self.post_comment(ticket, body);
             }
+
+        for s in self.unit_sessions(&unit_id) {
+            if s.status.is_running() {
+                self.stop_session(&s.id);
+            }
+        }
 
         let to_remove: Vec<WorktreeReport> = if form.remove_worktrees {
             form.reports
@@ -1163,6 +1139,23 @@ impl LoomApp {
         });
     }
 
+    /// What the agent last said: Claude's own transcript when it's on this
+    /// machine, else the end of the terminal.
+    fn session_summary(&self, sess: &Session) -> Option<String> {
+        let local = self.host(&sess.host_id).is_none_or(|h| h.kind == HostKind::Local);
+        if local
+            && sess.harness == HarnessKind::Claude
+            && let Some(id) = &sess.harness_session_id
+            && let Some(home) = std::env::var_os("HOME")
+            && let Some(reply) = last_claude_reply(&Path::new(&home).join(".claude"), id)
+        {
+            return Some(reply);
+        }
+        let term = self.manager.terminal(&sess.id)?;
+        let text = term.backend.lock().expect("terminal backend").text_tail(40);
+        terminal_excerpt(&text)
+    }
+
     fn unit_summary(&self, unit: &Unit) -> String {
         let mut body = format!("**Loom Unit: {}**\n", unit.title);
         for s in self.unit_sessions(&unit.id) {
@@ -1171,7 +1164,7 @@ impl LoomApp {
                 s.title,
                 s.harness.as_str(),
                 s.status.display_label(),
-                last_assistant_text(&self.store, &s.id).unwrap_or_else(|| "_No agent output._".into())
+                self.session_summary(&s).unwrap_or_else(|| "_No agent output._".into())
             ));
         }
         body
@@ -1184,7 +1177,7 @@ impl LoomApp {
         let map = self.rex_status.clone();
         self.runtime.spawn(async move {
             for h in hosts {
-                let ok = RexBackend::check_available(&h).await;
+                let ok = server_socket(&h).await.is_ok();
                 map.lock().expect("rex map").insert(h.id, ok);
             }
         });
@@ -1193,10 +1186,26 @@ impl LoomApp {
     pub fn install_rex_on_host(&mut self, host: Host) {
         let map = self.rex_status.clone();
         self.status_banner = Some(format!("Installing rex server on {}...", host.name));
+        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if RexBackend::install_remote_server(&host).await.is_ok() {
-                map.lock().expect("rex map").insert(host.id, true);
-            }
+            let Some(uri) = host.ssh_uri.clone() else { return };
+            let out = tokio::process::Command::new("rex")
+                .args(["server", "install", "--yes", &uri])
+                .output()
+                .await;
+            let msg = match out {
+                Ok(o) if o.status.success() => {
+                    map.lock().expect("rex map").insert(host.id, true);
+                    format!("Installed rex server on {}.", host.name)
+                }
+                Ok(o) => format!(
+                    "rex server install failed on {}: {}",
+                    host.name,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => format!("Couldn't run rex: {e}"),
+            };
+            let _ = tx.send(UiEvent::Banner(msg)).await;
         });
     }
 }
@@ -1212,20 +1221,6 @@ pub fn ticket_prompt(t: &Ticket) -> String {
     s
 }
 
-fn last_assistant_text(store: &SqliteStore, sid: &str) -> Option<String> {
-    store
-        .list_messages(sid)
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .find(|m| m.role == MessageRole::Assistant)
-        .and_then(|m| {
-            serde_json::from_str::<serde_json::Value>(&m.content_json)
-                .ok()
-                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
-        })
-}
-
 impl eframe::App for LoomApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.theme_configured {
@@ -1234,7 +1229,9 @@ impl eframe::App for LoomApp {
         }
         self.poll_events();
 
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+        // With a terminal or text field focused, keys belong to it.
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.open_new_unit(None);
         }
 
@@ -1328,7 +1325,7 @@ mod tests {
                 updated_at: 1,
             })
             .unwrap();
-        LoomApp::with_store(store)
+        LoomApp::with_store(store, egui::Context::default())
     }
 
     fn render_all(app: &mut LoomApp) {

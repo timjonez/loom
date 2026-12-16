@@ -15,3 +15,4 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+loom-term = { path = "../loom-term" }

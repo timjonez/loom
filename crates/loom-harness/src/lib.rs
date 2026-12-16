@@ -1,5 +1,5 @@
-pub mod acp;
-pub mod adapter;
-pub mod claude;
+pub mod command;
 pub mod manager;
+pub mod osc;
 pub mod rex;
+pub mod summary;
