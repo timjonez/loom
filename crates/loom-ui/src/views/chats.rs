@@ -104,8 +104,9 @@ pub fn render_chats(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         .find(|x| Some(&x.id) == app.selected_session_id.as_ref())
         .cloned()
     else {
-        ui.centered_and_justified(|ui| {
-            ui.set_max_width(420.0);
+        let top_pad = ((ui.available_height() - 160.0) * 0.4).max(24.0);
+        ui.add_space(top_pad);
+        crate::widgets::centered_column(ui, 420.0, |ui| {
             empty_state_card(
                 ui,
                 "No session selected",

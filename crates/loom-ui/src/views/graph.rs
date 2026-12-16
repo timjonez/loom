@@ -21,8 +21,9 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         .collect();
 
     if scoped_sessions.is_empty() {
-        ui.centered_and_justified(|ui| {
-            ui.set_max_width(440.0);
+        let top_pad = ((ui.available_height() - 160.0) * 0.4).max(24.0);
+        ui.add_space(top_pad);
+        crate::widgets::centered_column(ui, 440.0, |ui| {
             empty_state_card(
                 ui,
                 "No sessions in this ticket yet",
