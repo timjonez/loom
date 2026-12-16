@@ -1,7 +1,7 @@
 use crate::app::{LoomApp, Tab, TicketUnitFilter};
 use crate::theme::Palette;
 use crate::views::board::provider_badge;
-use crate::widgets::{centered_column, pill_badge, primary_button, secondary_button};
+use crate::widgets::{centered_column, pill_badge, primary_button, search_bar, secondary_button};
 use chrono::DateTime;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use loom_core::models::{Ticket, TicketProvider, UnitStatus};
@@ -96,7 +96,18 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             }
                         }
 
-                        // Row 1: Provider pills, Open-only toggle, Search
+                        // Full-width search bar
+                        let search_w = ui.available_width();
+                        search_bar(
+                            ui,
+                            &mut app.tracker_search,
+                            "Search tickets by key, title, status, project, or assignee…",
+                            search_w,
+                            p,
+                        );
+
+                        // Row 1: Provider pills & Open-only toggle
+                        ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             provider_filter_btn(
                                 ui,
@@ -121,17 +132,6 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             );
                             ui.add_space(6.0);
                             toggle_pill_btn(ui, &mut app.tracker_open_only, "Open only", p);
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.tracker_search)
-                                            .hint_text("Search key, title, status, assignee…")
-                                            .desired_width(260.0),
-                                    );
-                                },
-                            );
                         });
 
                         // Row 2: Faceted dropdown filters

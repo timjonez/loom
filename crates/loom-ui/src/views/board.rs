@@ -2,7 +2,7 @@ use crate::app::{BoardFilter, LoomApp};
 use crate::theme::{Palette, status_color, status_soft_bg};
 use crate::views::chats;
 use crate::widgets::{
-    centered_column, empty_state_card, pill_badge, primary_button, secondary_button,
+    centered_column, empty_state_card, pill_badge, primary_button, search_bar, secondary_button,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{
@@ -192,11 +192,7 @@ fn render_filters(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         ui.checkbox(&mut app.board_show_archived, "Show archived");
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.board_search)
-                    .hint_text("Search units…")
-                    .desired_width(200.0),
-            );
+            search_bar(ui, &mut app.board_search, "Search units…", 230.0, p);
         });
     });
 }

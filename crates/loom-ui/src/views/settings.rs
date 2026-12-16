@@ -1,7 +1,7 @@
 use crate::app::LoomApp;
 use crate::theme::Palette;
 use crate::widgets::{
-    centered_column, danger_button, pill_badge, primary_button, secondary_button,
+    centered_column, danger_button, pill_badge, primary_button, secondary_button, text_input,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Host, HostKind};
@@ -185,10 +185,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.new_host_name)
-                                            .hint_text("e.g. devbox")
-                                            .desired_width(340.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.new_host_name,
+                                        "e.g. devbox",
+                                        340.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -197,10 +200,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.new_host_uri)
-                                            .hint_text("user@host or ssh://user@host")
-                                            .desired_width(340.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.new_host_uri,
+                                        "user@host or ssh://user@host",
+                                        340.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -209,10 +215,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.new_host_repo_root)
-                                            .hint_text("/home/tim/Projects")
-                                            .desired_width(340.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.new_host_repo_root,
+                                        "/home/tim/Projects",
+                                        340.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
                                 });
@@ -262,10 +271,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.linear_key_input)
-                                            .password(true)
-                                            .desired_width(360.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.linear_key_input,
+                                        "lin_api_…",
+                                        360.0,
+                                        true,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -274,10 +286,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.huly_url_input)
-                                            .hint_text("https://huly.yourdomain.com")
-                                            .desired_width(360.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.huly_url_input,
+                                        "https://huly.yourdomain.com",
+                                        360.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -286,10 +301,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.huly_workspace_input)
-                                            .hint_text("workspace-slug")
-                                            .desired_width(360.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.huly_workspace_input,
+                                        "workspace-slug",
+                                        360.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -298,11 +316,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.huly_token_input)
-                                            .password(true)
-                                            .hint_text("Bearer API token")
-                                            .desired_width(360.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.huly_token_input,
+                                        "Bearer API token",
+                                        360.0,
+                                        true,
+                                        p,
                                     );
                                     ui.end_row();
 
@@ -311,10 +331,13 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.sync_interval_input)
-                                            .hint_text("5")
-                                            .desired_width(100.0),
+                                    text_input(
+                                        ui,
+                                        &mut app.sync_interval_input,
+                                        "10",
+                                        100.0,
+                                        false,
+                                        p,
                                     );
                                     ui.end_row();
                                 });
