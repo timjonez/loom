@@ -6,6 +6,24 @@ use loom_core::store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Debug, Clone, Default)]
+pub struct TicketComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TicketDetails {
+    pub ticket_id: String,
+    pub description: String,
+    pub priority: Option<String>,
+    pub assignee: Option<String>,
+    pub labels: Vec<String>,
+    pub due_date: Option<i64>,
+    pub comments: Vec<TicketComment>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackerSettings {
     pub linear_api_key: Option<String>,
@@ -94,6 +112,33 @@ impl TrackerSyncService {
         }
         self.store.upsert_tickets(&tickets)?;
         Ok(tickets.len())
+    }
+
+    pub async fn fetch_ticket_details(&self, ticket: &Ticket) -> Result<TicketDetails> {
+        let details = match ticket.provider {
+            TicketProvider::Huly => {
+                if let Some(huly) = &self.huly {
+                    huly.fetch_issue_details(ticket).await?
+                } else {
+                    TicketDetails {
+                        ticket_id: ticket.id.clone(),
+                        description: ticket.description.clone(),
+                        ..Default::default()
+                    }
+                }
+            }
+            TicketProvider::Linear => TicketDetails {
+                ticket_id: ticket.id.clone(),
+                description: ticket.description.clone(),
+                ..Default::default()
+            },
+        };
+        if !details.description.is_empty() && details.description != ticket.description {
+            let mut updated = ticket.clone();
+            updated.description = details.description.clone();
+            let _ = self.store.upsert_tickets(&[updated]);
+        }
+        Ok(details)
     }
 
     pub async fn post_comment(&self, ticket: &Ticket, body: &str) -> Result<()> {

@@ -14,7 +14,7 @@ use loom_core::worktree::{
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
-use loom_tracker::sync::{TrackerSettings, TrackerSyncService};
+use loom_tracker::sync::{TicketDetails, TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,10 @@ pub enum UiEvent {
     ArchiveInspected {
         unit_id: String,
         reports: Vec<WorktreeReport>,
+    },
+    TicketDetailsLoaded {
+        ticket_id: String,
+        result: Result<TicketDetails, String>,
     },
 }
 
@@ -196,6 +200,11 @@ pub struct LoomApp {
     pub board_show_archived: bool,
     pub tracker_search: String,
     pub tracker_provider_filter: Option<TicketProvider>,
+    pub tracker_visible_limit: usize,
+    pub selected_ticket_id: Option<String>,
+    pub ticket_details_cache: HashMap<String, TicketDetails>,
+    pub ticket_details_loading: Option<String>,
+    pub ticket_details_error: Option<(String, String)>,
     theme_configured: bool,
     #[cfg(test)]
     skip_launch: bool,
@@ -286,6 +295,11 @@ impl LoomApp {
             board_show_archived: false,
             tracker_search: String::new(),
             tracker_provider_filter: None,
+            tracker_visible_limit: 100,
+            selected_ticket_id: None,
+            ticket_details_cache: HashMap::new(),
+            ticket_details_loading: None,
+            ticket_details_error: None,
             theme_configured: false,
             #[cfg(test)]
             skip_launch: false,
@@ -408,6 +422,26 @@ impl LoomApp {
                     if self.archive_form.unit_id.as_deref() == Some(unit_id.as_str()) {
                         self.archive_form.inspecting = false;
                         self.archive_form.reports = reports;
+                    }
+                }
+                UiEvent::TicketDetailsLoaded { ticket_id, result } => {
+                    if self.ticket_details_loading.as_deref() == Some(ticket_id.as_str()) {
+                        self.ticket_details_loading = None;
+                    }
+                    match result {
+                        Ok(details) => {
+                            if self
+                                .ticket_details_error
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &ticket_id)
+                            {
+                                self.ticket_details_error = None;
+                            }
+                            self.ticket_details_cache.insert(ticket_id, details);
+                        }
+                        Err(err) => {
+                            self.ticket_details_error = Some((ticket_id, err));
+                        }
                     }
                 }
             }
@@ -846,6 +880,37 @@ impl LoomApp {
                 Err(e) => format!("Failed to post comment: {e:#}"),
             };
             let _ = tx.send(UiEvent::Banner(msg)).await;
+        });
+    }
+
+    pub fn select_ticket(&mut self, ticket_id: String, force_refresh: bool) {
+        self.selected_ticket_id = Some(ticket_id.clone());
+        if !force_refresh && self.ticket_details_cache.contains_key(&ticket_id) {
+            return;
+        }
+        let Some(ticket) = self.ticket(&ticket_id).cloned() else {
+            return;
+        };
+        self.ticket_details_loading = Some(ticket_id.clone());
+        if self
+            .ticket_details_error
+            .as_ref()
+            .is_some_and(|(id, _)| id == &ticket_id)
+        {
+            self.ticket_details_error = None;
+        }
+        let store = self.store.clone();
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path);
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let svc = TrackerSyncService::from_settings(store, &cfg);
+            let result = svc
+                .fetch_ticket_details(&ticket)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx
+                .send(UiEvent::TicketDetailsLoaded { ticket_id, result })
+                .await;
         });
     }
 

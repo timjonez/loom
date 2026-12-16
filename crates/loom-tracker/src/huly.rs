@@ -1,3 +1,4 @@
+use crate::sync::{TicketComment, TicketDetails};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use loom_core::models::{Ticket, TicketProvider};
@@ -68,6 +69,14 @@ struct HulyIssueItem {
     space: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(rename = "dueDate", default)]
+    due_date: Option<i64>,
+    #[serde(rename = "modifiedOn", default)]
+    modified_on: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +84,27 @@ struct HulyStatusItem {
     #[serde(alias = "_id")]
     id: String,
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HulyTagItem {
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HulyPersonItem {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HulyChatMessage {
+    #[serde(default)]
+    message: String,
+    #[serde(rename = "createdOn", default)]
+    created_on: Option<i64>,
+    #[serde(rename = "modifiedBy", default)]
+    modified_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +157,216 @@ fn format_status(raw_status: Option<&str>, status_names: &HashMap<String, String
             }
         }
         _ => "Backlog".into(),
+    }
+}
+
+fn format_priority(priority: Option<i64>) -> Option<String> {
+    match priority {
+        Some(1) => Some("Urgent".into()),
+        Some(2) => Some("High".into()),
+        Some(3) => Some("Medium".into()),
+        Some(4) => Some("Low".into()),
+        _ => None,
+    }
+}
+
+fn format_person_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((last, first)) = trimmed.split_once(',') {
+        let f = first.trim();
+        let l = last.trim();
+        if !f.is_empty() && !l.is_empty() {
+            return format!("{f} {l}");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn looks_like_blob_ref(issue_id: &str, desc: &str) -> bool {
+    let s = desc.trim();
+    !s.is_empty()
+        && !s.contains(char::is_whitespace)
+        && (s.starts_with(&format!("{issue_id}-")) || s.contains("-description-"))
+}
+
+/// Converts Huly's ProseMirror/TipTap JSON document into readable text.
+/// If `raw` is not a ProseMirror JSON object, returns it as-is.
+pub fn render_prosemirror_or_plain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if val.get("type").and_then(|t| t.as_str()) == Some("doc") {
+            let mut out = String::new();
+            render_pm_node(&val, &mut out, 0, None);
+            return out.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn render_pm_node(node: &Value, out: &mut String, indent: usize, list_idx: Option<usize>) {
+    let kind = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let children = node.get("content").and_then(|c| c.as_array());
+
+    match kind {
+        "doc" => {
+            if let Some(items) = children {
+                for (i, child) in items.iter().enumerate() {
+                    if i > 0 && !out.ends_with("\n\n") {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push('\n');
+                    }
+                    render_pm_node(child, out, indent, None);
+                }
+            }
+        }
+        "heading" => {
+            let level = node
+                .get("attrs")
+                .and_then(|a| a.get("level"))
+                .and_then(|l| l.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 6) as usize;
+            out.push_str(&"#".repeat(level));
+            out.push(' ');
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, out, indent, None);
+                }
+            }
+            out.push('\n');
+        }
+        "paragraph" => {
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, out, indent, None);
+                }
+            }
+            out.push('\n');
+        }
+        "bulletList" => {
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, out, indent, Some(0));
+                }
+            }
+        }
+        "orderedList" => {
+            if let Some(items) = children {
+                for (i, child) in items.iter().enumerate() {
+                    render_pm_node(child, out, indent, Some(i + 1));
+                }
+            }
+        }
+        "listItem" | "taskItem" => {
+            out.push_str(&"  ".repeat(indent));
+            match list_idx {
+                Some(0) | None => out.push_str("• "),
+                Some(n) => out.push_str(&format!("{n}. ")),
+            }
+            if let Some(items) = children {
+                for (i, child) in items.iter().enumerate() {
+                    if i > 0 && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    render_pm_node(child, out, indent + 1, None);
+                }
+            }
+        }
+        "codeBlock" => {
+            out.push_str("```\n");
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, out, indent, None);
+                }
+            }
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+        "blockquote" => {
+            let mut inner = String::new();
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, &mut inner, 0, None);
+                }
+            }
+            for line in inner.trim().lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        "horizontalRule" => {
+            out.push_str("---\n");
+        }
+        "hardBreak" => {
+            out.push('\n');
+        }
+        "table" => {
+            if let Some(rows) = children {
+                for row in rows {
+                    render_pm_node(row, out, indent, None);
+                }
+            }
+        }
+        "tableRow" => {
+            if let Some(cells) = children {
+                let mut parts = Vec::new();
+                for cell in cells {
+                    let mut cell_text = String::new();
+                    render_pm_node(cell, &mut cell_text, 0, None);
+                    parts.push(cell_text.trim().replace('\n', " "));
+                }
+                out.push_str("| ");
+                out.push_str(&parts.join(" | "));
+                out.push_str(" |\n");
+            }
+        }
+        "text" => {
+            let text = node.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let mut href: Option<&str> = None;
+            let mut is_code = false;
+            if let Some(marks) = node.get("marks").and_then(|m| m.as_array()) {
+                for m in marks {
+                    match m.get("type").and_then(|t| t.as_str()) {
+                        Some("code") => is_code = true,
+                        Some("link") => {
+                            href = m
+                                .get("attrs")
+                                .and_then(|a| a.get("href"))
+                                .and_then(|h| h.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if is_code {
+                out.push('`');
+                out.push_str(text);
+                out.push('`');
+            } else if let Some(url) = href {
+                if url == text {
+                    out.push_str(text);
+                } else {
+                    out.push_str(&format!("{text} ({url})"));
+                }
+            } else {
+                out.push_str(text);
+            }
+        }
+        _ => {
+            if let Some(items) = children {
+                for child in items {
+                    render_pm_node(child, out, indent, None);
+                }
+            }
+        }
     }
 }
 
@@ -227,16 +467,26 @@ impl HulyClient {
                 let url = item.url.unwrap_or_else(|| {
                     format!("{trimmed_base}/workbench/{workspace}/tracker/{key}")
                 });
+                let updated_at = item
+                    .modified_on
+                    .map(|ms| ms / 1000)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(now);
+                let description = match item.description {
+                    Some(ref d) if looks_like_blob_ref(&item.id, d) => String::new(),
+                    Some(d) => render_prosemirror_or_plain(&d),
+                    None => String::new(),
+                };
                 Ticket {
                     id: format!("huly:{}", item.id),
                     provider: TicketProvider::Huly,
                     external_id: Some(item.id),
                     external_key: key,
                     title: item.title,
-                    description: item.description.unwrap_or_default(),
+                    description,
                     status: format_status(item.status.as_deref(), status_names),
                     url: Some(url),
-                    updated_at: now,
+                    updated_at,
                 }
             })
             .collect())
@@ -353,6 +603,27 @@ impl HulyClient {
         statuses.into_iter().map(|s| (s.id, s.name)).collect()
     }
 
+    async fn fetch_description_blob(&self, session: &WorkspaceSession, blob_id: &str) -> Option<String> {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        let url = format!("{base}/files/{}/{blob_id}", session.workspace_id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&session.token)
+            .query(&[
+                ("file", blob_id),
+                ("workspace", session.workspace_id.as_str()),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let raw = resp.text().await.ok()?;
+        Some(render_prosemirror_or_plain(&raw))
+    }
+
     pub async fn fetch_issues(&self) -> Result<Vec<Ticket>> {
         let session = self.select_workspace().await?;
         let status_names = self.fetch_status_names(&session).await;
@@ -361,7 +632,17 @@ impl HulyClient {
                 &session,
                 "tracker:class:Issue",
                 json!({}),
-                json!({ "limit": 200, "sort": { "modifiedOn": -1 } }),
+                json!({
+                    "sort": { "modifiedOn": -1 },
+                    "projection": {
+                        "_id": 1,
+                        "identifier": 1,
+                        "title": 1,
+                        "description": 1,
+                        "status": 1,
+                        "modifiedOn": 1
+                    }
+                }),
             )
             .await?;
         Self::parse_issues_with_statuses(
@@ -370,6 +651,117 @@ impl HulyClient {
             &session.workspace_url,
             &status_names,
         )
+    }
+
+    pub async fn fetch_issue_details(&self, ticket: &Ticket) -> Result<TicketDetails> {
+        let Some(issue_id) = ticket.external_id.as_deref() else {
+            return Ok(TicketDetails {
+                ticket_id: ticket.id.clone(),
+                description: ticket.description.clone(),
+                priority: None,
+                assignee: None,
+                labels: Vec::new(),
+                due_date: None,
+                comments: Vec::new(),
+            });
+        };
+
+        let session = self.select_workspace().await?;
+        let issue_raw = self
+            .find_all_raw(
+                &session,
+                "tracker:class:Issue",
+                json!({ "_id": issue_id }),
+                json!({ "limit": 1 }),
+            )
+            .await?;
+        let issue = parse_find_all::<HulyIssueItem>(&issue_raw, "parse huly issue detail")?
+            .into_iter()
+            .next();
+
+        let (description, priority, assignee_id, due_date) = match issue {
+            Some(iss) => {
+                let desc = match iss.description {
+                    Some(ref d) if looks_like_blob_ref(issue_id, d) => self
+                        .fetch_description_blob(&session, d)
+                        .await
+                        .unwrap_or_default(),
+                    Some(d) => render_prosemirror_or_plain(&d),
+                    None => String::new(),
+                };
+                (
+                    desc,
+                    format_priority(iss.priority),
+                    iss.assignee,
+                    iss.due_date.map(|ms| ms / 1000).filter(|&s| s > 0),
+                )
+            }
+            None => (ticket.description.clone(), None, None, None),
+        };
+
+        let assignee = if let Some(pid) = assignee_id {
+            self.find_all_raw(
+                &session,
+                "contact:class:Person",
+                json!({ "_id": pid }),
+                json!({ "limit": 1, "projection": { "_id": 1, "name": 1 } }),
+            )
+            .await
+            .ok()
+            .and_then(|raw| parse_find_all::<HulyPersonItem>(&raw, "parse person").ok())
+            .and_then(|mut v| v.pop())
+            .map(|p| format_person_name(&p.name))
+            .filter(|n| !n.is_empty())
+        } else {
+            None
+        };
+
+        let labels = self
+            .find_all_raw(
+                &session,
+                "tags:class:TagReference",
+                json!({ "attachedTo": issue_id }),
+                json!({ "projection": { "title": 1 } }),
+            )
+            .await
+            .ok()
+            .and_then(|raw| parse_find_all::<HulyTagItem>(&raw, "parse tags").ok())
+            .map(|items| items.into_iter().map(|t| t.title).collect())
+            .unwrap_or_default();
+
+        let comments = self
+            .find_all_raw(
+                &session,
+                "chunter:class:ChatMessage",
+                json!({ "attachedTo": issue_id }),
+                json!({ "sort": { "createdOn": 1 } }),
+            )
+            .await
+            .ok()
+            .and_then(|raw| parse_find_all::<HulyChatMessage>(&raw, "parse comments").ok())
+            .map(|msgs| {
+                msgs.into_iter()
+                    .map(|m| TicketComment {
+                        author: m
+                            .modified_by
+                            .unwrap_or_else(|| "Comment".into()),
+                        body: render_prosemirror_or_plain(&m.message),
+                        created_at: m.created_on.map(|ms| ms / 1000).filter(|&s| s > 0),
+                    })
+                    .filter(|c| !c.body.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(TicketDetails {
+            ticket_id: ticket.id.clone(),
+            description,
+            priority,
+            assignee,
+            labels,
+            due_date,
+            comments,
+        })
     }
 
     pub async fn post_comment(&self, issue_id: &str, body: &str) -> Result<()> {
@@ -448,12 +840,14 @@ mod tests {
             "_id": "66a1",
             "identifier": "HULY-12",
             "title": "Integrate Rex OSC 7501",
-            "status": "In Progress"
+            "status": "In Progress",
+            "modifiedOn": 1797440505000
         }]"#;
         let tickets =
             HulyClient::parse_issues_json(raw, "https://huly.internal.example", "eng").unwrap();
         assert_eq!(tickets.len(), 1);
         assert_eq!(tickets[0].external_key, "HULY-12");
+        assert_eq!(tickets[0].updated_at, 1797440505);
         assert_eq!(
             tickets[0].url.as_deref(),
             Some("https://huly.internal.example/workbench/eng/tracker/HULY-12")
@@ -468,6 +862,7 @@ mod tests {
                     "_id": "iss-1",
                     "identifier": "LOOM-7",
                     "title": "Fix Huly REST sync",
+                    "description": "iss-1-description-1797440504780",
                     "status": "tracker:status:InProgress",
                     "space": "proj-1"
                 },
@@ -492,11 +887,41 @@ mod tests {
         .unwrap();
         assert_eq!(tickets.len(), 2);
         assert_eq!(tickets[0].status, "In Progress");
+        assert_eq!(tickets[0].description, "");
         assert_eq!(tickets[1].status, "Todo");
         assert_eq!(
             tickets[0].url.as_deref(),
             Some("https://huly.internal.example/workbench/eng/tracker/LOOM-7")
         );
+    }
+
+    #[test]
+    fn renders_prosemirror_doc_to_readable_text() {
+        let pm = r#"{
+            "type": "doc",
+            "content": [
+                {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Summary"}]},
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "See "},
+                    {"type": "text", "text": "the doc", "marks": [{"type": "link", "attrs": {"href": "https://example.com"}}]}
+                ]},
+                {"type": "bulletList", "content": [
+                    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Item one"}]}]},
+                    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Item two"}]}]}
+                ]}
+            ]
+        }"#;
+        let rendered = render_prosemirror_or_plain(pm);
+        assert!(rendered.contains("## Summary"));
+        assert!(rendered.contains("See the doc (https://example.com)"));
+        assert!(rendered.contains("• Item one"));
+        assert!(rendered.contains("• Item two"));
+    }
+
+    #[test]
+    fn formats_person_names() {
+        assert_eq!(format_person_name("Jones,Tim"), "Tim Jones");
+        assert_eq!(format_person_name("Jane Doe"), "Jane Doe");
     }
 
     #[test]
@@ -521,12 +946,14 @@ mod tests {
             "result": {
                 "endpoint": "wss://huly.example.com/_transactor",
                 "token": "ws-jwt-token",
-                "workspace": "ws-uuid-123"
+                "workspace": "ws-uuid-123",
+                "workspaceUrl": "ksm"
             }
         }"#;
-        let session = parse_account_rpc(raw, "https://huly.example.com", "eng").unwrap();
+        let session = parse_account_rpc(raw, "https://huly.example.com", "KSM").unwrap();
         assert_eq!(session.http_endpoint, "https://huly.example.com/_transactor");
         assert_eq!(session.workspace_id, "ws-uuid-123");
+        assert_eq!(session.workspace_url, "ksm");
         assert_eq!(session.token, "ws-jwt-token");
     }
 
