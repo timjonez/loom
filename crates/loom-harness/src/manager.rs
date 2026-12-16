@@ -1,10 +1,10 @@
-use crate::command::{HarnessCommand, harness_command, shell_line, should_resume};
+use crate::command::{ShellSpec, local_shell, shell_line, shell_spec};
 use crate::osc::Osc7501StreamParser;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use loom_core::hosts::{ssh_master_opts, ssh_target};
-use loom_core::models::{HarnessKind, Host, HostKind, Session, SessionStatus};
+use loom_core::models::{Host, HostKind, Session, SessionStatus};
 use loom_core::store::SqliteStore;
 use loom_term::{PtyChild, PtyCommand, TermFeeder, TermIo, TerminalBackend, spawn_pty};
 use std::collections::HashMap;
@@ -18,12 +18,11 @@ const FULL_RESET: &[u8] = b"\x1bc";
 
 #[derive(Debug, Clone)]
 pub enum HarnessEvent {
-    /// A new run started.
+    /// A new terminal started.
     Launched,
     StatusChanged(SessionStatus),
-    HarnessSessionId(String),
     RexAssigned(RexTarget),
-    /// The harness process exited.
+    /// The terminal process exited.
     Exited(i32),
     /// The connection to a running session was lost, or the session was
     /// already gone when Loom tried to reattach.
@@ -97,33 +96,23 @@ impl SessionManager {
         self.ctx.request_repaint();
     }
 
-    /// Starts the session's harness, continuing its earlier conversation if
-    /// it ran before. Any previous run is ended first.
-    pub async fn launch(&self, session: &Session, host: &Host, prompt: Option<String>) {
+    /// Starts a shell terminal for the session. Any previous run is ended first.
+    pub async fn launch(&self, session: &Session, host: &Host) {
         let sid = session.id.clone();
-        if let Err(e) = self.try_launch(session, host, prompt).await {
+        if let Err(e) = self.try_launch(session, host).await {
             self.emit(&sid, HarnessEvent::LaunchFailed(format!("{e:#}")));
         }
     }
 
-    async fn try_launch(&self, session: &Session, host: &Host, prompt: Option<String>) -> Result<()> {
+    async fn try_launch(&self, session: &Session, host: &Host) -> Result<()> {
         let sid = session.id.clone();
         self.end_previous_run(session, host).await;
 
-        let harness_sid = match (&session.harness_session_id, session.harness) {
-            (Some(id), _) => id.clone(),
-            (None, HarnessKind::Claude) => {
-                let id = uuid::Uuid::new_v4().to_string();
-                self.emit(&sid, HarnessEvent::HarnessSessionId(id.clone()));
-                id
-            }
-            (None, _) => String::new(),
-        };
-        let cmd = harness_command(session, &harness_sid, prompt.as_deref(), should_resume(session));
+        let spec = shell_spec(session);
 
         match rex::link::server_socket(host).await {
             Ok(sock) => {
-                let target = rex::create_session(&sock, &format!("loom {}", session.title), &cmd, (120, 40))
+                let target = rex::create_session(&sock, &format!("loom {}", session.title), &spec, (120, 40))
                     .await
                     .context("create Rex session")?;
                 self.emit(&sid, HarnessEvent::RexAssigned(target.clone()));
@@ -133,7 +122,7 @@ impl SessionManager {
             Err(LinkError::NotInstalled) => {
                 tracing::info!("rex isn't installed on {}; the session won't survive Loom closing", host.name);
                 self.emit(&sid, HarnessEvent::Launched);
-                self.start_pty(&sid, host, &cmd)
+                self.start_pty(&sid, host, &spec)
             }
             Err(LinkError::Other(e)) => Err(e.context(format!("reach Rex on {}", host.name))),
         }
@@ -223,19 +212,26 @@ impl SessionManager {
         Ok(())
     }
 
-    fn start_pty(&self, sid: &str, host: &Host, cmd: &HarnessCommand) -> Result<()> {
+    fn start_pty(&self, sid: &str, host: &Host, spec: &ShellSpec) -> Result<()> {
         let pty_cmd = match host.kind {
-            HostKind::Local => PtyCommand {
-                program: cmd.argv[0].clone(),
-                args: cmd.argv[1..].to_vec(),
-                cwd: Some(PathBuf::from(&cmd.cwd)),
-                env: cmd.env.clone(),
-            },
+            HostKind::Local => {
+                let (program, args) = if spec.argv.is_empty() {
+                    (local_shell(), Vec::new())
+                } else {
+                    (spec.argv[0].clone(), spec.argv[1..].to_vec())
+                };
+                PtyCommand {
+                    program,
+                    args,
+                    cwd: Some(PathBuf::from(&spec.cwd)),
+                    env: spec.env.clone(),
+                }
+            }
             HostKind::Ssh => {
                 let target = ssh_target(host).context("missing ssh target")?;
                 let mut args = vec!["-t".to_string()];
                 args.extend(ssh_master_opts());
-                args.extend([target, shell_line(cmd)]);
+                args.extend([target, shell_line(spec)]);
                 PtyCommand {
                     program: "ssh".into(),
                     args,
@@ -336,7 +332,6 @@ impl SessionManager {
                     s.status = *status;
                 }
             }
-            HarnessEvent::HarnessSessionId(id) => s.harness_session_id = Some(id.clone()),
             HarnessEvent::RexAssigned(t) => {
                 s.rex_session_id = Some(t.session_id.clone());
                 s.rex_block_id = Some(t.block_id.clone());
@@ -445,11 +440,7 @@ mod tests {
                 unit_id: "u".into(),
                 host_id: "local".into(),
                 title: "s".into(),
-                harness: HarnessKind::Claude,
-                model: String::new(),
-                mode: String::new(),
                 status: SessionStatus::Finished,
-                harness_session_id: None,
                 rex_session_id: None,
                 rex_block_id: None,
                 cwd: "/tmp".into(),

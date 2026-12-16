@@ -4,17 +4,16 @@ use chrono::Utc;
 use eframe::egui;
 use loom_core::hosts::local_host;
 use loom_core::models::{
-    HarnessKind, Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink,
-    UnitLinkKind, UnitStatus,
+    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
+    UnitStatus,
 };
 use loom_core::store::SqliteStore;
 use loom_core::worktree::{
     WorktreeState, create_session_worktree, inspect_session_worktree, remove_session_worktree,
 };
-use loom_harness::command::DEFAULT_MODE;
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
-use loom_harness::summary::{last_claude_reply, terminal_excerpt};
+use loom_harness::summary::terminal_excerpt;
 use loom_tracker::sync::{TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -84,13 +83,8 @@ pub struct AddSessionForm {
     pub open: bool,
     pub unit_id: String,
     pub title: String,
-    pub harness: HarnessKind,
-    pub model: String,
-    pub mode: String,
     pub host_id: String,
     pub cwd: String,
-    pub prompt: String,
-    pub auto_launch: bool,
     pub use_worktree: bool,
     /// The (host, cwd) last probed for a `.git` dir, so the worktree default
     /// is only recomputed when the location changes.
@@ -103,13 +97,8 @@ impl Default for AddSessionForm {
             open: false,
             unit_id: String::new(),
             title: String::new(),
-            harness: HarnessKind::Claude,
-            model: "sonnet".into(),
-            mode: DEFAULT_MODE.into(),
             host_id: "local".into(),
             cwd: String::new(),
-            prompt: String::new(),
-            auto_launch: true,
             use_worktree: false,
             worktree_probe: None,
         }
@@ -172,8 +161,6 @@ pub struct LoomApp {
     pub units: Vec<Unit>,
     pub unit_links: Vec<UnitLink>,
     pub sessions: Vec<Session>,
-    /// Initial prompts for sessions created without launching.
-    pub pending_prompts: HashMap<String, String>,
     pub open_unit_id: Option<String>,
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
@@ -210,6 +197,8 @@ pub struct LoomApp {
     pub tracker_search: String,
     pub tracker_provider_filter: Option<TicketProvider>,
     theme_configured: bool,
+    #[cfg(test)]
+    skip_launch: bool,
 }
 
 impl LoomApp {
@@ -261,7 +250,6 @@ impl LoomApp {
             units: Vec::new(),
             unit_links: Vec::new(),
             sessions: Vec::new(),
-            pending_prompts: HashMap::new(),
             open_unit_id: None,
             selected_session_id: None,
             graph_selection: GraphSelection::None,
@@ -299,6 +287,8 @@ impl LoomApp {
             tracker_search: String::new(),
             tracker_provider_filter: None,
             theme_configured: false,
+            #[cfg(test)]
+            skip_launch: false,
         };
         app.reload();
         app
@@ -643,23 +633,11 @@ impl LoomApp {
         let Some(unit) = self.unit(unit_id).cloned() else {
             return;
         };
-        let prompt = if self.unit_sessions(unit_id).is_empty() {
-            self.ticket_for_unit(&unit).map(ticket_prompt).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let prev = std::mem::take(&mut self.add_session);
         self.add_session = AddSessionForm {
             open: true,
             unit_id: unit.id.clone(),
             host_id: unit.default_host_id.clone(),
             cwd: unit.default_cwd.clone(),
-            prompt,
-            // Remember the last harness/model choices between sessions.
-            harness: prev.harness,
-            model: prev.model,
-            mode: prev.mode,
-            auto_launch: prev.auto_launch,
             ..AddSessionForm::default()
         };
         self.probe_worktree_default();
@@ -693,21 +671,6 @@ impl LoomApp {
         self.add_session.worktree_probe = Some(key);
     }
 
-    pub fn insert_ticket_context(&mut self) {
-        let Some(t) = self
-            .unit(&self.add_session.unit_id)
-            .and_then(|u| self.ticket_for_unit(u))
-            .map(ticket_prompt)
-        else {
-            return;
-        };
-        if self.add_session.prompt.trim().is_empty() {
-            self.add_session.prompt = t;
-        } else {
-            self.add_session.prompt = format!("{t}\n\n{}", self.add_session.prompt);
-        }
-    }
-
     pub fn create_session_from_form(&mut self) {
         let Some(unit) = self.unit(&self.add_session.unit_id).cloned() else {
             self.status_banner = Some("Unit no longer exists.".into());
@@ -720,7 +683,7 @@ impl LoomApp {
             return;
         }
         let title = match form.title.trim() {
-            "" => format!("{} session", form.harness.as_str()),
+            "" => format!("Session {}", self.unit_sessions(&unit.id).len() + 1),
             t => t.to_string(),
         };
         let host = self
@@ -747,11 +710,7 @@ impl LoomApp {
             unit_id: unit.id.clone(),
             host_id: host.id.clone(),
             title,
-            harness: form.harness,
-            model: form.model.trim().to_string(),
-            mode: form.mode.clone(),
             status: SessionStatus::Ready,
-            harness_session_id: None,
             rex_session_id: None,
             rex_block_id: None,
             cwd,
@@ -767,28 +726,24 @@ impl LoomApp {
             updated_at: now,
             ..unit.clone()
         });
-        let prompt = Some(form.prompt.trim().to_string()).filter(|p| !p.is_empty());
-        let auto_launch = form.auto_launch;
         self.add_session.open = false;
         self.add_session.title.clear();
-        self.add_session.prompt.clear();
         self.reload();
         self.open_unit(&unit.id, Some(&sid));
-        if auto_launch {
-            self.launch_session_obj(sess, prompt);
-        } else if let Some(p) = prompt {
-            self.pending_prompts.insert(sid, p);
-        }
+        self.launch_session_obj(sess);
     }
 
     pub fn launch_session(&mut self, sid: &str) {
         if let Some(sess) = self.session(sid).cloned() {
-            let prompt = self.pending_prompts.remove(sid);
-            self.launch_session_obj(sess, prompt);
+            self.launch_session_obj(sess);
         }
     }
 
-    pub fn launch_session_obj(&mut self, sess: Session, prompt: Option<String>) {
+    pub fn launch_session_obj(&mut self, sess: Session) {
+        #[cfg(test)]
+        if self.skip_launch {
+            return;
+        }
         let host = self
             .host(&sess.host_id)
             .cloned()
@@ -796,7 +751,7 @@ impl LoomApp {
         let mgr = self.manager.clone();
         self.focus_terminal = true;
         self.runtime.spawn(async move {
-            mgr.launch(&sess, &host, prompt).await;
+            mgr.launch(&sess, &host).await;
         });
     }
 
@@ -848,7 +803,6 @@ impl LoomApp {
             self.stop_session(sid);
         }
         let _ = self.store.delete_session(sid);
-        self.pending_prompts.remove(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
         }
@@ -873,14 +827,10 @@ impl LoomApp {
             return;
         };
         let body = format!(
-            "**Loom Session ({} · {})**\n\n{}",
+            "**Loom Session ({})**\n\n{}",
             sess.title,
-            sess.harness.as_str(),
-            self.session_summary(&sess).unwrap_or_else(|| format!(
-                "Session '{}' finished on {}.",
-                sess.title,
-                sess.harness.as_str()
-            ))
+            self.session_summary(&sess)
+                .unwrap_or_else(|| format!("Session '{}' finished.", sess.title))
         );
         self.post_comment(ticket, body);
     }
@@ -1152,18 +1102,8 @@ impl LoomApp {
         });
     }
 
-    /// What the agent last said: Claude's own transcript when it's on this
-    /// machine, else the end of the terminal.
+    /// The end of the session's terminal output.
     fn session_summary(&self, sess: &Session) -> Option<String> {
-        let local = self.host(&sess.host_id).is_none_or(|h| h.kind == HostKind::Local);
-        if local
-            && sess.harness == HarnessKind::Claude
-            && let Some(id) = &sess.harness_session_id
-            && let Some(home) = std::env::var_os("HOME")
-            && let Some(reply) = last_claude_reply(&Path::new(&home).join(".claude"), id)
-        {
-            return Some(reply);
-        }
         let term = self.manager.terminal(&sess.id)?;
         let text = term.backend.lock().expect("terminal backend").text_tail(40);
         terminal_excerpt(&text)
@@ -1173,11 +1113,10 @@ impl LoomApp {
         let mut body = format!("**Loom Unit: {}**\n", unit.title);
         for s in self.unit_sessions(&unit.id) {
             body.push_str(&format!(
-                "\n### {} ({} · {})\n\n{}\n",
+                "\n### {} ({})\n\n{}\n",
                 s.title,
-                s.harness.as_str(),
                 s.status.display_label(),
-                self.session_summary(&s).unwrap_or_else(|| "_No agent output._".into())
+                self.session_summary(&s).unwrap_or_else(|| "_No terminal output._".into())
             ));
         }
         body
@@ -1221,17 +1160,6 @@ impl LoomApp {
             let _ = tx.send(UiEvent::Banner(msg)).await;
         });
     }
-}
-
-pub fn ticket_prompt(t: &Ticket) -> String {
-    let mut s = format!("{}: {}", t.external_key, t.title);
-    if let Some(url) = &t.url {
-        s.push_str(&format!("\n{url}"));
-    }
-    if !t.description.trim().is_empty() {
-        s.push_str(&format!("\n\n{}", t.description.trim()));
-    }
-    s
 }
 
 impl eframe::App for LoomApp {
@@ -1390,12 +1318,13 @@ mod tests {
         app.create_unit_from_form();
         let uid = app.open_unit_id.clone().expect("unit opened");
         assert!(app.add_session.open);
-        assert!(app.add_session.prompt.starts_with("ENG-1: Linear work"));
+        assert_eq!(app.add_session.cwd, "/tmp");
 
-        app.add_session.auto_launch = false;
+        app.skip_launch = true;
         app.add_session.use_worktree = false;
         app.create_session_from_form();
         assert_eq!(app.unit_sessions(&uid).len(), 1);
+        assert_eq!(app.unit_sessions(&uid)[0].title, "Session 1");
         assert!(app.selected_session_id.is_some());
 
         // Starting a unit for the same ticket reopens it instead.

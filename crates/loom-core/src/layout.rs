@@ -227,7 +227,7 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{HarnessKind, SessionStatus, UnitStatus};
+    use crate::models::{SessionStatus, UnitStatus};
 
     fn unit(id: &str) -> Unit {
         Unit {
@@ -248,11 +248,7 @@ mod tests {
             unit_id: unit_id.into(),
             host_id: "local".into(),
             title: id.into(),
-            harness: HarnessKind::Claude,
-            model: "m".into(),
-            mode: "auto".into(),
             status: SessionStatus::Ready,
-            harness_session_id: None,
             rex_session_id: None,
             rex_block_id: None,
             cwd: "/tmp".into(),

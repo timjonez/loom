@@ -107,9 +107,8 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         status_pill(ui, sess.status, None, p);
-                        pill_badge(ui, sess.harness.as_str(), p.text_secondary, p.elevated);
                         ui.label(
-                            RichText::new(format!("{} · {}", sess.model, host_name))
+                            RichText::new(&host_name)
                                 .size(11.5)
                                 .color(p.text_muted),
                         );

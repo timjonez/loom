@@ -2,7 +2,7 @@
 
 use loom_core::hosts::local_host;
 use loom_core::models::SessionStatus;
-use loom_harness::command::HarnessCommand;
+use loom_harness::command::ShellSpec;
 use loom_harness::rex::{self, RexEvent};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 async fn create_attach_type_and_destroy() {
     let sock = rex::link::server_socket(&local_host()).await.expect("rex server");
     let script = r#"printf '\033]7501;state=idle:app=test\007'; echo "ready $LOOM_SESSION_ID"; read line; printf '\033]7501;state=working\007got %s\n' "$line"; sleep 0.3; exit 3"#;
-    let cmd = HarnessCommand {
+    let cmd = ShellSpec {
         argv: vec!["sh".into(), "-c".into(), script.into()],
         cwd: "/tmp".into(),
         env: vec![("LOOM_SESSION_ID".into(), "s-test".into())],

@@ -5,7 +5,6 @@ use crate::widgets::{
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
-use loom_harness::command::should_resume;
 use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
 /// Session cards for a unit's left rail. Returns the clicked session id.
@@ -45,9 +44,7 @@ pub fn render_session_list(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "{} · {} · {} · {}",
-                                        sess.harness.as_str(),
-                                        sess.model,
+                                        "{} · {}",
                                         host,
                                         sess.status.display_label()
                                     ))
@@ -94,10 +91,6 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        pill_badge(ui, sess.harness.as_str(), p.text_secondary, p.elevated);
-                        if !sess.model.is_empty() {
-                            pill_badge(ui, &sess.model, p.text_secondary, p.elevated);
-                        }
                         pill_badge(ui, &host_name, p.text_muted, p.surface);
                         match &terminal {
                             Some(t) if t.is_persistent() => pill_badge(ui, "rex", p.ready, p.ready_soft),
@@ -126,8 +119,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         if danger_button(ui, "Delete", p).clicked() {
                             app.pending_delete_session_id = Some(sess.id.clone());
                         }
-                        let label = if should_resume(sess) { "Resume" } else { "Launch" };
-                        if primary_button(ui, label, p).clicked() {
+                        if primary_button(ui, "Launch", p).clicked() {
                             app.launch_session(&sess.id);
                         }
                     }
@@ -179,11 +171,10 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     empty_state_card(
                         ui,
                         "Not running",
-                        "Launch the session to start the harness in its own terminal.",
+                        "Launch the session to open a terminal.",
                         p,
                         |ui| {
-                            let label = if should_resume(sess) { "Resume Session" } else { "Launch Session" };
-                            if primary_button(ui, label, p).clicked() {
+                            if primary_button(ui, "Launch Terminal", p).clicked() {
                                 app.launch_session(&sess.id);
                             }
                         },

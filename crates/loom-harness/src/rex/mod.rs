@@ -7,7 +7,7 @@ pub mod data;
 pub mod link;
 mod ws;
 
-use crate::command::HarnessCommand;
+use crate::command::ShellSpec;
 use crate::osc::status_for_state;
 use anyhow::{Context, Result};
 use control::Control;
@@ -43,20 +43,30 @@ pub enum RexEvent {
     Closed(String),
 }
 
-/// Creates a Rex session whose one terminal runs `cmd`. The terminal stays
-/// open after the program exits so its last screen can still be read.
+/// Creates a Rex session whose one terminal runs `spec` (or the user's default
+/// shell when `spec.argv` is empty). The terminal stays open after exit so its
+/// last screen can still be read.
 pub async fn create_session(
     sock: &Path,
     label: &str,
-    cmd: &HarnessCommand,
+    spec: &ShellSpec,
     size: (u16, u16),
 ) -> Result<RexTarget> {
     let (ctl, _events) = Control::connect(sock).await?;
-    let env: Map<String, Value> = cmd
+    let env: Map<String, Value> = spec
         .env
         .iter()
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
+    let mut options = json!({
+        "cwd": spec.cwd,
+        "env": env,
+        "exit": {"on_completion": false},
+        "size": {"columns": size.0, "rows": size.1},
+    });
+    if !spec.argv.is_empty() {
+        options["command"] = json!(spec.argv);
+    }
     let created = ctl
         .call(
             "session.create",
@@ -65,13 +75,7 @@ pub async fn create_session(
                 "initial_windows": [{
                     "layout": {"block": {
                         "flavor": TERMINAL_FLAVOR,
-                        "options": {
-                            "command": cmd.argv,
-                            "cwd": cmd.cwd,
-                            "env": env,
-                            "exit": {"on_completion": false},
-                            "size": {"columns": size.0, "rows": size.1},
-                        },
+                        "options": options,
                     }},
                 }],
             }),
