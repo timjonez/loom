@@ -60,6 +60,13 @@ impl WorktreeReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketUnitFilter {
+    All,
+    HasUnit,
+    NoUnit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardFilter {
     All,
     Provider(TicketProvider),
@@ -200,6 +207,12 @@ pub struct LoomApp {
     pub board_show_archived: bool,
     pub tracker_search: String,
     pub tracker_provider_filter: Option<TicketProvider>,
+    pub tracker_project_filter: Option<String>,
+    pub tracker_status_filter: Option<String>,
+    pub tracker_priority_filter: Option<String>,
+    pub tracker_assignee_filter: Option<String>,
+    pub tracker_open_only: bool,
+    pub tracker_unit_filter: TicketUnitFilter,
     pub tracker_visible_limit: usize,
     pub selected_ticket_id: Option<String>,
     pub ticket_details_cache: HashMap<String, TicketDetails>,
@@ -295,6 +308,12 @@ impl LoomApp {
             board_show_archived: false,
             tracker_search: String::new(),
             tracker_provider_filter: None,
+            tracker_project_filter: None,
+            tracker_status_filter: None,
+            tracker_priority_filter: None,
+            tracker_assignee_filter: None,
+            tracker_open_only: false,
+            tracker_unit_filter: TicketUnitFilter::All,
             tracker_visible_limit: 100,
             selected_ticket_id: None,
             ticket_details_cache: HashMap::new(),
@@ -1327,6 +1346,9 @@ mod tests {
                 title: "Linear work".into(),
                 description: "Details".into(),
                 status: "Todo".into(),
+                project: Some("ENG".into()),
+                priority: None,
+                assignee: None,
                 url: None,
                 updated_at: 1,
             })

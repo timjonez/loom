@@ -94,6 +94,18 @@ struct HulyTagItem {
 
 #[derive(Debug, Deserialize)]
 struct HulyPersonItem {
+    #[serde(alias = "_id", default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HulyProjectItem {
+    #[serde(alias = "_id", default)]
+    id: String,
+    #[serde(default)]
+    identifier: String,
     #[serde(default)]
     name: String,
 }
@@ -451,14 +463,23 @@ impl HulyClient {
     }
 
     pub fn parse_issues_json(raw: &str, base_url: &str, workspace: &str) -> Result<Vec<Ticket>> {
-        Self::parse_issues_with_statuses(raw, base_url, workspace, &HashMap::new())
+        Self::parse_issues_with_lookups(
+            raw,
+            base_url,
+            workspace,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
     }
 
-    fn parse_issues_with_statuses(
+    fn parse_issues_with_lookups(
         raw: &str,
         base_url: &str,
         workspace: &str,
         status_names: &HashMap<String, String>,
+        project_names: &HashMap<String, String>,
+        person_names: &HashMap<String, String>,
     ) -> Result<Vec<Ticket>> {
         let items: Vec<HulyIssueItem> = parse_find_all(raw, "parse self-hosted huly issues")?;
         let now = Utc::now().timestamp();
@@ -485,6 +506,16 @@ impl HulyClient {
                     Some(d) => render_prosemirror_or_plain(&d),
                     None => String::new(),
                 };
+                let project = item
+                    .space
+                    .as_deref()
+                    .and_then(|s| project_names.get(s).cloned())
+                    .or_else(|| key.split_once('-').map(|(prefix, _)| prefix.to_string()));
+                let priority = format_priority(item.priority);
+                let assignee = item
+                    .assignee
+                    .as_deref()
+                    .and_then(|pid| person_names.get(pid).cloned());
                 Ticket {
                     id: format!("huly:{}", item.id),
                     provider: TicketProvider::Huly,
@@ -493,6 +524,9 @@ impl HulyClient {
                     title: item.title,
                     description,
                     status: format_status(item.status.as_deref(), status_names),
+                    project,
+                    priority,
+                    assignee,
                     url: Some(url),
                     updated_at,
                 }
@@ -611,6 +645,59 @@ impl HulyClient {
         statuses.into_iter().map(|s| (s.id, s.name)).collect()
     }
 
+    async fn fetch_project_names(&self, session: &WorkspaceSession) -> HashMap<String, String> {
+        let Ok(raw) = self
+            .find_all_raw(
+                session,
+                "tracker:class:Project",
+                json!({}),
+                json!({ "projection": { "_id": 1, "identifier": 1, "name": 1 } }),
+            )
+            .await
+        else {
+            return HashMap::new();
+        };
+        let Ok(projects) = parse_find_all::<HulyProjectItem>(&raw, "parse huly projects") else {
+            return HashMap::new();
+        };
+        projects
+            .into_iter()
+            .filter(|p| !p.id.is_empty())
+            .map(|p| {
+                let label = match (p.identifier.trim(), p.name.trim()) {
+                    ("", n) => n.to_string(),
+                    (id, "") => id.to_string(),
+                    (id, n) if id.eq_ignore_ascii_case(n) => id.to_string(),
+                    (id, n) => format!("{id} · {n}"),
+                };
+                (p.id, label)
+            })
+            .collect()
+    }
+
+    async fn fetch_person_names(&self, session: &WorkspaceSession) -> HashMap<String, String> {
+        let Ok(raw) = self
+            .find_all_raw(
+                session,
+                "contact:class:Person",
+                json!({}),
+                json!({ "projection": { "_id": 1, "name": 1 } }),
+            )
+            .await
+        else {
+            return HashMap::new();
+        };
+        let Ok(persons) = parse_find_all::<HulyPersonItem>(&raw, "parse huly persons") else {
+            return HashMap::new();
+        };
+        persons
+            .into_iter()
+            .filter(|p| !p.id.is_empty())
+            .map(|p| (p.id, format_person_name(&p.name)))
+            .filter(|(_, n)| !n.is_empty())
+            .collect()
+    }
+
     async fn fetch_description_blob(&self, session: &WorkspaceSession, blob_id: &str) -> Option<String> {
         let base = self.cfg.base_url.trim_end_matches('/');
         let url = format!("{base}/files/{}/{blob_id}", session.workspace_id);
@@ -634,7 +721,11 @@ impl HulyClient {
 
     pub async fn fetch_issues(&self) -> Result<Vec<Ticket>> {
         let session = self.select_workspace().await?;
-        let status_names = self.fetch_status_names(&session).await;
+        let (status_names, project_names, person_names) = tokio::join!(
+            self.fetch_status_names(&session),
+            self.fetch_project_names(&session),
+            self.fetch_person_names(&session),
+        );
         let raw = self
             .find_all_raw(
                 &session,
@@ -648,16 +739,21 @@ impl HulyClient {
                         "title": 1,
                         "description": 1,
                         "status": 1,
+                        "space": 1,
+                        "priority": 1,
+                        "assignee": 1,
                         "modifiedOn": 1
                     }
                 }),
             )
             .await?;
-        Self::parse_issues_with_statuses(
+        Self::parse_issues_with_lookups(
             &raw,
             &self.cfg.base_url,
             &session.workspace_url,
             &status_names,
+            &project_names,
+            &person_names,
         )
     }
 
@@ -886,11 +982,13 @@ mod tests {
         let mut statuses = HashMap::new();
         statuses.insert("tracker:status:InProgress".into(), "In Progress".into());
 
-        let tickets = HulyClient::parse_issues_with_statuses(
+        let tickets = HulyClient::parse_issues_with_lookups(
             raw,
             "https://huly.internal.example/",
             "eng",
             &statuses,
+            &HashMap::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(tickets.len(), 2);

@@ -1,4 +1,4 @@
-use crate::app::{LoomApp, Tab};
+use crate::app::{LoomApp, Tab, TicketUnitFilter};
 use crate::theme::Palette;
 use crate::views::board::provider_badge;
 use crate::widgets::{centered_column, pill_badge, primary_button, secondary_button};
@@ -6,6 +6,7 @@ use chrono::DateTime;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use loom_core::models::{Ticket, TicketProvider, UnitStatus};
 use loom_tracker::sync::TicketDetails;
+use std::collections::BTreeSet;
 
 enum RowAction {
     Select(String),
@@ -62,9 +63,40 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         });
 
                         ui.add_space(16.0);
-                        let prev_search = app.tracker_search.clone();
-                        let prev_filter = app.tracker_provider_filter;
+                        let prev_sig = (
+                            app.tracker_search.clone(),
+                            app.tracker_provider_filter,
+                            app.tracker_project_filter.clone(),
+                            app.tracker_status_filter.clone(),
+                            app.tracker_priority_filter.clone(),
+                            app.tracker_assignee_filter.clone(),
+                            app.tracker_open_only,
+                            app.tracker_unit_filter,
+                        );
 
+                        // Collect distinct facet values from currently synced tickets
+                        let mut projects = BTreeSet::new();
+                        let mut statuses = BTreeSet::new();
+                        let mut assignees = BTreeSet::new();
+                        for t in &app.tickets {
+                            if app
+                                .tracker_provider_filter
+                                .is_some_and(|pf| t.provider != pf)
+                            {
+                                continue;
+                            }
+                            if let Some(proj) = t.project.as_deref().filter(|s| !s.is_empty()) {
+                                projects.insert(proj.to_string());
+                            }
+                            if !t.status.is_empty() {
+                                statuses.insert(t.status.clone());
+                            }
+                            if let Some(a) = t.assignee.as_deref().filter(|s| !s.is_empty()) {
+                                assignees.insert(a.to_string());
+                            }
+                        }
+
+                        // Row 1: Provider pills, Open-only toggle, Search
                         ui.horizontal(|ui| {
                             provider_filter_btn(
                                 ui,
@@ -87,21 +119,182 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 "Huly",
                                 p,
                             );
+                            ui.add_space(6.0);
+                            toggle_pill_btn(ui, &mut app.tracker_open_only, "Open only", p);
+
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.tracker_search)
-                                            .hint_text("Search key, title, status…")
-                                            .desired_width(240.0),
+                                            .hint_text("Search key, title, status, assignee…")
+                                            .desired_width(260.0),
                                     );
                                 },
                             );
                         });
 
-                        if app.tracker_search != prev_search
-                            || app.tracker_provider_filter != prev_filter
-                        {
+                        // Row 2: Faceted dropdown filters
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            // Project filter
+                            let proj_label = app
+                                .tracker_project_filter
+                                .as_deref()
+                                .unwrap_or("All projects");
+                            egui::ComboBox::from_id_salt("tracker_project_filter")
+                                .selected_text(format!("Project: {proj_label}"))
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_project_filter,
+                                        None,
+                                        "All projects",
+                                    );
+                                    for proj in &projects {
+                                        ui.selectable_value(
+                                            &mut app.tracker_project_filter,
+                                            Some(proj.clone()),
+                                            proj,
+                                        );
+                                    }
+                                });
+
+                            // Status filter
+                            let status_label = app
+                                .tracker_status_filter
+                                .as_deref()
+                                .unwrap_or("All statuses");
+                            egui::ComboBox::from_id_salt("tracker_status_filter")
+                                .selected_text(format!("Status: {status_label}"))
+                                .width(165.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_status_filter,
+                                        None,
+                                        "All statuses",
+                                    );
+                                    for st in &statuses {
+                                        ui.selectable_value(
+                                            &mut app.tracker_status_filter,
+                                            Some(st.clone()),
+                                            st,
+                                        );
+                                    }
+                                });
+
+                            // Priority filter
+                            let prio_label = app
+                                .tracker_priority_filter
+                                .as_deref()
+                                .unwrap_or("All priorities");
+                            egui::ComboBox::from_id_salt("tracker_priority_filter")
+                                .selected_text(format!("Priority: {prio_label}"))
+                                .width(155.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_priority_filter,
+                                        None,
+                                        "All priorities",
+                                    );
+                                    for pr in ["Urgent", "High", "Medium", "Low", "No priority"] {
+                                        ui.selectable_value(
+                                            &mut app.tracker_priority_filter,
+                                            Some(pr.to_string()),
+                                            pr,
+                                        );
+                                    }
+                                });
+
+                            // Assignee filter
+                            let assignee_label = app
+                                .tracker_assignee_filter
+                                .as_deref()
+                                .unwrap_or("All assignees");
+                            egui::ComboBox::from_id_salt("tracker_assignee_filter")
+                                .selected_text(format!("Assignee: {assignee_label}"))
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_assignee_filter,
+                                        None,
+                                        "All assignees",
+                                    );
+                                    ui.selectable_value(
+                                        &mut app.tracker_assignee_filter,
+                                        Some("Unassigned".to_string()),
+                                        "Unassigned",
+                                    );
+                                    for person in &assignees {
+                                        ui.selectable_value(
+                                            &mut app.tracker_assignee_filter,
+                                            Some(person.clone()),
+                                            person,
+                                        );
+                                    }
+                                });
+
+                            // Unit link filter
+                            let unit_label = match app.tracker_unit_filter {
+                                TicketUnitFilter::All => "All",
+                                TicketUnitFilter::HasUnit => "Has unit",
+                                TicketUnitFilter::NoUnit => "No unit",
+                            };
+                            egui::ComboBox::from_id_salt("tracker_unit_filter")
+                                .selected_text(format!("Unit: {unit_label}"))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut app.tracker_unit_filter,
+                                        TicketUnitFilter::All,
+                                        "All",
+                                    );
+                                    ui.selectable_value(
+                                        &mut app.tracker_unit_filter,
+                                        TicketUnitFilter::HasUnit,
+                                        "Has unit",
+                                    );
+                                    ui.selectable_value(
+                                        &mut app.tracker_unit_filter,
+                                        TicketUnitFilter::NoUnit,
+                                        "No unit",
+                                    );
+                                });
+
+                            let has_active_filters = !app.tracker_search.trim().is_empty()
+                                || app.tracker_provider_filter.is_some()
+                                || app.tracker_project_filter.is_some()
+                                || app.tracker_status_filter.is_some()
+                                || app.tracker_priority_filter.is_some()
+                                || app.tracker_assignee_filter.is_some()
+                                || app.tracker_open_only
+                                || app.tracker_unit_filter != TicketUnitFilter::All;
+
+                            if has_active_filters
+                                && secondary_button(ui, "Clear filters", p).clicked()
+                            {
+                                app.tracker_search.clear();
+                                app.tracker_provider_filter = None;
+                                app.tracker_project_filter = None;
+                                app.tracker_status_filter = None;
+                                app.tracker_priority_filter = None;
+                                app.tracker_assignee_filter = None;
+                                app.tracker_open_only = false;
+                                app.tracker_unit_filter = TicketUnitFilter::All;
+                            }
+                        });
+
+                        let cur_sig = (
+                            app.tracker_search.clone(),
+                            app.tracker_provider_filter,
+                            app.tracker_project_filter.clone(),
+                            app.tracker_status_filter.clone(),
+                            app.tracker_priority_filter.clone(),
+                            app.tracker_assignee_filter.clone(),
+                            app.tracker_open_only,
+                            app.tracker_unit_filter,
+                        );
+                        if cur_sig != prev_sig {
                             app.tracker_visible_limit = 100;
                         }
 
@@ -116,6 +309,52 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 {
                                     return false;
                                 }
+                                if app.tracker_open_only && is_closed_status(&t.status) {
+                                    return false;
+                                }
+                                if let Some(proj) = app.tracker_project_filter.as_deref() {
+                                    if t.project.as_deref() != Some(proj) {
+                                        return false;
+                                    }
+                                }
+                                if let Some(st) = app.tracker_status_filter.as_deref() {
+                                    if t.status != st {
+                                        return false;
+                                    }
+                                }
+                                if let Some(pr) = app.tracker_priority_filter.as_deref() {
+                                    let matches_prio = if pr == "No priority" {
+                                        t.priority.is_none()
+                                    } else {
+                                        t.priority.as_deref() == Some(pr)
+                                    };
+                                    if !matches_prio {
+                                        return false;
+                                    }
+                                }
+                                if let Some(asg) = app.tracker_assignee_filter.as_deref() {
+                                    let matches_asg = if asg == "Unassigned" {
+                                        t.assignee.is_none()
+                                    } else {
+                                        t.assignee.as_deref() == Some(asg)
+                                    };
+                                    if !matches_asg {
+                                        return false;
+                                    }
+                                }
+                                match app.tracker_unit_filter {
+                                    TicketUnitFilter::All => {}
+                                    TicketUnitFilter::HasUnit => {
+                                        if app.unit_for_ticket(&t.id).is_none() {
+                                            return false;
+                                        }
+                                    }
+                                    TicketUnitFilter::NoUnit => {
+                                        if app.unit_for_ticket(&t.id).is_some() {
+                                            return false;
+                                        }
+                                    }
+                                }
                                 if q.is_empty() {
                                     return true;
                                 }
@@ -123,6 +362,12 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     || t.external_key.to_lowercase().contains(&q)
                                     || t.status.to_lowercase().contains(&q)
                                     || t.description.to_lowercase().contains(&q)
+                                    || t.project
+                                        .as_deref()
+                                        .is_some_and(|p| p.to_lowercase().contains(&q))
+                                    || t.assignee
+                                        .as_deref()
+                                        .is_some_and(|a| a.to_lowercase().contains(&q))
                             })
                             .collect();
 
@@ -197,6 +442,21 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                                     p.finished,
                                                     p.finished_soft,
                                                 );
+                                                if let Some(prio) = t.priority.as_deref() {
+                                                    pill_badge(
+                                                        ui,
+                                                        prio,
+                                                        p.needs_you,
+                                                        p.needs_you_soft,
+                                                    );
+                                                }
+                                                if let Some(assignee) = t.assignee.as_deref() {
+                                                    ui.label(
+                                                        RichText::new(assignee)
+                                                            .size(11.5)
+                                                            .color(p.text_muted),
+                                                    );
+                                                }
                                             });
                                             ui.add_space(5.0);
                                             ui.label(
@@ -405,7 +665,10 @@ fn render_ticket_detail(
                 .color(p.text_secondary),
         );
         pill_badge(ui, &ticket.status, p.finished, p.finished_soft);
-        if let Some(prio) = details.and_then(|d| d.priority.as_deref()) {
+        let prio = details
+            .and_then(|d| d.priority.as_deref())
+            .or(ticket.priority.as_deref());
+        if let Some(prio) = prio {
             pill_badge(ui, prio, p.needs_you, p.needs_you_soft);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -468,7 +731,15 @@ fn render_ticket_detail(
                 .num_columns(2)
                 .spacing([14.0, 6.0])
                 .show(ui, |ui| {
-                    if let Some(assignee) = details.and_then(|d| d.assignee.as_deref()) {
+                    if let Some(proj) = ticket.project.as_deref() {
+                        ui.label(RichText::new("Project").size(12.0).color(p.text_muted));
+                        ui.label(RichText::new(proj).size(12.5).color(p.text));
+                        ui.end_row();
+                    }
+                    let assignee = details
+                        .and_then(|d| d.assignee.as_deref())
+                        .or(ticket.assignee.as_deref());
+                    if let Some(assignee) = assignee {
                         ui.label(RichText::new("Assignee").size(12.0).color(p.text_muted));
                         ui.label(RichText::new(assignee).size(12.5).color(p.text));
                         ui.end_row();
@@ -640,6 +911,31 @@ fn format_date(ts_secs: i64) -> String {
     DateTime::from_timestamp(ts_secs, 0)
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_else(|| ts_secs.to_string())
+}
+
+fn is_closed_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "done" | "canceled" | "cancelled" | "completed" | "closed" | "duplicate"
+    )
+}
+
+fn toggle_pill_btn(ui: &mut egui::Ui, value: &mut bool, label: &str, p: &Palette) {
+    let active = *value;
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(12.0)
+            .color(if active { p.text } else { p.text_muted }),
+    )
+    .fill(if active { p.elevated } else { p.surface })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if active { p.accent } else { p.border_subtle },
+    ))
+    .corner_radius(CornerRadius::same(12));
+    if ui.add(btn).clicked() {
+        *value = !*value;
+    }
 }
 
 fn provider_filter_btn(
