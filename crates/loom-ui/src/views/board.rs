@@ -118,13 +118,10 @@ fn filtered_units(app: &LoomApp) -> Vec<Unit> {
     app.units
         .iter()
         .filter(|u| app.board_show_archived || u.status == UnitStatus::Active)
-        .filter(|u| {
-            let ticket = app.ticket_for_unit(u);
-            match app.board_filter {
-                BoardFilter::All => true,
-                BoardFilter::OneOff => u.ticket_id.is_none(),
-                BoardFilter::Provider(pr) => ticket.is_some_and(|t| t.provider == pr),
-            }
+        .filter(|u| match app.board_filter {
+            BoardFilter::All => true,
+            BoardFilter::Ticketed => u.ticket_id.is_some(),
+            BoardFilter::OneOff => u.ticket_id.is_none(),
         })
         .filter(|u| match &app.board_host_filter {
             None => true,
@@ -152,18 +149,16 @@ fn filtered_units(app: &LoomApp) -> Vec<Unit> {
 fn render_filters(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         filter_chip(ui, &mut app.board_filter, BoardFilter::All, "All", p);
+        let tracker_chip_label = app
+            .active_tracker
+            .as_provider()
+            .map(|p| p.label())
+            .unwrap_or("Ticketed");
         filter_chip(
             ui,
             &mut app.board_filter,
-            BoardFilter::Provider(TicketProvider::Linear),
-            "Linear",
-            p,
-        );
-        filter_chip(
-            ui,
-            &mut app.board_filter,
-            BoardFilter::Provider(TicketProvider::Huly),
-            "Huly",
+            BoardFilter::Ticketed,
+            tracker_chip_label,
             p,
         );
         filter_chip(ui, &mut app.board_filter, BoardFilter::OneOff, "One-off", p);

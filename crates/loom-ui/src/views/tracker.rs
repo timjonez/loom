@@ -41,13 +41,16 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         .strong()
                                         .color(p.text),
                                 );
-                                ui.label(
-                                    RichText::new(
-                                        "Click any ticket to view its full description, metadata, and comments.",
-                                    )
-                                    .size(12.0)
-                                    .color(p.text_muted),
-                                );
+                                let subtitle = match app.active_tracker.as_provider() {
+                                    Some(TicketProvider::Huly) => {
+                                        "Synced from self-hosted Huly · click any ticket to view full details."
+                                    }
+                                    Some(TicketProvider::Linear) => {
+                                        "Synced from Linear · click any ticket to view full details."
+                                    }
+                                    None => "No issue tracker selected · configure one in Settings.",
+                                };
+                                ui.label(RichText::new(subtitle).size(12.0).color(p.text_muted));
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -63,9 +66,10 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         });
 
                         ui.add_space(16.0);
+                        let active_provider = app.active_tracker.as_provider();
                         let prev_sig = (
                             app.tracker_search.clone(),
-                            app.tracker_provider_filter,
+                            active_provider,
                             app.tracker_project_filter.clone(),
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
@@ -80,13 +84,12 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         let mut statuses = BTreeSet::new();
                         let mut assignees = BTreeSet::new();
                         let mut all_labels = BTreeSet::new();
+                        let mut active_total = 0usize;
                         for t in &app.tickets {
-                            if app
-                                .tracker_provider_filter
-                                .is_some_and(|pf| t.provider != pf)
-                            {
+                            if active_provider.is_some_and(|pf| t.provider != pf) {
                                 continue;
                             }
+                            active_total += 1;
                             if let Some(proj) = t.project.as_deref().filter(|s| !s.is_empty()) {
                                 projects.insert(proj.to_string());
                             }
@@ -108,42 +111,15 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         search_bar(
                             ui,
                             &mut app.tracker_search,
-                            "Search tickets by key, title, status, project, or assignee…",
+                            "Search tickets by key, title, status, project, assignee, or label…",
                             search_w,
                             p,
                         );
 
-                        // Row 1: Provider pills & Open-only toggle
+                        // Faceted filter bar
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            provider_filter_btn(
-                                ui,
-                                &mut app.tracker_provider_filter,
-                                None,
-                                "All",
-                                p,
-                            );
-                            provider_filter_btn(
-                                ui,
-                                &mut app.tracker_provider_filter,
-                                Some(TicketProvider::Linear),
-                                "Linear",
-                                p,
-                            );
-                            provider_filter_btn(
-                                ui,
-                                &mut app.tracker_provider_filter,
-                                Some(TicketProvider::Huly),
-                                "Huly",
-                                p,
-                            );
-                            ui.add_space(6.0);
-                            toggle_pill_btn(ui, &mut app.tracker_open_only, "Open only", p);
-                        });
-
-                        // Row 2: Faceted dropdown filters
-                        ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
+                            toggle_pill_btn(ui, &mut app.tracker_open_only, "Open only", p);
                             // Project filter
                             let proj_label = app
                                 .tracker_project_filter
@@ -297,7 +273,6 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 });
 
                             let has_active_filters = !app.tracker_search.trim().is_empty()
-                                || app.tracker_provider_filter.is_some()
                                 || app.tracker_project_filter.is_some()
                                 || app.tracker_status_filter.is_some()
                                 || app.tracker_priority_filter.is_some()
@@ -310,7 +285,6 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 && secondary_button(ui, "Clear filters", p).clicked()
                             {
                                 app.tracker_search.clear();
-                                app.tracker_provider_filter = None;
                                 app.tracker_project_filter = None;
                                 app.tracker_status_filter = None;
                                 app.tracker_priority_filter = None;
@@ -323,7 +297,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                         let cur_sig = (
                             app.tracker_search.clone(),
-                            app.tracker_provider_filter,
+                            active_provider,
                             app.tracker_project_filter.clone(),
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
@@ -341,10 +315,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             .tickets
                             .iter()
                             .filter(|t| {
-                                if app
-                                    .tracker_provider_filter
-                                    .is_some_and(|pf| t.provider != pf)
-                                {
+                                if active_provider.is_some_and(|pf| t.provider != pf) {
                                     return false;
                                 }
                                 if app.tracker_open_only && is_closed_status(&t.status) {
@@ -428,8 +399,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!(
-                                "Showing {visible_count} of {total_matched} tickets ({} total synced)",
-                                app.tickets.len()
+                                "Showing {visible_count} of {total_matched} tickets ({active_total} total synced)"
                             ))
                             .size(11.5)
                             .color(p.text_muted),
@@ -998,29 +968,5 @@ fn toggle_pill_btn(ui: &mut egui::Ui, value: &mut bool, label: &str, p: &Palette
     .corner_radius(CornerRadius::same(12));
     if ui.add(btn).clicked() {
         *value = !*value;
-    }
-}
-
-fn provider_filter_btn(
-    ui: &mut egui::Ui,
-    current: &mut Option<TicketProvider>,
-    target: Option<TicketProvider>,
-    label: &str,
-    p: &Palette,
-) {
-    let active = *current == target;
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.0)
-            .color(if active { p.text } else { p.text_muted }),
-    )
-    .fill(if active { p.elevated } else { p.surface })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if active { p.accent } else { p.border_subtle },
-    ))
-    .corner_radius(CornerRadius::same(12));
-    if ui.add(btn).clicked() {
-        *current = target;
     }
 }

@@ -14,7 +14,7 @@ use loom_core::worktree::{
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
-use loom_tracker::sync::{TicketDetails, TrackerSettings, TrackerSyncService};
+use loom_tracker::sync::{TicketDetails, TrackerChoice, TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,7 +69,7 @@ pub enum TicketUnitFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardFilter {
     All,
-    Provider(TicketProvider),
+    Ticketed,
     OneOff,
 }
 
@@ -194,6 +194,7 @@ pub struct LoomApp {
     pub new_host_repo_root: String,
     pub ssh_host_error: Option<String>,
     pub pending_remove_host_id: Option<String>,
+    pub active_tracker: TrackerChoice,
     pub linear_key_input: String,
     pub huly_url_input: String,
     pub huly_workspace_input: String,
@@ -206,7 +207,6 @@ pub struct LoomApp {
     pub board_needs_you_only: bool,
     pub board_show_archived: bool,
     pub tracker_search: String,
-    pub tracker_provider_filter: Option<TicketProvider>,
     pub tracker_project_filter: Option<String>,
     pub tracker_status_filter: Option<String>,
     pub tracker_priority_filter: Option<String>,
@@ -293,6 +293,7 @@ impl LoomApp {
             new_host_repo_root: String::new(),
             ssh_host_error: None,
             pending_remove_host_id: None,
+            active_tracker: TrackerChoice::from_provider(tracker_cfg.resolved_provider()),
             linear_key_input: tracker_cfg.linear_api_key.unwrap_or_default(),
             huly_url_input: tracker_cfg.huly_url.unwrap_or_default(),
             huly_workspace_input: tracker_cfg.huly_workspace.unwrap_or_default(),
@@ -308,7 +309,6 @@ impl LoomApp {
             board_needs_you_only: false,
             board_show_archived: false,
             tracker_search: String::new(),
-            tracker_provider_filter: None,
             tracker_project_filter: None,
             tracker_status_filter: None,
             tracker_priority_filter: None,
@@ -939,14 +939,23 @@ impl LoomApp {
         let store = self.store.clone();
         let cfg = TrackerSettings::load(&self.tracker_cfg_path);
         let tx = self.ui_tx.clone();
-        self.status_banner = Some("Syncing Linear & Huly…".into());
+        let provider_label = cfg
+            .resolved_provider()
+            .map(|p| p.label())
+            .unwrap_or("tracker");
+        self.status_banner = Some(format!("Syncing {provider_label}…"));
         self.runtime.spawn(async move {
             let svc = TrackerSyncService::from_settings(store, &cfg);
             let msg = if !svc.is_configured() {
-                "No tracker configured. Add credentials under Tracker > Settings.".to_string()
+                "No tracker configured. Choose a platform and add credentials in Settings."
+                    .to_string()
             } else {
+                let name = svc
+                    .provider()
+                    .map(|p| p.label())
+                    .unwrap_or("tracker");
                 match svc.sync_all().await {
-                    Ok(n) => format!("Synced {n} tickets from Linear & Huly."),
+                    Ok(n) => format!("Synced {n} tickets from {name}."),
                     Err(e) => format!("Tracker sync failed: {e:#}"),
                 }
             };
@@ -990,6 +999,7 @@ impl LoomApp {
             },
         };
         let cfg = TrackerSettings {
+            active_provider: Some(self.active_tracker),
             linear_api_key: opt(&self.linear_key_input),
             huly_url: opt(&self.huly_url_input),
             huly_workspace: opt(&self.huly_workspace_input),
@@ -998,6 +1008,12 @@ impl LoomApp {
         };
         match cfg.save(&self.tracker_cfg_path) {
             Ok(()) => {
+                self.selected_ticket_id = None;
+                self.tracker_project_filter = None;
+                self.tracker_status_filter = None;
+                self.tracker_priority_filter = None;
+                self.tracker_assignee_filter = None;
+                self.tracker_label_filter = None;
                 self.status_banner = Some("Saved tracker settings.".into());
             }
             Err(e) => self.status_banner = Some(format!("Failed to save settings: {e:#}")),

@@ -24,8 +24,38 @@ pub struct TicketDetails {
     pub comments: Vec<TicketComment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerChoice {
+    None,
+    Linear,
+    Huly,
+}
+
+impl TrackerChoice {
+    pub fn as_provider(self) -> Option<TicketProvider> {
+        match self {
+            TrackerChoice::None => None,
+            TrackerChoice::Linear => Some(TicketProvider::Linear),
+            TrackerChoice::Huly => Some(TicketProvider::Huly),
+        }
+    }
+
+    pub fn from_provider(p: Option<TicketProvider>) -> Self {
+        match p {
+            None => TrackerChoice::None,
+            Some(TicketProvider::Linear) => TrackerChoice::Linear,
+            Some(TicketProvider::Huly) => TrackerChoice::Huly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackerSettings {
+    /// Active ticketing platform. Only one platform is active at a time.
+    /// `None` here means legacy config without this field (auto-inferred).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<TrackerChoice>,
     pub linear_api_key: Option<String>,
     pub huly_url: Option<String>,
     pub huly_workspace: Option<String>,
@@ -36,6 +66,31 @@ pub struct TrackerSettings {
 }
 
 impl TrackerSettings {
+    /// Resolves the single active provider, falling back to inferring from
+    /// populated credentials for legacy `trackers.json` files.
+    pub fn resolved_provider(&self) -> Option<TicketProvider> {
+        if let Some(choice) = self.active_provider {
+            return choice.as_provider();
+        }
+        let has_huly = self.huly_url.as_deref().is_some_and(|s| !s.is_empty())
+            && self
+                .huly_workspace
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && self.huly_token.as_deref().is_some_and(|s| !s.is_empty());
+        if has_huly {
+            return Some(TicketProvider::Huly);
+        }
+        if self
+            .linear_api_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Some(TicketProvider::Linear);
+        }
+        None
+    }
+
     pub fn sync_interval(&self) -> Option<std::time::Duration> {
         match self.sync_interval_minutes.unwrap_or(10) {
             0 => None,
@@ -66,70 +121,78 @@ impl TrackerSettings {
     }
 }
 
+enum ActiveClient {
+    Linear(LinearClient),
+    Huly(HulyClient),
+}
+
 pub struct TrackerSyncService {
     store: SqliteStore,
-    linear: Option<LinearClient>,
-    huly: Option<HulyClient>,
+    client: Option<ActiveClient>,
 }
 
 impl TrackerSyncService {
     pub fn from_settings(store: SqliteStore, cfg: &TrackerSettings) -> Self {
-        let linear = cfg
-            .linear_api_key
-            .as_ref()
-            .filter(|k| !k.is_empty())
-            .map(|k| LinearClient::new(k.clone()));
-        let huly = match (&cfg.huly_url, &cfg.huly_workspace, &cfg.huly_token) {
-            (Some(u), Some(w), Some(t)) if !u.is_empty() && !w.is_empty() && !t.is_empty() => {
-                Some(HulyClient::new(HulyConfig {
-                    base_url: u.clone(),
-                    workspace: w.clone(),
-                    token: t.clone(),
-                }))
+        let client = match cfg.resolved_provider() {
+            Some(TicketProvider::Linear) => cfg
+                .linear_api_key
+                .as_ref()
+                .filter(|k| !k.is_empty())
+                .map(|k| ActiveClient::Linear(LinearClient::new(k.clone()))),
+            Some(TicketProvider::Huly) => {
+                match (&cfg.huly_url, &cfg.huly_workspace, &cfg.huly_token) {
+                    (Some(u), Some(w), Some(t))
+                        if !u.is_empty() && !w.is_empty() && !t.is_empty() =>
+                    {
+                        Some(ActiveClient::Huly(HulyClient::new(HulyConfig {
+                            base_url: u.clone(),
+                            workspace: w.clone(),
+                            token: t.clone(),
+                        })))
+                    }
+                    _ => None,
+                }
             }
-            _ => None,
+            None => None,
         };
-        Self {
-            store,
-            linear,
-            huly,
-        }
+        Self { store, client }
     }
 
     pub fn is_configured(&self) -> bool {
-        self.linear.is_some() || self.huly.is_some()
+        self.client.is_some()
     }
 
-    /// Fetches from every configured tracker, then writes all tickets in one
+    pub fn provider(&self) -> Option<TicketProvider> {
+        match &self.client {
+            Some(ActiveClient::Linear(_)) => Some(TicketProvider::Linear),
+            Some(ActiveClient::Huly(_)) => Some(TicketProvider::Huly),
+            None => None,
+        }
+    }
+
+    /// Fetches from the active tracker, then writes all tickets in one
     /// transaction so the store lock is never held across network I/O.
     pub async fn sync_all(&self) -> Result<usize> {
-        let mut tickets = Vec::new();
-        if let Some(linear) = &self.linear {
-            tickets.extend(linear.fetch_active_issues().await?);
-        }
-        if let Some(huly) = &self.huly {
-            tickets.extend(huly.fetch_issues().await?);
-        }
+        let tickets = match &self.client {
+            Some(ActiveClient::Linear(linear)) => linear.fetch_active_issues().await?,
+            Some(ActiveClient::Huly(huly)) => huly.fetch_issues().await?,
+            None => Vec::new(),
+        };
         self.store.upsert_tickets(&tickets)?;
         Ok(tickets.len())
     }
 
     pub async fn fetch_ticket_details(&self, ticket: &Ticket) -> Result<TicketDetails> {
-        let details = match ticket.provider {
-            TicketProvider::Huly => {
-                if let Some(huly) = &self.huly {
-                    huly.fetch_issue_details(ticket).await?
-                } else {
-                    TicketDetails {
-                        ticket_id: ticket.id.clone(),
-                        description: ticket.description.clone(),
-                        ..Default::default()
-                    }
-                }
+        let details = match (&self.client, ticket.provider) {
+            (Some(ActiveClient::Huly(huly)), TicketProvider::Huly) => {
+                huly.fetch_issue_details(ticket).await?
             }
-            TicketProvider::Linear => TicketDetails {
+            _ => TicketDetails {
                 ticket_id: ticket.id.clone(),
                 description: ticket.description.clone(),
+                priority: ticket.priority.clone(),
+                assignee: ticket.assignee.clone(),
+                labels: ticket.labels.clone(),
                 ..Default::default()
             },
         };
@@ -145,18 +208,48 @@ impl TrackerSyncService {
         let Some(ext_id) = ticket.external_id.as_deref() else {
             return Ok(());
         };
-        match ticket.provider {
-            TicketProvider::Linear => {
-                if let Some(linear) = &self.linear {
-                    linear.post_comment(ext_id, body).await?;
-                }
+        match (&self.client, ticket.provider) {
+            (Some(ActiveClient::Linear(linear)), TicketProvider::Linear) => {
+                linear.post_comment(ext_id, body).await?;
             }
-            TicketProvider::Huly => {
-                if let Some(huly) = &self.huly {
-                    huly.post_comment(ext_id, body).await?;
-                }
+            (Some(ActiveClient::Huly(huly)), TicketProvider::Huly) => {
+                huly.post_comment(ext_id, body).await?;
             }
+            _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_single_active_provider_and_infers_legacy() {
+        let legacy_huly = TrackerSettings {
+            active_provider: None,
+            linear_api_key: Some("lin_123".into()),
+            huly_url: Some("https://huly.example.com".into()),
+            huly_workspace: Some("ksm".into()),
+            huly_token: Some("tok".into()),
+            sync_interval_minutes: None,
+        };
+        assert_eq!(legacy_huly.resolved_provider(), Some(TicketProvider::Huly));
+
+        let explicit_linear = TrackerSettings {
+            active_provider: Some(TrackerChoice::Linear),
+            ..legacy_huly.clone()
+        };
+        assert_eq!(
+            explicit_linear.resolved_provider(),
+            Some(TicketProvider::Linear)
+        );
+
+        let disabled = TrackerSettings {
+            active_provider: Some(TrackerChoice::None),
+            ..legacy_huly
+        };
+        assert_eq!(disabled.resolved_provider(), None);
     }
 }
