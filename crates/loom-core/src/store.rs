@@ -171,6 +171,19 @@ impl SqliteStore {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    pub fn delete_host(&self, id: &str) -> Result<()> {
+        if id == "local" {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE sessions SET host_id = 'local' WHERE host_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     // ---- tickets ----
 
     pub fn upsert_ticket(&self, ticket: &Ticket) -> Result<()> {
@@ -1025,5 +1038,69 @@ mod tests {
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 0);
         assert!(!table_exists(&conn, "units").unwrap());
+    }
+
+    #[test]
+    fn delete_host_reassigns_sessions_and_preserves_local() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .upsert_host(&Host {
+                id: "local".into(),
+                name: "local".into(),
+                kind: HostKind::Local,
+                ssh_uri: None,
+                rex_enabled: true,
+                default_repo_root: None,
+            })
+            .unwrap();
+        store
+            .upsert_host(&Host {
+                id: "ssh:devbox".into(),
+                name: "devbox".into(),
+                kind: HostKind::Ssh,
+                ssh_uri: Some("ssh://tim@devbox".into()),
+                rex_enabled: true,
+                default_repo_root: None,
+            })
+            .unwrap();
+        let unit = Unit {
+            id: "u1".into(),
+            ticket_id: None,
+            title: "Test Unit".into(),
+            status: UnitStatus::Active,
+            default_host_id: "local".into(),
+            default_cwd: "/tmp".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_unit(&unit).unwrap();
+        store
+            .upsert_session(&Session {
+                id: "s1".into(),
+                unit_id: "u1".into(),
+                host_id: "ssh:devbox".into(),
+                title: "Remote".into(),
+                harness: HarnessKind::Claude,
+                transport: TransportKind::Structured,
+                model: "sonnet-4".into(),
+                mode: "auto".into(),
+                status: SessionStatus::Ready,
+                harness_session_id: None,
+                rex_block_id: None,
+                cwd: "/tmp".into(),
+                worktree_path: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        store.delete_host("ssh:devbox").unwrap();
+        let hosts = store.list_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].id, "local");
+        assert_eq!(store.get_session("s1").unwrap().unwrap().host_id, "local");
+
+        store.delete_host("local").unwrap();
+        assert_eq!(store.list_hosts().unwrap().len(), 1);
     }
 }

@@ -11,7 +11,6 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_link_modal(app, ctx, p);
     render_attach_ticket_modal(app, ctx, p);
     render_archive_modal(app, ctx, p);
-    render_hosts_modal(app, ctx, p);
     render_delete_confirm_modal(app, ctx, p);
 }
 
@@ -566,80 +565,6 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     }
     if confirm {
         app.confirm_archive();
-    }
-}
-
-fn render_hosts_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    if !app.show_hosts_modal {
-        return;
-    }
-    let mut open = app.show_hosts_modal;
-    let hosts = app.hosts.clone();
-    let rex_map = app.rex_status.lock().expect("rex map").clone();
-    let mut install_target: Option<Host> = None;
-    let mut refresh = false;
-
-    egui::Window::new("Hosts & Rex Servers")
-        .open(&mut open)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(500.0)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Discovered from ~/.ssh/config")
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if secondary_button(ui, "Check Rex Availability", p).clicked() {
-                        refresh = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            for h in hosts {
-                egui::Frame::NONE
-                    .fill(p.card)
-                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let uri = h.ssh_uri.as_deref().unwrap_or("local");
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&h.name).strong().color(p.text));
-                                ui.label(RichText::new(uri).size(11.5).color(p.text_muted));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if h.ssh_uri.is_some()
-                                    && secondary_button(ui, "Install Rex", p).clicked()
-                                {
-                                    install_target = Some(h.clone());
-                                }
-                                match rex_map.get(&h.id) {
-                                    Some(true) => pill_badge(ui, "rex ready", p.finished, p.finished_soft),
-                                    Some(false) => {
-                                        pill_badge(ui, "rex missing", p.needs_you, p.needs_you_soft)
-                                    }
-                                    None => pill_badge(ui, "unchecked", p.text_muted, p.elevated),
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(6.0);
-            }
-        });
-    app.show_hosts_modal = open;
-    if refresh {
-        app.check_rex_hosts();
-    }
-    if let Some(h) = install_target {
-        app.install_rex_on_host(h);
     }
 }
 

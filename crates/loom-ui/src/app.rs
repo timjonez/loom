@@ -1,8 +1,8 @@
 use crate::theme::{configure_theme, palette};
-use crate::views::{board, graph, modals, next, topbar, tracker};
+use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
-use loom_core::hosts::{discover_ssh_hosts, local_host};
+use loom_core::hosts::local_host;
 use loom_core::models::{
     ChatMessage, HarnessKind, Host, HostKind, MessageRole, Session, SessionStatus, Ticket,
     TicketProvider, TransportKind, Unit, UnitLink, UnitLinkKind, UnitStatus,
@@ -27,6 +27,7 @@ pub enum Tab {
     Inbox,
     Graph,
     Tracker,
+    Settings,
 }
 
 /// Messages from background tasks back to the UI thread.
@@ -187,8 +188,11 @@ pub struct LoomApp {
     pub link_form: LinkUnitForm,
     pub attach_form: AttachTicketForm,
     pub archive_form: ArchiveForm,
-    pub show_hosts_modal: bool,
-    pub show_tracker_settings: bool,
+    pub new_host_name: String,
+    pub new_host_uri: String,
+    pub new_host_repo_root: String,
+    pub ssh_host_error: Option<String>,
+    pub pending_remove_host_id: Option<String>,
     pub linear_key_input: String,
     pub huly_url_input: String,
     pub huly_workspace_input: String,
@@ -233,14 +237,8 @@ impl LoomApp {
         let manager = Arc::new(manager);
         let (ui_tx, ui_rx) = mpsc::channel(64);
 
-        let mut hosts = vec![local_host()];
-        if let Some(home) = std::env::var_os("HOME") {
-            let ssh_cfg = PathBuf::from(&home).join(".ssh/config");
-            hosts.extend(discover_ssh_hosts(ssh_cfg));
-        }
-        for h in &hosts {
-            let _ = store.upsert_host(h);
-        }
+        let _ = store.upsert_host(&local_host());
+        let hosts = store.list_hosts().unwrap_or_else(|_| vec![local_host()]);
 
         let cfg_path = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".config/loom/trackers.json"))
@@ -277,8 +275,11 @@ impl LoomApp {
             link_form: LinkUnitForm::default(),
             attach_form: AttachTicketForm::default(),
             archive_form: ArchiveForm::default(),
-            show_hosts_modal: false,
-            show_tracker_settings: false,
+            new_host_name: String::new(),
+            new_host_uri: String::new(),
+            new_host_repo_root: String::new(),
+            ssh_host_error: None,
+            pending_remove_host_id: None,
             linear_key_input: tracker_cfg.linear_api_key.unwrap_or_default(),
             huly_url_input: tracker_cfg.huly_url.unwrap_or_default(),
             huly_workspace_input: tracker_cfg.huly_workspace.unwrap_or_default(),
@@ -974,10 +975,57 @@ impl LoomApp {
         match cfg.save(&self.tracker_cfg_path) {
             Ok(()) => {
                 self.status_banner = Some("Saved tracker settings.".into());
-                self.show_tracker_settings = false;
             }
             Err(e) => self.status_banner = Some(format!("Failed to save settings: {e:#}")),
         }
+    }
+
+    pub fn add_ssh_host(&mut self) {
+        let name = self.new_host_name.trim().to_string();
+        let raw_uri = self.new_host_uri.trim().to_string();
+        if name.is_empty() {
+            self.ssh_host_error = Some("Please enter a host name or alias.".into());
+            return;
+        }
+        if raw_uri.is_empty() {
+            self.ssh_host_error = Some("Please enter an SSH target (e.g. user@host).".into());
+            return;
+        }
+        let uri = if raw_uri.starts_with("ssh://") {
+            raw_uri
+        } else {
+            format!("ssh://{raw_uri}")
+        };
+        let repo_root = self.new_host_repo_root.trim();
+        let host = Host {
+            id: format!("ssh:{name}"),
+            name: name.clone(),
+            kind: HostKind::Ssh,
+            ssh_uri: Some(uri),
+            rex_enabled: true,
+            default_repo_root: (!repo_root.is_empty()).then(|| repo_root.to_string()),
+        };
+        if let Err(e) = self.store.upsert_host(&host) {
+            self.ssh_host_error = Some(format!("Failed to save host: {e:#}"));
+            return;
+        }
+        self.ssh_host_error = None;
+        self.new_host_name.clear();
+        self.new_host_uri.clear();
+        self.new_host_repo_root.clear();
+        self.reload();
+        self.check_rex_hosts();
+        self.status_banner = Some(format!("Added SSH host '{name}'."));
+    }
+
+    pub fn remove_ssh_host(&mut self, host_id: &str) {
+        if let Err(e) = self.store.delete_host(host_id) {
+            self.status_banner = Some(format!("Failed to remove host: {e:#}"));
+            return;
+        }
+        self.pending_remove_host_id = None;
+        self.reload();
+        self.status_banner = Some("Removed SSH host.".into());
     }
 
     // ---- archive ----
@@ -1191,16 +1239,17 @@ impl eframe::App for LoomApp {
         }
 
         let p = palette();
-        egui::TopBottomPanel::top("loom_topbar")
-            .exact_height(52.0)
+        egui::SidePanel::left("loom_sidebar")
+            .exact_width(248.0)
+            .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
-                topbar::render_topbar(self, ui, &p);
+                sidebar::render_sidebar(self, ui, &p);
             });
 
         if let Some(banner) = self.status_banner.clone() {
@@ -1250,6 +1299,7 @@ pub fn render_tab(app: &mut LoomApp, ui: &mut egui::Ui, p: &crate::theme::Palett
         Tab::Inbox => next::render_next(app, ui, p),
         Tab::Graph => graph::render_graph(app, ui, p),
         Tab::Tracker => tracker::render_tracker(app, ui, p),
+        Tab::Settings => settings::render_settings(app, ui, p),
     }
 }
 
@@ -1284,15 +1334,38 @@ mod tests {
     fn render_all(app: &mut LoomApp) {
         let ctx = egui::Context::default();
         configure_theme(&ctx);
-        for tab in [Tab::Board, Tab::Inbox, Tab::Graph, Tab::Tracker] {
+        for tab in [Tab::Board, Tab::Inbox, Tab::Graph, Tab::Tracker, Tab::Settings] {
             app.tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 let p = palette();
-                egui::TopBottomPanel::top("t").show(ctx, |ui| topbar::render_topbar(app, ui, &p));
+                egui::SidePanel::left("s")
+                    .exact_width(248.0)
+                    .show(ctx, |ui| sidebar::render_sidebar(app, ui, &p));
                 egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
                 modals::render_modals(app, ctx, &p);
             });
         }
+    }
+
+    #[test]
+    fn manual_ssh_host_add_and_remove() {
+        let mut app = app_with_data();
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.hosts[0].id, "local");
+
+        app.new_host_name = "devbox".into();
+        app.add_ssh_host();
+        assert!(app.ssh_host_error.is_some());
+        assert_eq!(app.new_host_name, "devbox");
+
+        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_ssh_host();
+        assert!(app.ssh_host_error.is_none());
+        assert!(app.new_host_name.is_empty());
+        assert_eq!(app.hosts.len(), 2);
+
+        app.remove_ssh_host("ssh:devbox");
+        assert_eq!(app.hosts.len(), 1);
     }
 
     #[test]
