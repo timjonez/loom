@@ -73,6 +73,14 @@ pub struct Ticket {
     pub title: String,
     pub description: String,
     pub status: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub url: Option<String>,
     pub updated_at: i64,
 }

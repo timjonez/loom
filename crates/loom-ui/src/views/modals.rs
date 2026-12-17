@@ -1,12 +1,16 @@
 use crate::app::{LinkChoice, LoomApp};
 use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_unit_detail_modal};
-use crate::widgets::{danger_button, pill_badge, primary_button, secondary_button};
+use crate::views::tracker::render_ticket_detail_modal;
+use crate::widgets::{
+    danger_button, pill_badge, primary_button, search_bar, secondary_button, text_input,
+};
 use eframe::egui::{self, RichText, Stroke};
 use loom_core::models::{Host, Ticket, UnitStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_unit_detail_modal(app, ctx, p);
+    render_ticket_detail_modal(app, ctx, p);
     render_new_unit_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
@@ -90,10 +94,13 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                     pill_badge(ui, &format!("{} · {}", t.external_key, t.title), p.accent, p.accent_soft);
                 }
             });
-            ui.add(
-                egui::TextEdit::singleline(&mut app.new_unit.ticket_query)
-                    .hint_text("Search tickets…")
-                    .desired_width(f32::INFINITY),
+            let search_w = ui.available_width();
+            search_bar(
+                ui,
+                &mut app.new_unit.ticket_query,
+                "Search tickets…",
+                search_w,
+                p,
             );
             let q = app.new_unit.ticket_query.trim().to_lowercase();
             let mut pick: Option<Ticket> = None;
@@ -149,10 +156,13 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                 .spacing([14.0, 10.0])
                 .show(ui, |ui| {
                     field_label(ui, "Title", p);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.new_unit.title)
-                            .hint_text("e.g. Fix flaky tests")
-                            .desired_width(300.0),
+                    text_input(
+                        ui,
+                        &mut app.new_unit.title,
+                        "e.g. Fix flaky tests",
+                        300.0,
+                        false,
+                        p,
                     );
                     ui.end_row();
 
@@ -166,11 +176,7 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                     ui.end_row();
 
                     field_label(ui, "Default directory", p);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.new_unit.cwd)
-                            .hint_text("/path/to/repo")
-                            .desired_width(300.0),
-                    );
+                    text_input(ui, &mut app.new_unit.cwd, "/path/to/repo", 300.0, false, p);
                     ui.end_row();
                 });
 
@@ -222,10 +228,13 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                 .spacing([14.0, 10.0])
                 .show(ui, |ui| {
                     field_label(ui, "Title", p);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.title)
-                            .hint_text("e.g. Shell, Tests, Agent")
-                            .desired_width(300.0),
+                    text_input(
+                        ui,
+                        &mut form.title,
+                        "e.g. Shell, Tests, Agent",
+                        300.0,
+                        false,
+                        p,
                     );
                     ui.end_row();
 
@@ -234,11 +243,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     ui.end_row();
 
                     field_label(ui, "Directory", p);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.cwd)
-                            .hint_text("/path/to/repo")
-                            .desired_width(300.0),
-                    );
+                    text_input(ui, &mut form.cwd, "/path/to/repo", 300.0, false, p);
                     ui.end_row();
                 });
             ui.add_space(6.0);
@@ -357,10 +362,13 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
     modal("Attach Ticket", 480.0)
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.attach_form.query)
-                    .hint_text("Search tickets…")
-                    .desired_width(f32::INFINITY),
+            let search_w = ui.available_width();
+            search_bar(
+                ui,
+                &mut app.attach_form.query,
+                "Search tickets…",
+                search_w,
+                p,
             );
             ui.add_space(6.0);
             let q = app.attach_form.query.trim().to_lowercase();
