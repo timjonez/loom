@@ -33,11 +33,40 @@ pub fn parse_osc7501_payload(payload: &str) -> Option<SessionStatus> {
     status_for_state(state?)
 }
 
+/// The `app` of a root OSC 7501 report. `None` when the report isn't a
+/// valid root report; `Some(None)` when it is but names no app (each report
+/// replaces its record, so the app is gone), including `state=clear`.
+pub fn parse_osc7501_app(payload: &str) -> Option<Option<String>> {
+    let body = payload.strip_prefix("7501;")?;
+    let (mut state, mut app) = (None, None);
+    for pair in body.split(':') {
+        match pair.split_once('=') {
+            Some(("state", v)) => state = Some(v.trim()),
+            Some(("app", v)) => app = Some(v.trim()),
+            Some(("id", v)) if !v.is_empty() => return None,
+            _ => {}
+        }
+    }
+    let state = state?;
+    if state != "clear" && status_for_state(state).is_none() {
+        return None;
+    }
+    let valid = |a: &&str| {
+        (1..=32).contains(&a.len())
+            && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+    };
+    Some(if state == "clear" { None } else { app.filter(valid).map(str::to_string) })
+}
+
 /// An OSC 7501 event seen in a terminal output stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Osc7501Event {
     /// A root program status report (`state=working`, `state=blocked`, ...).
     Status(SessionStatus),
+    /// The root record's `app` after a report, `None` once it has none.
+    App(Option<String>),
+    /// A shell prompt began (OSC 133 `A`), so the last program has ended.
+    PromptStart,
     /// A feature-detection query (`ESC ] 7501 ; ? BEL/ST`).
     Query { bell_terminated: bool },
 }
@@ -84,6 +113,10 @@ struct OscSink<'a> {
 
 impl Perform for OscSink<'_> {
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        if params.len() >= 2 && params[0] == b"133" && params[1].first() == Some(&b'A') {
+            self.out.push(Osc7501Event::PromptStart);
+            return;
+        }
         if params.len() < 2 || params[0] != b"7501" {
             return;
         }
@@ -98,6 +131,9 @@ impl Perform for OscSink<'_> {
             .join(";");
         if let Some(status) = parse_osc7501_payload(&joined) {
             self.out.push(Osc7501Event::Status(status));
+        }
+        if let Some(app) = parse_osc7501_app(&joined) {
+            self.out.push(Osc7501Event::App(app));
         }
     }
 
@@ -120,15 +156,21 @@ mod tests {
         assert!(parser.feed(b"hello \x1b]7501;state=work").is_empty());
         assert_eq!(
             parser.feed(b"ing:app=claude-code\x07world"),
-            vec![Osc7501Event::Status(SessionStatus::Working)]
+            vec![
+                Osc7501Event::Status(SessionStatus::Working),
+                Osc7501Event::App(Some("claude-code".into())),
+            ]
         );
         assert_eq!(
             parser.feed(b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3c=\x1b\\"),
-            vec![Osc7501Event::Status(SessionStatus::NeedsYou)]
+            vec![Osc7501Event::Status(SessionStatus::NeedsYou), Osc7501Event::App(None)]
         );
         assert_eq!(
-            parser.feed(b"\x1b]7501;state=done\x07"),
-            vec![Osc7501Event::Status(SessionStatus::Idle)]
+            parser.feed(b"\x1b]7501;state=done:app=opencode\x07"),
+            vec![
+                Osc7501Event::Status(SessionStatus::Idle),
+                Osc7501Event::App(Some("opencode".into())),
+            ]
         );
     }
 
@@ -160,6 +202,28 @@ mod tests {
         assert_eq!(
             parse_osc7501_payload("7501;id=:state=idle"),
             Some(SessionStatus::Idle)
+        );
+    }
+
+    #[test]
+    fn reads_root_app_and_clears_it() {
+        assert_eq!(
+            parse_osc7501_app("7501;state=idle:app=antigravity"),
+            Some(Some("antigravity".into()))
+        );
+        assert_eq!(parse_osc7501_app("7501;state=working"), Some(None));
+        assert_eq!(parse_osc7501_app("7501;state=clear"), Some(None));
+        assert_eq!(parse_osc7501_app("7501;state=working:id=sub:app=x"), None);
+        assert_eq!(parse_osc7501_app("7501;state=bogus:app=x"), None);
+        assert_eq!(parse_osc7501_app("7501;state=idle:app=a b"), Some(None));
+    }
+
+    #[test]
+    fn detects_shell_prompt_start() {
+        let mut parser = Osc7501StreamParser::default();
+        assert_eq!(
+            parser.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07"),
+            vec![Osc7501Event::PromptStart]
         );
     }
 }

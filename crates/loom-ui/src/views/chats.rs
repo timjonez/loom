@@ -1,7 +1,8 @@
 use crate::app::LoomApp;
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
-    danger_button, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
+    danger_button, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
+    status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
@@ -109,6 +110,7 @@ pub(crate) fn render_session_card(
         let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
         let dot_col = status_color(sess.status, p);
         let host = app.host_label(&sess.host_id);
+        let program = app.session_program(sess).filter(|_| !is_archived);
         let mut btn_clicked = false;
         let (btn_label, btn_hint, hover_fg, hover_bg) = if is_archived {
             ("↺", "Restore session", p.accent, p.accent_soft)
@@ -158,12 +160,18 @@ pub(crate) fn render_session_card(
                             } else {
                                 format!("{} · {}", host, sess.status.display_label())
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(status).size(11.0).color(p.text_muted),
-                                )
-                                .truncate(),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if let Some(program) = &program {
+                                    program_chip(ui, program, p);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status).size(11.0).color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
                     let btn_resp = ui
