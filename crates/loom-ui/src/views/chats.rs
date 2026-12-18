@@ -8,33 +8,93 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
-/// Action triggered from a session card in a workstream's left rail.
+/// Action triggered from a workstream's session rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionListAction {
     Select(String),
-    Close(String),
+    /// Hide a session the user is done with (reversible).
+    Archive(String),
+    /// Bring an archived session back into the rail.
+    Restore(String),
+    /// Show or hide the archived-sessions section.
+    ToggleArchived,
 }
 
-/// Session cards for a workstream's left rail. Returns any select or close action.
+/// Session cards for a workstream's left rail: visible sessions first, then a
+/// collapsible "Archived" section. Returns any action the user triggered.
 pub fn render_session_list(
     app: &LoomApp,
     ui: &mut egui::Ui,
     p: &Palette,
-    sessions: &[Session],
+    visible: &[Session],
+    archived: &[Session],
 ) -> Option<SessionListAction> {
     let mut action = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        for sess in sessions {
+        if visible.is_empty() && !archived.is_empty() {
+            ui.label(
+                RichText::new("All sessions are archived.")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+        }
+        for sess in visible {
             let (card_action, _, _) = render_session_card(app, ui, p, sess);
             if card_action.is_some() {
                 action = card_action;
             }
             ui.add_space(6.0);
         }
+        if archived.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        if render_archived_toggle(app, ui, p, archived.len()).clicked() {
+            action = Some(SessionListAction::ToggleArchived);
+        }
+        if app.show_archived_sessions {
+            ui.add_space(6.0);
+            for sess in archived {
+                let (card_action, _, _) = render_session_card(app, ui, p, sess);
+                if card_action.is_some() {
+                    action = card_action;
+                }
+                ui.add_space(6.0);
+            }
+        }
     });
     action
 }
 
+/// The "⏵ Archived (N)" disclosure row at the bottom of the session rail.
+pub(crate) fn render_archived_toggle(
+    app: &LoomApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    count: usize,
+) -> egui::Response {
+    let open = app.show_archived_sessions;
+    let arrow = if open { "⏷" } else { "⏵" };
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("{arrow} Archived ({count})"))
+                .size(11.5)
+                .color(p.text_muted),
+        )
+        .sense(egui::Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(if open {
+        "Hide archived sessions"
+    } else {
+        "Show archived sessions"
+    })
+}
+
+/// One session card. Visible sessions get an archive (×) button; archived ones
+/// are dimmed and get a restore (↺) button instead. Returns the action plus the
+/// card and button rects (for layout tests).
 pub(crate) fn render_session_card(
     app: &LoomApp,
     ui: &mut egui::Ui,
@@ -43,14 +103,22 @@ pub(crate) fn render_session_card(
 ) -> (Option<SessionListAction>, egui::Rect, egui::Rect) {
     let mut action = None;
     let mut card_rect = egui::Rect::NOTHING;
-    let mut close_btn_rect = egui::Rect::NOTHING;
+    let mut btn_rect = egui::Rect::NOTHING;
+    let is_archived = sess.is_archived();
 
     ui.push_id(&sess.id, |ui| {
         let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
         let dot_col = status_color(sess.status, p);
         let host = app.host_label(&sess.host_id);
-        let program = app.session_program(sess);
-        let mut row_close_clicked = false;
+        let program = app.session_program(sess).filter(|_| !is_archived);
+        let mut btn_clicked = false;
+        let (btn_label, btn_hint, hover_fg, hover_bg) = if is_archived {
+            ("↺", "Restore session", p.accent, p.accent_soft)
+        } else if sess.status.is_running() {
+            ("×", "Archive session (stops it)", p.text, p.card_hover)
+        } else {
+            ("×", "Archive session", p.text, p.card_hover)
+        };
 
         let frame_resp = egui::Frame::NONE
             .fill(if active { p.card_hover } else { p.card })
@@ -63,43 +131,47 @@ pub(crate) fn render_session_card(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let close_size = 20.0;
+                    let btn_size = 20.0;
                     let spacing = ui.spacing().item_spacing.x;
                     let text_w =
-                        (ui.available_width() - 8.0 - close_size - spacing * 2.0).max(40.0);
+                        (ui.available_width() - 8.0 - btn_size - spacing * 2.0).max(40.0);
 
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
-                    ui.vertical(|ui| {
-                        ui.set_width(text_w);
-                        ui.set_max_width(text_w);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&sess.title)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if let Some(program) = &program {
-                                program_chip(ui, program, p);
-                            }
+                    ui.scope(|ui| {
+                        if is_archived && !active {
+                            ui.set_opacity(0.6);
+                        }
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+                        ui.vertical(|ui| {
+                            ui.set_width(text_w);
+                            ui.set_max_width(text_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        host,
-                                        sess.status.display_label()
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_muted),
+                                    RichText::new(&sess.title)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.text),
                                 )
                                 .truncate(),
                             );
+                            let status = if is_archived {
+                                format!("{} · Archived", host)
+                            } else {
+                                format!("{} · {}", host, sess.status.display_label())
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if let Some(program) = &program {
+                                    program_chip(ui, program, p);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status).size(11.0).color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
                     });
                     let btn_resp = ui
@@ -110,35 +182,33 @@ pub(crate) fn render_session_card(
                             visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
                             visuals.widgets.inactive.bg_stroke = Stroke::NONE;
                             visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_muted);
-                            visuals.widgets.hovered.weak_bg_fill = p.failed_soft;
-                            visuals.widgets.hovered.bg_fill = p.failed_soft;
-                            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.failed);
-                            visuals.widgets.active.weak_bg_fill = p.failed_soft;
-                            visuals.widgets.active.bg_fill = p.failed_soft;
-                            visuals.widgets.active.bg_stroke = Stroke::NONE;
-                            visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.failed);
+                            for w in [&mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+                                w.weak_bg_fill = hover_bg;
+                                w.bg_fill = hover_bg;
+                                w.bg_stroke = Stroke::new(1.0_f32, p.border);
+                                w.fg_stroke = Stroke::new(1.0_f32, hover_fg);
+                            }
 
                             ui.add(
-                                egui::Button::new(RichText::new("×").size(14.0))
+                                egui::Button::new(RichText::new(btn_label).size(14.0))
                                     .corner_radius(CornerRadius::same(6))
-                                    .min_size(egui::vec2(close_size, close_size)),
+                                    .min_size(egui::vec2(btn_size, btn_size)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Close session")
+                            .on_hover_text(btn_hint)
                         })
                         .inner;
-                    close_btn_rect = btn_resp.rect;
+                    btn_rect = btn_resp.rect;
                     if btn_resp.clicked() {
-                        row_close_clicked = true;
+                        btn_clicked = true;
                     }
                 });
             });
 
         card_rect = frame_resp.response.rect;
         let mut click_rect = card_rect;
-        if close_btn_rect.is_positive() {
-            click_rect.max.x = (close_btn_rect.min.x - 4.0).max(click_rect.min.x);
+        if btn_rect.is_positive() {
+            click_rect.max.x = (btn_rect.min.x - 4.0).max(click_rect.min.x);
         }
         let card_resp = ui
             .interact(
@@ -148,14 +218,18 @@ pub(crate) fn render_session_card(
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-        if row_close_clicked {
-            action = Some(SessionListAction::Close(sess.id.clone()));
+        if btn_clicked {
+            action = Some(if is_archived {
+                SessionListAction::Restore(sess.id.clone())
+            } else {
+                SessionListAction::Archive(sess.id.clone())
+            });
         } else if card_resp.clicked() {
             action = Some(SessionListAction::Select(sess.id.clone()));
         }
     });
 
-    (action, card_rect, close_btn_rect)
+    (action, card_rect, btn_rect)
 }
 
 /// Header and the harness's own TUI for one session.
@@ -179,6 +253,9 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&sess.title).size(17.5).strong().color(p.text));
                         status_pill(ui, sess.status, None, p);
+                        if sess.is_archived() {
+                            pill_badge(ui, "archived", p.text_muted, p.surface);
+                        }
                     });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -218,7 +295,14 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         if danger_button(ui, "Delete", p).clicked() {
                             app.pending_delete_session_id = Some(sess.id.clone());
                         }
-                        if primary_button(ui, "Launch", p).clicked() {
+                        if sess.is_archived() {
+                            if primary_button(ui, "Restore", p)
+                                .on_hover_text("Move back into the sessions list")
+                                .clicked()
+                            {
+                                app.restore_session(&sess.id);
+                            }
+                        } else if primary_button(ui, "Launch", p).clicked() {
                             app.launch_session(&sess.id);
                         }
                     }

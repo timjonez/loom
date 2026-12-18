@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -70,13 +70,14 @@ CREATE TABLE sessions (
     rex_block_id TEXT,
     cwd TEXT NOT NULL,
     worktree_path TEXT,
+    archived_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX idx_sessions_workstream ON sessions(workstream_id);
 "#;
 
-const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at";
+const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
 const WORKSTREAM_COLS: &str =
     "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at";
 const TICKET_COLS: &str =
@@ -382,7 +383,7 @@ impl SqliteStore {
             &format!(
                 r#"
             INSERT INTO sessions ({SESSION_COLS})
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
                 workstream_id = excluded.workstream_id,
                 host_id = excluded.host_id,
@@ -407,6 +408,7 @@ impl SqliteStore {
                 s.worktree_path,
                 s.created_at,
                 s.updated_at,
+                s.archived_at,
             ],
         )?;
         Ok(())
@@ -447,6 +449,17 @@ impl SqliteStore {
         conn.execute(
             "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
             params![status.as_str(), now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Archives (hides) or restores a session. Upserts never touch
+    /// `archived_at`, so status updates can't silently un-archive a session.
+    pub fn set_session_archived(&self, session_id: &str, archived_at: Option<i64>) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
+            params![archived_at, session_id],
         )?;
         Ok(())
     }
@@ -504,6 +517,7 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         worktree_path: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        archived_at: r.get(11)?,
     })
 }
 
@@ -627,6 +641,18 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);
             "#,
         )?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.commit()?;
+    }
+
+    // v6: sessions can be archived (hidden from the rail) without deleting them.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 5 {
+        let has_archived = table_has_column(conn, "sessions", "archived_at")?;
+        let tx = conn.transaction()?;
+        if !has_archived {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER;")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -712,6 +738,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/tmp".into(),
             worktree_path: None,
+            archived_at: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -874,6 +901,7 @@ mod tests {
                 rex_block_id: None,
                 cwd: "/tmp".into(),
                 worktree_path: None,
+                archived_at: None,
                 created_at: 1,
                 updated_at: 1,
             })
@@ -1029,7 +1057,9 @@ mod tests {
             assert_eq!(fk_errors, 0);
         }
         assert_eq!(store.workstream_for_ticket("t1").unwrap().unwrap().id, "a");
-        assert_eq!(store.get_session("s1").unwrap().unwrap().workstream_id, "a");
+        let s1 = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s1.workstream_id, "a");
+        assert_eq!(s1.archived_at, None, "v6 adds archived_at, defaulting to visible");
         let links = store.list_workstream_links().unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].from_workstream_id, "a");
@@ -1044,5 +1074,29 @@ mod tests {
             .unwrap();
         assert!(store.get_session("s1").unwrap().is_none());
         assert!(store.list_workstream_links().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archiving_session_persists_and_survives_upserts() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_session(&session("s1", "a")).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, None);
+
+        store.set_session_archived("s1", Some(42)).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, Some(42));
+
+        // Status updates and upserts from the session manager don't un-archive.
+        store.update_session_status("s1", SessionStatus::Finished, 50).unwrap();
+        store
+            .upsert_session(&Session { title: "renamed".into(), ..session("s1", "a") })
+            .unwrap();
+        let s = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s.title, "renamed");
+        assert_eq!(s.archived_at, Some(42));
+        assert_eq!(store.list_sessions(Some("a")).unwrap()[0].archived_at, Some(42));
+
+        store.set_session_archived("s1", None).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, None);
     }
 }

@@ -127,7 +127,9 @@ fn filtered_workstreams(app: &LoomApp) -> Vec<Workstream> {
             None => true,
             Some(h) => {
                 &u.default_host_id == h
-                    || app.sessions.iter().any(|s| s.workstream_id == u.id && &s.host_id == h)
+                    || app.sessions.iter().any(|s| {
+                        s.workstream_id == u.id && &s.host_id == h && !s.is_archived()
+                    })
             }
         })
         .filter(|u| {
@@ -135,7 +137,11 @@ fn filtered_workstreams(app: &LoomApp) -> Vec<Workstream> {
                 || app
                     .sessions
                     .iter()
-                    .any(|s| s.workstream_id == u.id && s.status == SessionStatus::NeedsYou)
+                    .any(|s| {
+                        s.workstream_id == u.id
+                            && s.status == SessionStatus::NeedsYou
+                            && !s.is_archived()
+                    })
         })
         .filter(|u| {
             q.is_empty()
@@ -238,7 +244,7 @@ fn status_counts(sessions: &[Session]) -> Vec<(SessionStatus, usize)> {
 
 fn render_workstream_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, workstream: &Workstream) -> egui::Response {
     let ticket = app.ticket_for_workstream(workstream).cloned();
-    let sessions = app.workstream_sessions(&workstream.id);
+    let sessions = app.visible_workstream_sessions(&workstream.id);
     let blockers = app.blocked_by(&workstream.id);
     let needs_you = sessions
         .iter()
@@ -413,6 +419,8 @@ fn render_workstream_detail(
     };
     let ticket = app.ticket_for_workstream(&workstream).cloned();
     let sessions = app.workstream_sessions(workstream_id);
+    let (archived_sessions, visible_sessions): (Vec<Session>, Vec<Session>) =
+        sessions.iter().cloned().partition(|s| s.is_archived());
     let archived = workstream.status == WorkstreamStatus::Archived;
 
     let links: Vec<(String, String, String, WorkstreamLinkKind, bool)> = app
@@ -566,7 +574,11 @@ fn render_workstream_detail(
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Sessions").size(13.5).strong().color(p.text));
-                ui.label(RichText::new(sessions.len().to_string()).size(12.0).color(p.text_muted));
+                ui.label(
+                    RichText::new(visible_sessions.len().to_string())
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
                 if !archived {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("+ New").clicked() {
@@ -576,12 +588,15 @@ fn render_workstream_detail(
                 }
             });
             ui.add_space(8.0);
-            session_action = chats::render_session_list(app, ui, p, &sessions);
+            session_action =
+                chats::render_session_list(app, ui, p, &visible_sessions, &archived_sessions);
         });
     match session_action {
         Some(chats::SessionListAction::Select(sid)) => app.select_session(&sid),
-        Some(chats::SessionListAction::Close(sid)) => {
-            app.pending_delete_session_id = Some(sid);
+        Some(chats::SessionListAction::Archive(sid)) => app.request_archive_session(&sid),
+        Some(chats::SessionListAction::Restore(sid)) => app.restore_session(&sid),
+        Some(chats::SessionListAction::ToggleArchived) => {
+            app.show_archived_sessions = !app.show_archived_sessions;
         }
         None => {}
     }
@@ -599,6 +614,11 @@ fn render_workstream_detail(
             centered_column(ui, 420.0, |ui| {
                 let (title, body) = if sessions.is_empty() {
                     ("No sessions yet", "Add an agent session to start working in this workstream.")
+                } else if visible_sessions.is_empty() {
+                    (
+                        "No open sessions",
+                        "Add a new session, or restore one from Archived in the left rail.",
+                    )
                 } else {
                     ("No session selected", "Pick a session from the left rail.")
                 };

@@ -33,6 +33,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
         rex_block_id: None,
         cwd: dir.into(),
         worktree_path: None,
+        archived_at: None,
         created_at: 0,
         updated_at: 0,
     };

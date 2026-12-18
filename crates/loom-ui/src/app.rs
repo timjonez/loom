@@ -205,6 +205,10 @@ pub struct LoomApp {
     pub huly_token_input: String,
     pub sync_interval_input: String,
     pub pending_delete_session_id: Option<String>,
+    /// A running session awaiting confirmation before it's stopped and archived.
+    pub pending_archive_session_id: Option<String>,
+    /// Whether the workstream rail lists archived sessions below the visible ones.
+    pub show_archived_sessions: bool,
     pub board_search: String,
     pub board_filter: BoardFilter,
     pub board_host_filter: Option<String>,
@@ -332,6 +336,8 @@ impl LoomApp {
                 .map(|m| m.to_string())
                 .unwrap_or_default(),
             pending_delete_session_id: None,
+            pending_archive_session_id: None,
+            show_archived_sessions: false,
             board_search: String::new(),
             board_filter: BoardFilter::All,
             board_host_filter: None,
@@ -395,6 +401,14 @@ impl LoomApp {
         v
     }
 
+    /// Non-archived sessions in a workstream, oldest first.
+    pub fn visible_workstream_sessions(&self, workstream_id: &str) -> Vec<Session> {
+        self.workstream_sessions(workstream_id)
+            .into_iter()
+            .filter(|s| !s.is_archived())
+            .collect()
+    }
+
     pub fn active_workstreams(&self) -> Vec<Workstream> {
         self.workstreams
             .iter()
@@ -403,12 +417,13 @@ impl LoomApp {
             .collect()
     }
 
-    /// Sessions belonging to active workstreams.
+    /// Non-archived sessions belonging to active workstreams.
     pub fn active_sessions(&self) -> Vec<Session> {
         self.sessions
             .iter()
             .filter(|s| {
-                self.workstream(&s.workstream_id)
+                !s.is_archived()
+                    && self.workstream(&s.workstream_id)
                     .is_some_and(|u| u.status == WorkstreamStatus::Active)
             })
             .cloned()
@@ -548,7 +563,7 @@ impl LoomApp {
             if keep {
                 self.selected_session_id.clone()
             } else {
-                self.workstream_sessions(workstream_id).last().map(|s| s.id.clone())
+                self.visible_workstream_sessions(workstream_id).last().map(|s| s.id.clone())
             }
         });
         match target {
@@ -600,6 +615,7 @@ impl LoomApp {
             || self.attach_form.open
             || self.archive_form.workstream_id.is_some()
             || self.pending_delete_session_id.is_some()
+            || self.pending_archive_session_id.is_some()
     }
 
     // ---- workstreams ----
@@ -839,6 +855,7 @@ impl LoomApp {
             rex_block_id: None,
             cwd,
             worktree_path,
+            archived_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -1004,24 +1021,7 @@ impl LoomApp {
         {
             self.stop_session(sid);
         }
-        let next_selection = self
-            .session(sid)
-            .map(|s| s.workstream_id.clone())
-            .and_then(|wid| {
-                if self.open_workstream_id.as_deref() != Some(wid.as_str())
-                    || self.selected_session_id.as_deref() != Some(sid)
-                {
-                    return None;
-                }
-                let list = self.workstream_sessions(&wid);
-                let idx = list.iter().position(|s| s.id == sid)?;
-                let rest: Vec<_> = list.into_iter().filter(|s| s.id != sid).collect();
-                if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest[idx.min(rest.len() - 1)].id.clone())
-                }
-            });
+        let next_selection = self.selection_after_hiding(sid);
         let _ = self.store.delete_session(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
@@ -1035,6 +1035,75 @@ impl LoomApp {
         {
             self.select_session(&next_sid);
         }
+    }
+
+    /// When `sid` is the selected session in the open workstream and is about to
+    /// leave the visible rail, the visible sibling that should take its place.
+    fn selection_after_hiding(&self, sid: &str) -> Option<String> {
+        let wid = self.session(sid)?.workstream_id.clone();
+        if self.open_workstream_id.as_deref() != Some(wid.as_str())
+            || self.selected_session_id.as_deref() != Some(sid)
+        {
+            return None;
+        }
+        let list = self.visible_workstream_sessions(&wid);
+        let idx = list.iter().position(|s| s.id == sid).unwrap_or(list.len());
+        let rest: Vec<_> = list.into_iter().filter(|s| s.id != sid).collect();
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest[idx.min(rest.len() - 1)].id.clone())
+        }
+    }
+
+    /// Requests archiving a session from the rail: idle sessions archive right
+    /// away, running ones ask for confirmation first since they get stopped.
+    pub fn request_archive_session(&mut self, sid: &str) {
+        let running = self.session(sid).is_some_and(|s| s.status.is_running())
+            || self.manager.terminal(sid).is_some();
+        if running {
+            self.pending_archive_session_id = Some(sid.to_string());
+        } else {
+            self.archive_session(sid);
+        }
+    }
+
+    /// Hides a session from its workstream rail, the graph and the inbox,
+    /// stopping it first if it's still running. Reversible with
+    /// [`Self::restore_session`].
+    pub fn archive_session(&mut self, sid: &str) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        if sess.status.is_running() || self.manager.terminal(sid).is_some() {
+            self.stop_session(sid);
+        }
+        let next_selection = self.selection_after_hiding(sid);
+        if let Err(e) = self.store.set_session_archived(sid, Some(Utc::now().timestamp())) {
+            self.status_banner = Some(format!("Could not archive session: {e:#}"));
+            return;
+        }
+        if self.selected_session_id.as_deref() == Some(sid) {
+            self.selected_session_id = None;
+        }
+        if self.graph_selection == GraphSelection::Session(sid.to_string()) {
+            self.graph_selection = GraphSelection::None;
+        }
+        self.reload();
+        if let Some(next_sid) = next_selection
+            && self.session(&next_sid).is_some()
+        {
+            self.select_session(&next_sid);
+        }
+    }
+
+    /// Brings an archived session back into its workstream rail.
+    pub fn restore_session(&mut self, sid: &str) {
+        if let Err(e) = self.store.set_session_archived(sid, None) {
+            self.status_banner = Some(format!("Could not restore session: {e:#}"));
+            return;
+        }
+        self.reload();
     }
 
     // ---- tracker ----
@@ -2020,8 +2089,8 @@ mod tests {
         );
         assert_eq!(
             close_action,
-            Some(crate::views::chats::SessionListAction::Close(s1.clone())),
-            "expected Close({s1}) on long-titled card, got {close_action:?}"
+            Some(crate::views::chats::SessionListAction::Archive(s1.clone())),
+            "expected Archive({s1}) on long-titled card, got {close_action:?}"
         );
         // Clicking close did not change selected_session_id (still s0).
         assert_eq!(app.selected_session_id.as_deref(), Some(s0.as_str()));
@@ -2040,5 +2109,199 @@ mod tests {
         app.delete_session(&s2);
         assert!(app.workstream_sessions(&wid).is_empty());
         assert!(app.selected_session_id.is_none());
+    }
+
+    #[test]
+    fn archiving_hides_session_and_restore_brings_it_back() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().expect("workstream opened");
+        for title in ["Alpha", "Beta", "Gamma"] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let ids: Vec<String> = app.workstream_sessions(&wid).into_iter().map(|s| s.id).collect();
+        let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        app.select_session(&b);
+
+        // Archiving the selected (idle, not running) session hides it right away
+        // and moves selection to the next visible sibling.
+        app.request_archive_session(&b);
+        assert!(app.pending_archive_session_id.is_none(), "idle sessions archive without a prompt");
+        assert!(app.session(&b).unwrap().is_archived());
+        let visible: Vec<String> =
+            app.visible_workstream_sessions(&wid).into_iter().map(|s| s.id).collect();
+        assert_eq!(visible, vec![a.clone(), c.clone()]);
+        assert_eq!(app.workstream_sessions(&wid).len(), 3, "archived sessions are kept");
+        assert_eq!(app.selected_session_id.as_deref(), Some(c.as_str()));
+        assert!(!app.active_sessions().iter().any(|s| s.id == b), "hidden from graph/inbox");
+
+        // Archive state survives a reload from the store.
+        app.reload();
+        assert!(app.session(&b).unwrap().is_archived());
+
+        // A status update (upsert) must not un-archive the session.
+        let mut sess = app.session(&b).cloned().unwrap();
+        sess.archived_at = None;
+        sess.title = "Beta renamed".into();
+        app.store.upsert_session(&sess).unwrap();
+        app.reload();
+        assert!(app.session(&b).unwrap().is_archived());
+
+        // Opening the workstream defaults to the last *visible* session.
+        app.archive_session(&c);
+        app.close_workstream();
+        app.selected_session_id = None;
+        app.open_workstream(&wid, None);
+        assert_eq!(app.selected_session_id.as_deref(), Some(a.as_str()));
+
+        // Archiving the last visible session clears selection.
+        app.archive_session(&a);
+        assert!(app.visible_workstream_sessions(&wid).is_empty());
+        assert!(app.selected_session_id.is_none());
+
+        // The rail renders with everything archived, collapsed and expanded.
+        render_all(&mut app);
+        app.show_archived_sessions = true;
+        render_all(&mut app);
+
+        // Restoring brings it back.
+        app.restore_session(&b);
+        assert!(!app.session(&b).unwrap().is_archived());
+        assert_eq!(app.visible_workstream_sessions(&wid).len(), 1);
+        assert!(app.active_sessions().iter().any(|s| s.id == b));
+    }
+
+    #[test]
+    fn archived_session_rail_shows_restore_action_and_toggle() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().unwrap();
+        for title in ["Keep", "Done"] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let done = app.workstream_sessions(&wid)[1].id.clone();
+        app.archive_session(&done);
+        let (archived, visible): (Vec<Session>, Vec<Session>) =
+            app.workstream_sessions(&wid).into_iter().partition(|s| s.is_archived());
+        assert_eq!((visible.len(), archived.len()), (1, 1));
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        // The restore glyph must exist in the configured fonts, or it renders as a box.
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!(
+            ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(14.0), "↺×⏵⏷")),
+            "rail glyphs missing from fonts"
+        );
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0));
+        let run = |app: &LoomApp, events: Vec<egui::Event>, time: f64| {
+            let mut out = (None, Vec::new());
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = palette();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        // Render cards directly so their button rects are observable.
+                        for sess in visible.iter().chain(archived.iter()) {
+                            let (act, _, btn) =
+                                crate::views::chats::render_session_card(app, ui, &p, sess);
+                            if act.is_some() {
+                                out.0 = act;
+                            }
+                            out.1.push(btn);
+                        }
+                    });
+                },
+            );
+            out
+        };
+        let click = |app: &LoomApp, pos: egui::Pos2, t: f64| {
+            let _ = run(app, vec![egui::Event::PointerMoved(pos)], t);
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = run(app, vec![press(true)], t + 0.016);
+            run(app, vec![press(false)], t + 0.032).0
+        };
+        let _ = run(&app, Vec::new(), 0.0);
+        let (_, btns) = run(&app, Vec::new(), 0.016);
+        assert_eq!(
+            click(&app, btns[0].center(), 0.1),
+            Some(crate::views::chats::SessionListAction::Archive(visible[0].id.clone()))
+        );
+        assert_eq!(
+            click(&app, btns[1].center(), 0.3),
+            Some(crate::views::chats::SessionListAction::Restore(done.clone()))
+        );
+
+        // The "Archived (N)" toggle is a clickable row.
+        let p = palette();
+        let toggle = |events: Vec<egui::Event>, t: f64| {
+            let mut out = (false, egui::Rect::NOTHING);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = crate::views::chats::render_archived_toggle(&app, ui, &p, 1);
+                        out = (r.clicked(), r.rect);
+                    });
+                },
+            );
+            out
+        };
+        let _ = toggle(Vec::new(), 1.0);
+        let (_, toggle_rect) = toggle(Vec::new(), 1.016);
+        let pos = toggle_rect.center();
+        let _ = toggle(vec![egui::Event::PointerMoved(pos)], 1.05);
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = toggle(vec![press(true)], 1.07);
+        let (clicked, _) = toggle(vec![press(false)], 1.09);
+        assert!(clicked, "Archived toggle should be clickable");
+
+        // The full list renders with the section collapsed and expanded.
+        for show in [false, true] {
+            app.show_archived_sessions = show;
+            let _ = ctx.run(
+                egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = crate::views::chats::render_session_list(
+                            &app, ui, &p, &visible, &archived,
+                        );
+                    });
+                },
+            );
+        }
     }
 }

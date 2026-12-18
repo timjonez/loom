@@ -445,6 +445,7 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
         rex_block_id: None,
         cwd,
         worktree_path,
+        archived_at: None,
         created_at: now,
         updated_at: now,
     };

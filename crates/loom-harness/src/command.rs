@@ -101,6 +101,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/repo".into(),
             worktree_path: Some("/repo/.wt/s-1".into()),
+            archived_at: None,
             created_at: 0,
             updated_at: 0,
         }
