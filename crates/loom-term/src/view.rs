@@ -34,6 +34,24 @@ pub struct TerminalViewState {
     is_dragged: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
+    /// Tracks whether `egui::Event::Paste` or `Key::V`/`Key::Paste` press was
+    /// observed for the current key press, so we can detect when `egui-winit`
+    /// swallowed a paste shortcut because the clipboard held no text (e.g. an image).
+    paste_or_v_pressed: bool,
+}
+
+/// Formats pasted text for the terminal, wrapping it in bracketed-paste escape
+/// sequences when `BRACKETED_PASTE` is enabled.
+pub fn format_paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        text.as_bytes().to_vec()
+    }
 }
 
 pub struct TerminalView<'a> {
@@ -44,6 +62,7 @@ pub struct TerminalView<'a> {
     font: TerminalFont,
     theme: TerminalTheme,
     bindings_layout: BindingsLayout,
+    empty_paste: Option<&'a mut Option<Modifiers>>,
 }
 
 impl Widget for TerminalView<'_> {
@@ -83,7 +102,16 @@ impl<'a> TerminalView<'a> {
             font: TerminalFont::default(),
             theme: TerminalTheme::default(),
             bindings_layout: BindingsLayout::new(),
+            empty_paste: None,
         }
+    }
+
+    /// Receives the modifiers of a paste shortcut that `egui-winit` swallowed
+    /// because the clipboard contained no text (e.g. an image or empty clipboard).
+    #[inline]
+    pub fn on_empty_paste(mut self, target: &'a mut Option<Modifiers>) -> Self {
+        self.empty_paste = Some(target);
+        self
     }
 
     #[inline]
@@ -152,7 +180,7 @@ impl<'a> TerminalView<'a> {
     }
 
     fn process_input(
-        self,
+        mut self,
         layout: &Response,
         state: &mut TerminalViewState,
     ) -> Self {
@@ -163,6 +191,7 @@ impl<'a> TerminalView<'a> {
         if !has_focus && !pointer_inside {
             return self;
         }
+        let mut empty_paste = self.empty_paste.take();
 
         if let Some(pos) = layout.hover_pos() {
             let content = self.backend.last_content();
@@ -181,10 +210,63 @@ impl<'a> TerminalView<'a> {
             let mut input_actions = vec![];
 
             match event {
+                egui::Event::Paste(_) => {
+                    if has_focus {
+                        state.paste_or_v_pressed = true;
+                        input_actions.push(process_keyboard_event(
+                            event,
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ));
+                    }
+                },
+                egui::Event::Key {
+                    key: key @ (Key::V | Key::Paste),
+                    pressed: true,
+                    modifiers: key_mods,
+                    ..
+                } => {
+                    if has_focus {
+                        state.paste_or_v_pressed = true;
+                        input_actions.push(process_keyboard_event(
+                            egui::Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: key_mods,
+                            },
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ));
+                    }
+                },
+                egui::Event::Key {
+                    key: key @ (Key::V | Key::Paste),
+                    pressed: false,
+                    modifiers: key_mods,
+                    ..
+                } => {
+                    if has_focus {
+                        let seen = std::mem::take(&mut state.paste_or_v_pressed);
+                        if !seen && (key_mods.command || key == Key::Paste) {
+                            if let Some(out) = empty_paste.as_deref_mut() {
+                                *out = Some(key_mods);
+                            } else if cfg!(not(any(target_os = "ios", target_os = "macos")))
+                                && !key_mods.shift
+                            {
+                                input_actions.push(InputAction::BackendCall(
+                                    BackendCommand::Write(vec![0x16]),
+                                ));
+                            }
+                        }
+                    }
+                },
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
-                | egui::Event::Copy
-                | egui::Event::Paste(_) => {
+                | egui::Event::Copy => {
                     if has_focus {
                         input_actions.push(process_keyboard_event(
                             event,
@@ -394,14 +476,20 @@ fn process_keyboard_event(
         egui::Event::Paste(text) => InputAction::BackendCall(
             #[cfg(not(any(target_os = "ios", target_os = "macos")))]
             if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-                BackendCommand::Write(text.as_bytes().to_vec())
+                BackendCommand::Write(format_paste_bytes(
+                    &text,
+                    backend.last_content().terminal_mode,
+                ))
             } else {
                 // Hotfix - Send ^V when there's not selection on view.
                 BackendCommand::Write([0x16].to_vec())
             },
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             {
-                BackendCommand::Write(text.as_bytes().to_vec())
+                BackendCommand::Write(format_paste_bytes(
+                    &text,
+                    backend.last_content().terminal_mode,
+                ))
             },
         ),
         egui::Event::Copy => {

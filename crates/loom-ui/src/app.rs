@@ -858,6 +858,81 @@ impl LoomApp {
         });
     }
 
+    /// Reads an image from the system clipboard and delivers its path to the
+    /// session (or falls back to `^V` when the clipboard has no image).
+    pub fn paste_clipboard_image(
+        &self,
+        sid: &str,
+        mode: loom_term::TerminalMode,
+        modifiers: egui::Modifiers,
+        ctx: egui::Context,
+    ) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        let mgr = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        let sid = sid.to_string();
+        self.runtime.spawn(async move {
+            let img = tokio::task::spawn_blocking(crate::clipboard::read_clipboard_image)
+                .await
+                .ok()
+                .flatten();
+            if let Some((bytes, ext)) = img {
+                crate::clipboard::deliver_bytes_to_session(
+                    mgr, sid, host, mode, bytes, ext, tx, ctx,
+                )
+                .await;
+            } else if cfg!(not(any(target_os = "ios", target_os = "macos"))) && !modifiers.shift {
+                let _ = mgr.write_input(&sid, vec![0x16]);
+            }
+        });
+    }
+
+    /// Pastes dropped files into a running session, uploading to remote hosts first.
+    pub fn drop_files_into_session(
+        &self,
+        sid: &str,
+        mode: loom_term::TerminalMode,
+        files: Vec<egui::DroppedFile>,
+        ctx: egui::Context,
+    ) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        for file in files {
+            let mgr = self.manager.clone();
+            let tx = self.ui_tx.clone();
+            let sid = sid.to_string();
+            let host = host.clone();
+            let ctx = ctx.clone();
+            if let Some(path) = file.path {
+                self.runtime.spawn(async move {
+                    crate::clipboard::deliver_file_to_session(
+                        mgr, sid, host, mode, path, tx, ctx,
+                    )
+                    .await;
+                });
+            } else if let Some(bytes) = file.bytes {
+                self.runtime.spawn(async move {
+                    crate::clipboard::deliver_bytes_to_session(
+                        mgr,
+                        sid,
+                        host,
+                        mode,
+                        bytes.to_vec(),
+                        "png",
+                        tx,
+                        ctx,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
     /// Reconnects to the sessions that were running when Loom last closed.
     pub fn reattach_running_sessions(&self) {
         let targets: Vec<(Session, Host)> = self

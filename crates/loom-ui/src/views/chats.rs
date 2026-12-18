@@ -137,24 +137,36 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
 
             match terminal {
                 Some(term) => {
-                    let mut backend = term.backend.lock().expect("terminal backend");
-                    let size = ui.available_size();
-                    egui::Frame::NONE
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(6))
-                        .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
-                        .show(ui, |ui| {
-                            let view = TerminalView::new(ui, &mut backend)
-                                .set_size(size - egui::vec2(14.0, 14.0))
-                                .set_theme(terminal_theme())
-                                .set_font(TerminalFont::new(FontSettings {
-                                    font_type: egui::FontId::monospace(13.0),
-                                }))
-                                .set_focus(app.focus_terminal);
-                            ui.add(view);
-                        });
+                    let mut empty_paste_mods: Option<egui::Modifiers> = None;
+                    let mode = {
+                        let mut backend = term.backend.lock().expect("terminal backend");
+                        let size = ui.available_size();
+                        egui::Frame::NONE
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(6))
+                            .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
+                            .show(ui, |ui| {
+                                let view = TerminalView::new(ui, &mut backend)
+                                    .set_size(size - egui::vec2(14.0, 14.0))
+                                    .set_theme(terminal_theme())
+                                    .set_font(TerminalFont::new(FontSettings {
+                                        font_type: egui::FontId::monospace(13.0),
+                                    }))
+                                    .set_focus(app.focus_terminal)
+                                    .on_empty_paste(&mut empty_paste_mods);
+                                ui.add(view);
+                            });
+                        backend.last_content().terminal_mode
+                    };
                     app.focus_terminal = false;
+                    if let Some(mods) = empty_paste_mods {
+                        app.paste_clipboard_image(&sess.id, mode, mods, ui.ctx().clone());
+                    }
+                    let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+                    if !dropped.is_empty() {
+                        app.drop_files_into_session(&sess.id, mode, dropped, ui.ctx().clone());
+                    }
                 }
                 None if running => {
                     ui.add_space(24.0);
