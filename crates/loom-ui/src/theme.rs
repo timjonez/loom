@@ -106,7 +106,7 @@ pub fn configure_theme(ctx: &egui::Context) {
     };
     visuals.panel_fill = p.bg;
     visuals.faint_bg_color = p.surface;
-    visuals.extreme_bg_color = Color32::from_rgb(10, 11, 14);
+    visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
     visuals.popup_shadow = visuals.window_shadow;
     visuals.menu_corner_radius = CornerRadius::same(8);
 

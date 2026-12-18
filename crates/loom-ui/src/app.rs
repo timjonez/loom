@@ -16,7 +16,7 @@ use loom_harness::control::{ControlServerHandle, start_control_server};
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
-use loom_tracker::sync::{TrackerSettings, TrackerSyncService};
+use loom_tracker::sync::{TicketDetails, TrackerChoice, TrackerSettings, TrackerSyncService};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,10 @@ pub enum UiEvent {
         unit_id: String,
         reports: Vec<WorktreeReport>,
     },
+    TicketDetailsLoaded {
+        ticket_id: String,
+        result: Result<TicketDetails, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -58,9 +62,16 @@ impl WorktreeReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketUnitFilter {
+    All,
+    HasUnit,
+    NoUnit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardFilter {
     All,
-    Provider(TicketProvider),
+    Ticketed,
     OneOff,
 }
 
@@ -185,6 +196,7 @@ pub struct LoomApp {
     pub new_host_repo_root: String,
     pub ssh_host_error: Option<String>,
     pub pending_remove_host_id: Option<String>,
+    pub active_tracker: TrackerChoice,
     pub linear_key_input: String,
     pub huly_url_input: String,
     pub huly_workspace_input: String,
@@ -197,7 +209,18 @@ pub struct LoomApp {
     pub board_needs_you_only: bool,
     pub board_show_archived: bool,
     pub tracker_search: String,
-    pub tracker_provider_filter: Option<TicketProvider>,
+    pub tracker_project_filter: Option<String>,
+    pub tracker_status_filter: Option<String>,
+    pub tracker_priority_filter: Option<String>,
+    pub tracker_assignee_filter: Option<String>,
+    pub tracker_label_filter: Option<String>,
+    pub tracker_open_only: bool,
+    pub tracker_unit_filter: TicketUnitFilter,
+    pub tracker_visible_limit: usize,
+    pub selected_ticket_id: Option<String>,
+    pub ticket_details_cache: HashMap<String, TicketDetails>,
+    pub ticket_details_loading: Option<String>,
+    pub ticket_details_error: Option<(String, String)>,
     control_server: Option<ControlServerHandle>,
     theme_configured: bool,
     #[cfg(test)]
@@ -296,6 +319,7 @@ impl LoomApp {
             new_host_repo_root: String::new(),
             ssh_host_error: None,
             pending_remove_host_id: None,
+            active_tracker: TrackerChoice::from_provider(tracker_cfg.resolved_provider()),
             linear_key_input: tracker_cfg.linear_api_key.unwrap_or_default(),
             huly_url_input: tracker_cfg.huly_url.unwrap_or_default(),
             huly_workspace_input: tracker_cfg.huly_workspace.unwrap_or_default(),
@@ -311,7 +335,18 @@ impl LoomApp {
             board_needs_you_only: false,
             board_show_archived: false,
             tracker_search: String::new(),
-            tracker_provider_filter: None,
+            tracker_project_filter: None,
+            tracker_status_filter: None,
+            tracker_priority_filter: None,
+            tracker_assignee_filter: None,
+            tracker_label_filter: None,
+            tracker_open_only: false,
+            tracker_unit_filter: TicketUnitFilter::All,
+            tracker_visible_limit: 100,
+            selected_ticket_id: None,
+            ticket_details_cache: HashMap::new(),
+            ticket_details_loading: None,
+            ticket_details_error: None,
             control_server: None,
             theme_configured: false,
             #[cfg(test)]
@@ -434,6 +469,26 @@ impl LoomApp {
                     if self.archive_form.unit_id.as_deref() == Some(unit_id.as_str()) {
                         self.archive_form.inspecting = false;
                         self.archive_form.reports = reports;
+                    }
+                }
+                UiEvent::TicketDetailsLoaded { ticket_id, result } => {
+                    if self.ticket_details_loading.as_deref() == Some(ticket_id.as_str()) {
+                        self.ticket_details_loading = None;
+                    }
+                    match result {
+                        Ok(details) => {
+                            if self
+                                .ticket_details_error
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &ticket_id)
+                            {
+                                self.ticket_details_error = None;
+                            }
+                            self.ticket_details_cache.insert(ticket_id, details);
+                        }
+                        Err(err) => {
+                            self.ticket_details_error = Some((ticket_id, err));
+                        }
                     }
                 }
             }
@@ -875,18 +930,58 @@ impl LoomApp {
         });
     }
 
+    pub fn select_ticket(&mut self, ticket_id: String, force_refresh: bool) {
+        self.selected_ticket_id = Some(ticket_id.clone());
+        if !force_refresh && self.ticket_details_cache.contains_key(&ticket_id) {
+            return;
+        }
+        let Some(ticket) = self.ticket(&ticket_id).cloned() else {
+            return;
+        };
+        self.ticket_details_loading = Some(ticket_id.clone());
+        if self
+            .ticket_details_error
+            .as_ref()
+            .is_some_and(|(id, _)| id == &ticket_id)
+        {
+            self.ticket_details_error = None;
+        }
+        let store = self.store.clone();
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path);
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let svc = TrackerSyncService::from_settings(store, &cfg);
+            let result = svc
+                .fetch_ticket_details(&ticket)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx
+                .send(UiEvent::TicketDetailsLoaded { ticket_id, result })
+                .await;
+        });
+    }
+
     pub fn trigger_tracker_sync(&mut self) {
         let store = self.store.clone();
         let cfg = TrackerSettings::load(&self.tracker_cfg_path);
         let tx = self.ui_tx.clone();
-        self.status_banner = Some("Syncing Linear & Huly…".into());
+        let provider_label = cfg
+            .resolved_provider()
+            .map(|p| p.label())
+            .unwrap_or("tracker");
+        self.status_banner = Some(format!("Syncing {provider_label}…"));
         self.runtime.spawn(async move {
             let svc = TrackerSyncService::from_settings(store, &cfg);
             let msg = if !svc.is_configured() {
-                "No tracker configured. Add credentials under Tracker > Settings.".to_string()
+                "No tracker configured. Choose a platform and add credentials in Settings."
+                    .to_string()
             } else {
+                let name = svc
+                    .provider()
+                    .map(|p| p.label())
+                    .unwrap_or("tracker");
                 match svc.sync_all().await {
-                    Ok(n) => format!("Synced {n} tickets from Linear & Huly."),
+                    Ok(n) => format!("Synced {n} tickets from {name}."),
                     Err(e) => format!("Tracker sync failed: {e:#}"),
                 }
             };
@@ -930,6 +1025,7 @@ impl LoomApp {
             },
         };
         let cfg = TrackerSettings {
+            active_provider: Some(self.active_tracker),
             linear_api_key: opt(&self.linear_key_input),
             huly_url: opt(&self.huly_url_input),
             huly_workspace: opt(&self.huly_workspace_input),
@@ -938,6 +1034,12 @@ impl LoomApp {
         };
         match cfg.save(&self.tracker_cfg_path) {
             Ok(()) => {
+                self.selected_ticket_id = None;
+                self.tracker_project_filter = None;
+                self.tracker_status_filter = None;
+                self.tracker_priority_filter = None;
+                self.tracker_assignee_filter = None;
+                self.tracker_label_filter = None;
                 self.status_banner = Some("Saved tracker settings.".into());
             }
             Err(e) => self.status_banner = Some(format!("Failed to save settings: {e:#}")),
@@ -1288,6 +1390,10 @@ mod tests {
                 title: "Linear work".into(),
                 description: "Details".into(),
                 status: "Todo".into(),
+                project: Some("ENG".into()),
+                priority: None,
+                assignee: None,
+                labels: Vec::new(),
                 url: None,
                 updated_at: 1,
             })

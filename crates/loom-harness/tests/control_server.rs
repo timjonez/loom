@@ -262,7 +262,7 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
     assert_eq!(res.sessions[0].session.status, SessionStatus::Finished);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn control_server_send_and_read_on_live_session() {
     let mgr = setup_manager();
     let sock = temp_socket_path("live-io");
@@ -281,7 +281,6 @@ async fn control_server_send_and_read_on_live_session() {
                 },
             )
             .unwrap();
-        // Launch `cat` (or `/bin/sh`) so anything we send is echoed back.
         let sess: SessionView = client
             .call(
                 "session.create",
@@ -298,20 +297,21 @@ async fn control_server_send_and_read_on_live_session() {
             .unwrap();
         assert!(sess.attached);
 
-        let _: Value = client
-            .call(
-                "session.send",
-                &SessionSendParams {
-                    session_id: sess.id.clone(),
-                    data: "echo LOOM_ORCH_OK_$LOOM_SESSION_ID".into(),
-                    enter: true,
-                },
-            )
-            .unwrap();
-
         let expected = format!("LOOM_ORCH_OK_{}", sess.id);
         let mut found = String::new();
-        for _ in 0..40 {
+        for attempt in 0..40 {
+            if attempt % 5 == 0 {
+                let _: Value = client
+                    .call(
+                        "session.send",
+                        &SessionSendParams {
+                            session_id: sess.id.clone(),
+                            data: "echo LOOM_ORCH_OK_$LOOM_SESSION_ID".into(),
+                            enter: true,
+                        },
+                    )
+                    .unwrap();
+            }
             std::thread::sleep(Duration::from_millis(50));
             let read: SessionReadResult = client
                 .call(

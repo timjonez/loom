@@ -68,16 +68,26 @@ impl LinearClient {
 
         Ok(nodes
             .into_iter()
-            .map(|n| Ticket {
-                id: format!("linear:{}", n.id),
-                provider: TicketProvider::Linear,
-                external_id: Some(n.id),
-                external_key: n.identifier,
-                title: n.title,
-                description: n.description.unwrap_or_default(),
-                status: n.state.map(|s| s.name).unwrap_or_else(|| "Todo".into()),
-                url: n.url,
-                updated_at: now,
+            .map(|n| {
+                let project = n
+                    .identifier
+                    .split_once('-')
+                    .map(|(prefix, _)| prefix.to_string());
+                Ticket {
+                    id: format!("linear:{}", n.id),
+                    provider: TicketProvider::Linear,
+                    external_id: Some(n.id),
+                    external_key: n.identifier,
+                    title: n.title,
+                    description: n.description.unwrap_or_default(),
+                    status: n.state.map(|s| s.name).unwrap_or_else(|| "Todo".into()),
+                    project,
+                    priority: None,
+                    assignee: None,
+                    labels: Vec::new(),
+                    url: n.url,
+                    updated_at: now,
+                }
             })
             .collect())
     }

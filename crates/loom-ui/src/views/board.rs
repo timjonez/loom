@@ -2,7 +2,7 @@ use crate::app::{BoardFilter, LoomApp};
 use crate::theme::{Palette, status_color, status_soft_bg};
 use crate::views::chats;
 use crate::widgets::{
-    centered_column, empty_state_card, pill_badge, primary_button, secondary_button,
+    centered_column, empty_state_card, pill_badge, primary_button, search_bar, secondary_button,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{
@@ -118,13 +118,10 @@ fn filtered_units(app: &LoomApp) -> Vec<Unit> {
     app.units
         .iter()
         .filter(|u| app.board_show_archived || u.status == UnitStatus::Active)
-        .filter(|u| {
-            let ticket = app.ticket_for_unit(u);
-            match app.board_filter {
-                BoardFilter::All => true,
-                BoardFilter::OneOff => u.ticket_id.is_none(),
-                BoardFilter::Provider(pr) => ticket.is_some_and(|t| t.provider == pr),
-            }
+        .filter(|u| match app.board_filter {
+            BoardFilter::All => true,
+            BoardFilter::Ticketed => u.ticket_id.is_some(),
+            BoardFilter::OneOff => u.ticket_id.is_none(),
         })
         .filter(|u| match &app.board_host_filter {
             None => true,
@@ -152,18 +149,16 @@ fn filtered_units(app: &LoomApp) -> Vec<Unit> {
 fn render_filters(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         filter_chip(ui, &mut app.board_filter, BoardFilter::All, "All", p);
+        let tracker_chip_label = app
+            .active_tracker
+            .as_provider()
+            .map(|p| p.label())
+            .unwrap_or("Ticketed");
         filter_chip(
             ui,
             &mut app.board_filter,
-            BoardFilter::Provider(TicketProvider::Linear),
-            "Linear",
-            p,
-        );
-        filter_chip(
-            ui,
-            &mut app.board_filter,
-            BoardFilter::Provider(TicketProvider::Huly),
-            "Huly",
+            BoardFilter::Ticketed,
+            tracker_chip_label,
             p,
         );
         filter_chip(ui, &mut app.board_filter, BoardFilter::OneOff, "One-off", p);
@@ -192,11 +187,7 @@ fn render_filters(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         ui.checkbox(&mut app.board_show_archived, "Show archived");
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.board_search)
-                    .hint_text("Search units…")
-                    .desired_width(200.0),
-            );
+            search_bar(ui, &mut app.board_search, "Search units…", 230.0, p);
         });
     });
 }
