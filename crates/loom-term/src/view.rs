@@ -156,10 +156,24 @@ impl<'a> TerminalView<'a> {
         layout: &Response,
         state: &mut TerminalViewState,
     ) -> Self {
-        if !layout.has_focus() {
+        let has_focus = layout.has_focus();
+        let pointer_inside = layout.contains_pointer();
+        // Keys need focus, but the wheel scrolls whatever terminal the
+        // pointer is over, like any other scrollable area.
+        if !has_focus && !pointer_inside {
             return self;
         }
-        let pointer_inside = layout.contains_pointer();
+
+        if let Some(pos) = layout.hover_pos() {
+            let content = self.backend.last_content();
+            state.current_mouse_position_on_grid =
+                TerminalBackend::selection_point(
+                    pos.x - layout.rect.min.x,
+                    pos.y - layout.rect.min.y,
+                    &content.terminal_size,
+                    content.grid.display_offset(),
+                );
+        }
 
         let modifiers = layout.ctx.input(|i| i.modifiers);
         let events = layout.ctx.input(|i| i.events.clone());
@@ -171,24 +185,31 @@ impl<'a> TerminalView<'a> {
                 | egui::Event::Key { .. }
                 | egui::Event::Copy
                 | egui::Event::Paste(_) => {
-                    input_actions.push(process_keyboard_event(
-                        event,
-                        self.backend,
-                        &self.bindings_layout,
-                        modifiers,
-                    ))
+                    if has_focus {
+                        input_actions.push(process_keyboard_event(
+                            event,
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ))
+                    }
                 },
                 egui::Event::MouseWheel { .. }
                 | egui::Event::PointerButton { .. }
                 | egui::Event::PointerMoved(_)
                     if !pointer_inside => {},
-                egui::Event::MouseWheel { unit, delta, .. } => input_actions
-                    .push(process_mouse_wheel(
-                        state,
-                        self.font.font_type().size,
-                        unit,
-                        delta,
-                    )),
+                egui::Event::PointerButton { .. } if !has_focus => {},
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } => input_actions.push(process_mouse_wheel(
+                    state,
+                    self.font.font_type().size,
+                    unit,
+                    delta,
+                    modifiers,
+                )),
                 egui::Event::PointerButton {
                     button,
                     pressed,
@@ -478,24 +499,28 @@ fn process_mouse_wheel(
     font_size: f32,
     unit: MouseWheelUnit,
     delta: Vec2,
+    modifiers: Modifiers,
 ) -> InputAction {
-    match unit {
+    let lines = match unit {
         MouseWheelUnit::Line => {
-            let lines = delta.y.signum() * delta.y.abs().ceil();
-            InputAction::BackendCall(BackendCommand::Scroll(lines as i32))
+            (delta.y.signum() * delta.y.abs().ceil()) as i32
         },
         MouseWheelUnit::Point => {
             state.scroll_pixels -= delta.y;
             let lines = (state.scroll_pixels / font_size).trunc();
             state.scroll_pixels %= font_size;
-            if lines != 0.0 {
-                InputAction::BackendCall(BackendCommand::Scroll(-lines as i32))
-            } else {
-                InputAction::Ignore
-            }
+            -lines as i32
         },
-        MouseWheelUnit::Page => InputAction::Ignore,
+        MouseWheelUnit::Page => 0,
+    };
+    if lines == 0 {
+        return InputAction::Ignore;
     }
+    InputAction::BackendCall(BackendCommand::MouseWheel(
+        lines,
+        modifiers,
+        state.current_mouse_position_on_grid,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

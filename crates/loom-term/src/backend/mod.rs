@@ -25,6 +25,10 @@ pub type SelectionType = AlacrittySelectionType;
 pub enum BackendCommand {
     Write(Vec<u8>),
     Scroll(i32),
+    /// Mouse wheel turned by this many lines (positive is up) with the
+    /// pointer over this grid point. Goes to the program when it asked for
+    /// mouse or alternate-scroll input, and scrolls the scrollback otherwise.
+    MouseWheel(i32, Modifiers, Point),
     Resize(Size, Size),
     SelectStart(SelectionType, f32, f32),
     SelectUpdate(f32, f32),
@@ -253,6 +257,9 @@ impl TerminalBackend {
             BackendCommand::Scroll(delta) => {
                 self.scroll(&mut term, delta);
             },
+            BackendCommand::MouseWheel(delta, modifiers, point) => {
+                self.mouse_wheel(&mut term, delta, modifiers, point);
+            },
             BackendCommand::Resize(layout_size, font_size) => {
                 self.resize(&mut term, layout_size, font_size);
             },
@@ -380,7 +387,24 @@ impl TerminalBackend {
             mods += 16;
         }
 
-        match MouseMode::from(self.last_content().terminal_mode) {
+        self.mouse_report(
+            self.last_content().terminal_mode,
+            button,
+            mods,
+            point,
+            pressed,
+        );
+    }
+
+    fn mouse_report(
+        &self,
+        mode: TermMode,
+        button: MouseButton,
+        mods: u8,
+        point: Point,
+        pressed: bool,
+    ) {
+        match MouseMode::from(mode) {
             MouseMode::Sgr => {
                 self.sgr_mouse_report(point, button as u8 + mods, pressed)
             },
@@ -550,6 +574,48 @@ impl TerminalBackend {
             } else {
                 terminal.grid_mut().scroll_display(scroll);
             }
+        }
+    }
+
+    fn mouse_wheel(
+        &mut self,
+        terminal: &mut Term<EventProxy>,
+        delta: i32,
+        modifiers: Modifiers,
+        point: Point,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let mode = *terminal.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            // The program handles the wheel itself, so report each line as a
+            // button 64 (up) or 65 (down) press at the pointer's cell.
+            let button = if delta > 0 {
+                MouseButton::ScrollUp
+            } else {
+                MouseButton::ScrollDown
+            };
+            let mut mods = 0;
+            if modifiers.shift {
+                mods += 4;
+            }
+            if modifiers.alt {
+                mods += 8;
+            }
+            if modifiers.ctrl {
+                mods += 16;
+            }
+            let offset = terminal.grid().display_offset() as i32;
+            let point = Point::new(
+                Line((point.line.0 + offset).max(0)),
+                point.column,
+            );
+            for _ in 0..delta.unsigned_abs() {
+                self.mouse_report(mode, button.clone(), mods, point, true);
+            }
+        } else {
+            self.scroll(terminal, delta);
         }
     }
 
