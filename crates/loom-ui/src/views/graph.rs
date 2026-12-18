@@ -137,10 +137,8 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             continue;
         }
         let resp = ui.interact(rect, egui::Id::new(("graph_sat", &sess.id)), Sense::click());
-        if resp.double_clicked() {
+        if resp.clicked() {
             actions.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
-        } else if resp.clicked() {
-            actions.select = Some(GraphSelection::Session(sess.id.clone()));
         }
         resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
         let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
@@ -166,10 +164,8 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         if resp.drag_started() {
             app.graph_link_drag = Some(unit.id.clone());
         }
-        if resp.double_clicked() {
+        if resp.clicked() {
             actions.open_unit = Some((unit.id.clone(), None));
-        } else if resp.clicked() {
-            actions.select = Some(GraphSelection::Unit(unit.id.clone()));
         }
         resp.context_menu(|ui| unit_menu(ui, unit, &mut actions));
         let selected = app.graph_selection == GraphSelection::Unit(unit.id.clone());
