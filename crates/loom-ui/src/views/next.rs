@@ -96,7 +96,9 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
         .map(|u| app.unit_label(u))
         .unwrap_or_default();
 
-    egui::Frame::NONE
+    let mut btn_min_x = f32::MAX;
+    let mut btn_clicked = false;
+    let frame_resp = egui::Frame::NONE
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, border_col))
         .corner_radius(CornerRadius::same(10))
@@ -120,20 +122,46 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_running {
-                        if primary_button(ui, "Open", p).clicked() {
+                        let r = primary_button(ui, "Open", p);
+                        btn_min_x = btn_min_x.min(r.rect.min.x);
+                        if r.clicked() {
+                            btn_clicked = true;
                             app.open_unit(&sess.unit_id, Some(&sess.id));
                         }
                     } else {
                         let label = if is_failed { "Retry" } else { "Launch" };
-                        if primary_button(ui, label, p).clicked() {
+                        let r1 = primary_button(ui, label, p);
+                        btn_min_x = btn_min_x.min(r1.rect.min.x);
+                        if r1.clicked() {
+                            btn_clicked = true;
                             app.launch_session(&sess.id);
                             app.open_unit(&sess.unit_id, Some(&sess.id));
                         }
-                        if secondary_button(ui, "Open", p).clicked() {
+                        let r2 = secondary_button(ui, "Open", p);
+                        btn_min_x = btn_min_x.min(r2.rect.min.x);
+                        if r2.clicked() {
+                            btn_clicked = true;
                             app.open_unit(&sess.unit_id, Some(&sess.id));
                         }
                     }
                 });
             });
         });
+
+    let mut click_rect = frame_resp.response.rect;
+    if btn_min_x < f32::MAX {
+        click_rect.max.x = (btn_min_x - 8.0).max(click_rect.min.x);
+    }
+    if ui
+        .interact(
+            click_rect,
+            ui.id().with(("next_card_click", &sess.id)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+        && !btn_clicked
+    {
+        app.open_unit(&sess.unit_id, Some(&sess.id));
+    }
 }
