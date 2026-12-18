@@ -584,20 +584,20 @@ mod tests {
         let host = local_host();
         store.upsert_host(&host).unwrap();
         store
-            .upsert_unit(&Unit {
+            .upsert_workstream(&Workstream {
                 id: "u".into(),
                 title: "u".into(),
                 ticket_id: None,
                 default_host_id: "local".into(),
                 default_cwd: "/tmp".into(),
-                status: UnitStatus::Active,
+                status: WorkstreamStatus::Active,
                 created_at: 0,
                 updated_at: 0,
             })
             .unwrap();
         let sess = Session {
             id: "s-osc".into(),
-            unit_id: "u".into(),
+            workstream_id: "u".into(),
             host_id: "local".into(),
             title: "s-osc".into(),
             status: SessionStatus::Ready,

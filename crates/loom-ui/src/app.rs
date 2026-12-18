@@ -989,9 +989,30 @@ impl LoomApp {
     }
 
     pub fn delete_session(&mut self, sid: &str) {
-        if self.session(sid).is_some_and(|s| s.rex_session_id.is_some()) {
+        if self.session(sid).is_some_and(|s| {
+            s.status.is_running() || s.rex_session_id.is_some()
+        }) || self.manager.terminal(sid).is_some()
+        {
             self.stop_session(sid);
         }
+        let next_selection = self
+            .session(sid)
+            .map(|s| s.workstream_id.clone())
+            .and_then(|wid| {
+                if self.open_workstream_id.as_deref() != Some(wid.as_str())
+                    || self.selected_session_id.as_deref() != Some(sid)
+                {
+                    return None;
+                }
+                let list = self.workstream_sessions(&wid);
+                let idx = list.iter().position(|s| s.id == sid)?;
+                let rest: Vec<_> = list.into_iter().filter(|s| s.id != sid).collect();
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest[idx.min(rest.len() - 1)].id.clone())
+                }
+            });
         let _ = self.store.delete_session(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
@@ -1000,6 +1021,11 @@ impl LoomApp {
             self.graph_selection = GraphSelection::None;
         }
         self.reload();
+        if let Some(next_sid) = next_selection
+            && self.session(&next_sid).is_some()
+        {
+            self.select_session(&next_sid);
+        }
     }
 
     // ---- tracker ----
@@ -1825,5 +1851,185 @@ mod tests {
         app.attach_form.workstream_id = "workstream-1".into();
         assert_stable_width(&mut app, "Attach Ticket", 520.0, 1600.0);
         app.attach_form.open = false;
+    }
+
+    #[test]
+    fn workstream_session_list_close_button_and_selection_fallback() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().expect("workstream opened");
+
+        // Create three sessions, including one with a very long title to verify truncation
+        // does not push the close button out of the rail.
+        for title in [
+            "First session",
+            "Second session with an exceedingly long title that must truncate before the close button",
+            "Third session",
+        ] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let sessions = app.workstream_sessions(&wid);
+        assert_eq!(sessions.len(), 3);
+        let (s0, s1, s2) = (
+            sessions[0].id.clone(),
+            sessions[1].id.clone(),
+            sessions[2].id.clone(),
+        );
+        app.select_session(&s0);
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+
+        // Render the full unit modal for a couple frames to ensure no panics or layout errors.
+        let run_modal_frame = |app: &mut LoomApp, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let p = palette();
+                modals::render_modals(app, ctx, &p);
+            });
+        };
+        run_modal_frame(&mut app, 0.0);
+        run_modal_frame(&mut app, 0.016);
+
+        // Direct test of session card layout and hit targets:
+        // - close button stays inside the card and rail even with a very long title
+        // - clicking the card body returns Select(s1)
+        // - clicking the close button returns Close(s1) without changing selection
+        let list_ctx = egui::Context::default();
+        configure_theme(&list_ctx);
+        let list_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0));
+        let run_list = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(list_rect),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut act = None;
+            let mut rects = Vec::new();
+            let _ = list_ctx.run(input, |ctx| {
+                let p = palette();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for sess in &sessions {
+                                let (card_act, card_rect, close_rect) =
+                                    crate::views::chats::render_session_card(&app, ui, &p, sess);
+                                if card_act.is_some() {
+                                    act = card_act;
+                                }
+                                rects.push((card_rect, close_rect));
+                                ui.add_space(6.0);
+                            }
+                        });
+                    });
+            });
+            (act, rects)
+        };
+
+        // Settle layout and verify every session card has a visible close button inside its bounds.
+        let _ = run_list(Vec::new(), 0.0);
+        let (_, rects) = run_list(Vec::new(), 0.016);
+        assert_eq!(rects.len(), 3);
+        for (idx, (card_rect, close_rect)) in rects.iter().enumerate() {
+            assert!(
+                close_rect.width() >= 20.0 && close_rect.height() >= 20.0,
+                "card {idx}: close button too small: {close_rect:?}"
+            );
+            assert!(
+                card_rect.contains_rect(*close_rect),
+                "card {idx}: close button {close_rect:?} outside card {card_rect:?}"
+            );
+            assert!(
+                list_rect.contains_rect(*close_rect),
+                "card {idx}: close button {close_rect:?} clipped outside rail {list_rect:?}"
+            );
+        }
+
+        let (s1_card_rect, s1_close_rect) = rects[1];
+
+        // Click the left body of Card 2 -> should select s1.
+        let body_pos = egui::pos2(s1_card_rect.left() + 30.0, s1_card_rect.center().y);
+        let _ = run_list(vec![egui::Event::PointerMoved(body_pos)], 0.032);
+        let _ = run_list(
+            vec![egui::Event::PointerButton {
+                pos: body_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.048,
+        );
+        let (select_action, _) = run_list(
+            vec![egui::Event::PointerButton {
+                pos: body_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.064,
+        );
+        assert_eq!(
+            select_action,
+            Some(crate::views::chats::SessionListAction::Select(s1.clone())),
+            "expected Select({s1}), got {select_action:?}"
+        );
+
+        // Click the close button on Card 2 -> should request Close(s1).
+        let close_pos = s1_close_rect.center();
+        let _ = run_list(vec![egui::Event::PointerMoved(close_pos)], 0.080);
+        let _ = run_list(
+            vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.096,
+        );
+        let (close_action, _) = run_list(
+            vec![egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.112,
+        );
+        assert_eq!(
+            close_action,
+            Some(crate::views::chats::SessionListAction::Close(s1.clone())),
+            "expected Close({s1}) on long-titled card, got {close_action:?}"
+        );
+        // Clicking close did not change selected_session_id (still s0).
+        assert_eq!(app.selected_session_id.as_deref(), Some(s0.as_str()));
+
+        // Deleting a non-selected session keeps current selection.
+        app.delete_session(&s1);
+        assert_eq!(app.workstream_sessions(&wid).len(), 2);
+        assert_eq!(app.selected_session_id.as_deref(), Some(s0.as_str()));
+
+        // Deleting the selected session falls back to the remaining sibling.
+        app.delete_session(&s0);
+        assert_eq!(app.workstream_sessions(&wid).len(), 1);
+        assert_eq!(app.selected_session_id.as_deref(), Some(s2.as_str()));
+
+        // Deleting the last session clears selection.
+        app.delete_session(&s2);
+        assert!(app.workstream_sessions(&wid).is_empty());
+        assert!(app.selected_session_id.is_none());
     }
 }

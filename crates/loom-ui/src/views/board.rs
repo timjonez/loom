@@ -547,7 +547,7 @@ fn render_workstream_detail(
             });
         });
 
-    let mut clicked = None;
+    let mut session_action = None;
     let rail_width = (ui.available_width() * 0.28).clamp(220.0, 280.0);
     egui::SidePanel::left("workstream_sessions_rail")
         .exact_width(rail_width)
@@ -576,10 +576,14 @@ fn render_workstream_detail(
                 }
             });
             ui.add_space(8.0);
-            clicked = chats::render_session_list(app, ui, p, &sessions);
+            session_action = chats::render_session_list(app, ui, p, &sessions);
         });
-    if let Some(sid) = clicked {
-        app.select_session(&sid);
+    match session_action {
+        Some(chats::SessionListAction::Select(sid)) => app.select_session(&sid),
+        Some(chats::SessionListAction::Close(sid)) => {
+            app.pending_delete_session_id = Some(sid);
+        }
+        None => {}
     }
 
     let selected = app
