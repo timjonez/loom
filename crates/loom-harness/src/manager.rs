@@ -1,5 +1,6 @@
 use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
 use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
+use crate::program::ProgramState;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -41,6 +42,7 @@ pub struct LiveTerminal {
     attached: AtomicBool,
     rex: Option<RexLink>,
     pty: Mutex<Option<PtyChild>>,
+    program: Mutex<ProgramState>,
 }
 
 impl LiveTerminal {
@@ -52,6 +54,20 @@ impl LiveTerminal {
     /// Whether the session runs in Rex and survives Loom closing.
     pub fn is_persistent(&self) -> bool {
         self.rex.is_some()
+    }
+
+    /// The name of what the terminal is running (`opencode`, `cargo`, `zsh`),
+    /// without arguments, when known.
+    pub fn program(&self) -> Option<String> {
+        self.program.lock().expect("program lock").label()
+    }
+
+    /// Applies `f` to the program state; true when the label changed.
+    fn update_program(&self, f: impl FnOnce(&mut ProgramState)) -> bool {
+        let mut state = self.program.lock().expect("program lock");
+        let before = state.label();
+        f(&mut state);
+        state.label() != before
     }
 
     fn kill_pty(&self) {
@@ -323,6 +339,18 @@ impl SessionManager {
                         feeder.feed(&bytes);
                         continue;
                     }
+                    RexEvent::App(app) => {
+                        if live.update_program(|p| p.app = app) {
+                            bus.ctx.request_repaint();
+                        }
+                        continue;
+                    }
+                    RexEvent::Foreground(name) => {
+                        if live.update_program(|p| p.foreground = name) {
+                            bus.ctx.request_repaint();
+                        }
+                        continue;
+                    }
                     RexEvent::Status(s) => HarnessEvent::StatusChanged(s),
                     RexEvent::Exited(code) => HarnessEvent::Exited(code),
                     RexEvent::Closed(reason) => {
@@ -375,6 +403,7 @@ impl SessionManager {
         let bus = self.bus.clone();
         let out_sid = sid.to_string();
         let osc_io = lazy_io;
+        let osc_live = live.clone();
         let mut osc = Osc7501StreamParser::default();
         let on_output = move |bytes: &[u8]| {
             // Answer OSC 7501 queries before feeding the emulator so our reply
@@ -383,6 +412,16 @@ impl SessionManager {
                 match ev {
                     Osc7501Event::Status(s) => {
                         bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
+                    }
+                    Osc7501Event::App(app) => {
+                        if osc_live.update_program(|p| p.app = app) {
+                            bus.ctx.request_repaint();
+                        }
+                    }
+                    Osc7501Event::PromptStart => {
+                        if osc_live.update_program(|p| p.app = None) {
+                            bus.ctx.request_repaint();
+                        }
                     }
                     Osc7501Event::Query { bell_terminated } => {
                         osc_io.write(osc7501_query_response(bell_terminated).to_vec());
@@ -424,6 +463,7 @@ impl SessionManager {
                 attached: AtomicBool::new(true),
                 rex,
                 pty: Mutex::new(None),
+                program: Mutex::new(ProgramState::default()),
             }),
             feeder,
         )
@@ -658,5 +698,10 @@ mod tests {
 
         assert_eq!(exit_code, Some(0), "probe script failed; statuses={statuses:?}");
         assert_eq!(statuses, vec![SessionStatus::NeedsYou, SessionStatus::Idle]);
+        assert_eq!(
+            mgr.terminal(&sess.id).and_then(|t| t.program()).as_deref(),
+            Some("agy"),
+            "the PTY path tracks the harness's reported app"
+        );
     }
 }

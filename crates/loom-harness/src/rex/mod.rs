@@ -9,6 +9,7 @@ mod ws;
 
 use crate::command::ShellSpec;
 use crate::osc::status_for_state;
+use crate::program::command_name;
 use anyhow::{Context, Result};
 use control::Control;
 use data::Frame;
@@ -39,6 +40,10 @@ pub enum RexEvent {
     },
     Output(Vec<u8>),
     Status(SessionStatus),
+    /// The root program status record's `app`, `None` once it has none.
+    App(Option<String>),
+    /// The terminal's foreground process name, `None` when it has none.
+    Foreground(Option<String>),
     Exited(i32),
     Closed(String),
 }
@@ -144,10 +149,14 @@ pub async fn attach(
     )
     .await?;
 
-    if let Ok(status) = ctl.block_method(&sid, &bid, "program_status", json!({})).await
-        && let Some(s) = root_status(&status["records"])
-    {
-        let _ = events.send(RexEvent::Status(s));
+    if let Ok(status) = ctl.block_method(&sid, &bid, "program_status", json!({})).await {
+        if let Some(s) = root_status(&status["records"]) {
+            let _ = events.send(RexEvent::Status(s));
+        }
+        let _ = events.send(RexEvent::App(root_app(&status["records"])));
+    }
+    if let Ok(process) = ctl.block_method(&sid, &bid, "process", json!({})).await {
+        let _ = events.send(RexEvent::Foreground(foreground_name(&process["foreground"])));
     }
 
     let ticket = ctl
@@ -296,12 +305,31 @@ async fn repaint(ctl: &Weak<Control>, sid: &str, bid: &str) -> Option<String> {
     Some(content)
 }
 
-fn root_status(records: &Value) -> Option<SessionStatus> {
+fn root_record(records: &Value) -> Option<&Value> {
     records
         .as_array()?
         .iter()
         .find(|r| r["id"].as_str().unwrap_or("").is_empty())
-        .and_then(|r| status_for_state(r["state"].as_str()?))
+}
+
+fn root_status(records: &Value) -> Option<SessionStatus> {
+    root_record(records).and_then(|r| status_for_state(r["state"].as_str()?))
+}
+
+fn root_app(records: &Value) -> Option<String> {
+    record_app(root_record(records)?)
+}
+
+fn record_app(record: &Value) -> Option<String> {
+    record["app"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
+}
+
+/// The name of a `foreground` process description, without its arguments.
+fn foreground_name(fg: &Value) -> Option<String> {
+    fg["name"]
+        .as_str()
+        .or_else(|| fg["executable"].as_str())
+        .and_then(command_name)
 }
 
 /// The events on the control connection that concern block `bid`.
@@ -325,6 +353,18 @@ fn block_events(ev: &Value, bid: &str) -> Vec<RexEvent> {
                             if let Some(s) = fields["record"]["state"].as_str().and_then(status_for_state) {
                                 out.push(RexEvent::Status(s));
                             }
+                            out.push(RexEvent::App(record_app(&fields["record"])));
+                        }
+                        Some("program_status_removed") => {
+                            let root_removed = fields["ids"].as_array().is_none_or(|ids| {
+                                ids.iter().any(|id| id.as_str().unwrap_or("").is_empty())
+                            });
+                            if root_removed {
+                                out.push(RexEvent::App(None));
+                            }
+                        }
+                        Some("process_changed") => {
+                            out.push(RexEvent::Foreground(foreground_name(&fields["foreground"])));
                         }
                         Some("child_exited") => {
                             out.push(RexEvent::Exited(fields["exit_code"].as_i64().unwrap_or(1) as i32));
@@ -354,7 +394,7 @@ mod tests {
     #[test]
     fn maps_block_events() {
         let ev = block_event("b1", "program_status_changed", json!({"id": "", "record": {"state": "blocked", "kind": "permission"}}));
-        assert!(matches!(block_events(&ev, "b1")[..], [RexEvent::Status(SessionStatus::NeedsYou)]));
+        assert!(matches!(block_events(&ev, "b1")[..], [RexEvent::Status(SessionStatus::NeedsYou), RexEvent::App(None)]));
         assert!(block_events(&ev, "b2").is_empty());
 
         let child = block_event("b1", "program_status_changed", json!({"id": "sub", "record": {"state": "working"}}));
@@ -369,5 +409,28 @@ mod tests {
         let records = json!([{"id": "x", "state": "working"}, {"state": "idle", "app": "opencode"}]);
         assert_eq!(root_status(&records), Some(SessionStatus::Idle));
         assert_eq!(root_status(&json!([])), None);
+    }
+
+    #[test]
+    fn maps_program_and_foreground_events() {
+        let ev = block_event("b1", "program_status_changed", json!({"id": "", "record": {"state": "idle", "app": "opencode"}}));
+        assert!(matches!(&block_events(&ev, "b1")[..], [RexEvent::Status(SessionStatus::Idle), RexEvent::App(Some(a))] if a == "opencode"));
+
+        let removed = block_event("b1", "program_status_removed", json!({"ids": [""], "reason": "prompt"}));
+        assert!(matches!(block_events(&removed, "b1")[..], [RexEvent::App(None)]));
+        let child_removed = block_event("b1", "program_status_removed", json!({"ids": ["sub"]}));
+        assert!(block_events(&child_removed, "b1").is_empty());
+
+        let fg = block_event("b1", "process_changed", json!({"generation": 4, "foreground": {"name": "cargo", "pid": 12, "cwd": "/repo"}}));
+        assert!(matches!(&block_events(&fg, "b1")[..], [RexEvent::Foreground(Some(n))] if n == "cargo"));
+        let none = block_event("b1", "process_changed", json!({"generation": 5, "foreground": null}));
+        assert!(matches!(block_events(&none, "b1")[..], [RexEvent::Foreground(None)]));
+    }
+
+    #[test]
+    fn reads_root_app_record() {
+        let records = json!([{"id": "x", "state": "working", "app": "cargo"}, {"state": "idle", "app": "claude-code"}]);
+        assert_eq!(root_app(&records).as_deref(), Some("claude-code"));
+        assert_eq!(root_app(&json!([{"state": "idle"}])), None);
     }
 }

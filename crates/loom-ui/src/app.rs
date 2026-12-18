@@ -419,6 +419,15 @@ impl LoomApp {
         self.hosts.iter().find(|h| h.id == id)
     }
 
+    /// What a running session's terminal is running (`opencode`, `cargo`),
+    /// without arguments. `None` when it isn't running or isn't known yet.
+    pub fn session_program(&self, session: &Session) -> Option<String> {
+        if !session.status.is_running() {
+            return None;
+        }
+        self.manager.terminal(&session.id)?.program()
+    }
+
     pub fn host_label(&self, id: &str) -> String {
         self.host(id)
             .map(|h| h.name.clone())
