@@ -19,12 +19,32 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_delete_confirm_modal(app, ctx, p);
 }
 
-fn modal(title: &str, width: f32) -> egui::Window<'_> {
+fn modal_width(ctx: &egui::Context, preferred: f32) -> f32 {
+    let max_viewport = (ctx.screen_rect().width() - 48.0).max(240.0);
+    preferred.min(max_viewport)
+}
+
+fn show_modal(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let w = modal_width(ctx, width);
     egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(width)
+        .default_width(w)
+        .min_width(w)
+        .max_width(w)
+        .open(open)
+        .show(ctx, |ui| {
+            ui.set_width(w);
+            ui.set_max_width(w);
+            add_contents(ui);
+        });
 }
 
 /// Right-aligned action buttons on a single row. A bare right-to-left layout
@@ -39,7 +59,13 @@ fn field_label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(RichText::new(text).color(p.text_secondary));
 }
 
-fn host_combo(ui: &mut egui::Ui, id: &str, hosts: &[Host], selected: &str) -> Option<String> {
+fn host_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    hosts: &[Host],
+    selected: &str,
+    width: f32,
+) -> Option<String> {
     let label = hosts
         .iter()
         .find(|h| h.id == selected)
@@ -48,7 +74,7 @@ fn host_combo(ui: &mut egui::Ui, id: &str, hosts: &[Host], selected: &str) -> Op
     let mut changed = None;
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
-        .width(300.0)
+        .width(width)
         .show_ui(ui, |ui| {
             for h in hosts {
                 if ui.selectable_label(h.id == selected, host_display(h)).clicked() {
@@ -81,117 +107,124 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let mut open_existing: Option<String> = None;
     let hosts = app.hosts.clone();
 
-    modal("New Unit of Work", 520.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            field_label(ui, "Ticket", p);
-            ui.horizontal(|ui| {
-                let one_off = app.new_unit.ticket_id.is_none();
-                if ui.selectable_label(one_off, "One-off (no ticket)").clicked() {
-                    app.new_unit.ticket_id = None;
+    show_modal(ctx, "New Unit of Work", 520.0, &mut open, |ui| {
+        field_label(ui, "Ticket", p);
+        ui.horizontal(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let one_off = app.new_unit.ticket_id.is_none();
+            if ui.selectable_label(one_off, "One-off (no ticket)").clicked() {
+                app.new_unit.ticket_id = None;
+            }
+            if let Some(t) = app.new_unit.ticket_id.as_deref().and_then(|t| app.ticket(t)) {
+                pill_badge(ui, &format!("{} · {}", t.external_key, t.title), p.accent, p.accent_soft);
+            }
+        });
+        let search_w = ui.available_width();
+        search_bar(
+            ui,
+            &mut app.new_unit.ticket_query,
+            "Search tickets…",
+            search_w,
+            p,
+        );
+        let q = app.new_unit.ticket_query.trim().to_lowercase();
+        let mut pick: Option<Ticket> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("new_unit_tickets")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if app.tickets.is_empty() {
+                    ui.label(
+                        RichText::new("No synced tickets. Configure trackers in the Tracker tab.")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
                 }
-                if let Some(t) = app.new_unit.ticket_id.as_deref().and_then(|t| app.ticket(t)) {
-                    pill_badge(ui, &format!("{} · {}", t.external_key, t.title), p.accent, p.accent_soft);
-                }
-            });
-            let search_w = ui.available_width();
-            search_bar(
-                ui,
-                &mut app.new_unit.ticket_query,
-                "Search tickets…",
-                search_w,
-                p,
-            );
-            let q = app.new_unit.ticket_query.trim().to_lowercase();
-            let mut pick: Option<Ticket> = None;
-            egui::ScrollArea::vertical()
-                .id_salt("new_unit_tickets")
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    if app.tickets.is_empty() {
-                        ui.label(
-                            RichText::new("No synced tickets. Configure trackers in the Tracker tab.")
-                                .size(12.0)
-                                .color(p.text_muted),
-                        );
-                    }
-                    for t in app.tickets.iter().filter(|t| matches_ticket(t, &q)).take(50) {
-                        ui.horizontal(|ui| {
-                            provider_badge(ui, Some(t), p);
-                            let existing = app.unit_for_ticket(&t.id).map(|u| u.id.clone());
-                            let selected = app.new_unit.ticket_id.as_deref() == Some(t.id.as_str());
-                            let label = format!("{} · {}", t.external_key, t.title);
-                            match existing {
-                                Some(uid) => {
-                                    ui.label(RichText::new(label).color(p.text_muted));
-                                    if ui.small_button("Open existing unit").clicked() {
-                                        open_existing = Some(uid);
-                                    }
+                for t in app.tickets.iter().filter(|t| matches_ticket(t, &q)).take(50) {
+                    ui.horizontal(|ui| {
+                        provider_badge(ui, Some(t), p);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let existing = app.unit_for_ticket(&t.id).map(|u| u.id.clone());
+                        let selected = app.new_unit.ticket_id.as_deref() == Some(t.id.as_str());
+                        let label = format!("{} · {}", t.external_key, t.title);
+                        match existing {
+                            Some(uid) => {
+                                if ui.small_button("Open existing unit").clicked() {
+                                    open_existing = Some(uid);
                                 }
-                                None => {
-                                    if ui.selectable_label(selected, label).clicked() {
-                                        pick = Some(t.clone());
-                                    }
+                                ui.add(
+                                    egui::Label::new(RichText::new(label).color(p.text_muted))
+                                        .truncate(),
+                                );
+                            }
+                            None => {
+                                if ui.selectable_label(selected, label).clicked() {
+                                    pick = Some(t.clone());
                                 }
                             }
-                        });
-                    }
-                });
-            if let Some(t) = pick {
-                let prev_title = app
-                    .new_unit
-                    .ticket_id
-                    .as_deref()
-                    .and_then(|id| app.ticket(id))
-                    .map(|t| t.title.clone());
-                if app.new_unit.title.trim().is_empty() || prev_title.as_deref() == Some(app.new_unit.title.as_str()) {
-                    app.new_unit.title = t.title.clone();
-                }
-                app.new_unit.ticket_id = Some(t.id);
-            }
-
-            ui.add_space(8.0);
-            egui::Grid::new("new_unit_grid")
-                .num_columns(2)
-                .spacing([14.0, 10.0])
-                .show(ui, |ui| {
-                    field_label(ui, "Title", p);
-                    text_input(
-                        ui,
-                        &mut app.new_unit.title,
-                        "e.g. Fix flaky tests",
-                        300.0,
-                        false,
-                        p,
-                    );
-                    ui.end_row();
-
-                    field_label(ui, "Default host", p);
-                    if let Some(h) = host_combo(ui, "new_unit_host", &hosts, &app.new_unit.host_id) {
-                        if let Some(root) = app.default_cwd_for_host(&h) {
-                            app.new_unit.cwd = root;
                         }
-                        app.new_unit.host_id = h;
-                    }
-                    ui.end_row();
-
-                    field_label(ui, "Default directory", p);
-                    text_input(ui, &mut app.new_unit.cwd, "/path/to/repo", 300.0, false, p);
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            button_row(ui, |ui| {
-                if primary_button(ui, "Create Unit", p).clicked() {
-                    create = true;
-                }
-                if secondary_button(ui, "Cancel", p).clicked() {
-                    app.new_unit.open = false;
+                    });
                 }
             });
+        if let Some(t) = pick {
+            let prev_title = app
+                .new_unit
+                .ticket_id
+                .as_deref()
+                .and_then(|id| app.ticket(id))
+                .map(|t| t.title.clone());
+            if app.new_unit.title.trim().is_empty() || prev_title.as_deref() == Some(app.new_unit.title.as_str()) {
+                app.new_unit.title = t.title.clone();
+            }
+            app.new_unit.ticket_id = Some(t.id);
+        }
+
+        ui.add_space(8.0);
+        let field_w = (ui.available_width() - 130.0).clamp(140.0, 300.0);
+        egui::Grid::new("new_unit_grid")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                field_label(ui, "Title", p);
+                text_input(
+                    ui,
+                    &mut app.new_unit.title,
+                    "e.g. Fix flaky tests",
+                    field_w,
+                    false,
+                    p,
+                );
+                ui.end_row();
+
+                field_label(ui, "Default host", p);
+                if let Some(h) =
+                    host_combo(ui, "new_unit_host", &hosts, &app.new_unit.host_id, field_w)
+                {
+                    if let Some(root) = app.default_cwd_for_host(&h) {
+                        app.new_unit.cwd = root;
+                    }
+                    app.new_unit.host_id = h;
+                }
+                ui.end_row();
+
+                field_label(ui, "Default directory", p);
+                text_input(ui, &mut app.new_unit.cwd, "/path/to/repo", field_w, false, p);
+                ui.end_row();
+            });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        button_row(ui, |ui| {
+            if primary_button(ui, "Create Unit", p).clicked() {
+                create = true;
+            }
+            if secondary_button(ui, "Cancel", p).clicked() {
+                app.new_unit.open = false;
+            }
         });
+    });
 
     if !open {
         app.new_unit.open = false;
@@ -217,11 +250,10 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     let mut create = false;
     let mut new_host: Option<String> = None;
 
-    modal("Add Session", 460.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
+    show_modal(ctx, "Add Session", 460.0, &mut open, |ui| {
             ui.label(RichText::new(app.unit_label(&unit)).size(12.5).color(p.text_muted));
             ui.add_space(6.0);
+            let field_w = (ui.available_width() - 100.0).clamp(140.0, 300.0);
             let form = &mut app.add_session;
             egui::Grid::new("add_sess_grid")
                 .num_columns(2)
@@ -232,18 +264,18 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                         ui,
                         &mut form.title,
                         "e.g. Shell, Tests, Agent",
-                        300.0,
+                        field_w,
                         false,
                         p,
                     );
                     ui.end_row();
 
                     field_label(ui, "Host", p);
-                    new_host = host_combo(ui, "add_sess_host", &hosts, &form.host_id);
+                    new_host = host_combo(ui, "add_sess_host", &hosts, &form.host_id, field_w);
                     ui.end_row();
 
                     field_label(ui, "Directory", p);
-                    text_input(ui, &mut form.cwd, "/path/to/repo", 300.0, false, p);
+                    text_input(ui, &mut form.cwd, "/path/to/repo", field_w, false, p);
                     ui.end_row();
                 });
             ui.add_space(6.0);
@@ -293,9 +325,7 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let mut open = true;
     let mut save = false;
 
-    modal("Link Units", 440.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
+    show_modal(ctx, "Link Units", 440.0, &mut open, |ui| {
             ui.label(RichText::new(app.unit_label(&unit)).strong().color(p.text));
             ui.add_space(6.0);
             let form = &mut app.link_form;
@@ -311,9 +341,10 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                 .and_then(|t| candidates.iter().find(|(id, _)| id == t))
                 .map(|(_, l)| l.clone())
                 .unwrap_or_else(|| "Select a unit…".into());
+            let combo_w = ui.available_width().min(380.0);
             egui::ComboBox::from_id_salt("link_target")
                 .selected_text(selected)
-                .width(380.0)
+                .width(combo_w)
                 .show_ui(ui, |ui| {
                     for (id, label) in &candidates {
                         ui.selectable_value(&mut form.target_id, Some(id.clone()), label);
@@ -359,47 +390,47 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
     let mut open = true;
     let mut pick: Option<String> = None;
 
-    modal("Attach Ticket", 480.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            let search_w = ui.available_width();
-            search_bar(
-                ui,
-                &mut app.attach_form.query,
-                "Search tickets…",
-                search_w,
-                p,
-            );
-            ui.add_space(6.0);
-            let q = app.attach_form.query.trim().to_lowercase();
-            let available: Vec<&Ticket> = app
-                .tickets
-                .iter()
-                .filter(|t| app.unit_for_ticket(&t.id).is_none())
-                .filter(|t| matches_ticket(t, &q))
-                .take(50)
-                .collect();
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                if available.is_empty() {
-                    ui.label(
-                        RichText::new("No unattached tickets match. Tickets already in a unit are hidden.")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                }
-                for t in available {
-                    ui.horizontal(|ui| {
-                        provider_badge(ui, Some(t), p);
-                        if ui
-                            .selectable_label(false, format!("{} · {}", t.external_key, t.title))
-                            .clicked()
-                        {
-                            pick = Some(t.id.clone());
-                        }
-                    });
-                }
-            });
+    show_modal(ctx, "Attach Ticket", 480.0, &mut open, |ui| {
+        let search_w = ui.available_width();
+        search_bar(
+            ui,
+            &mut app.attach_form.query,
+            "Search tickets…",
+            search_w,
+            p,
+        );
+        ui.add_space(6.0);
+        let q = app.attach_form.query.trim().to_lowercase();
+        let available: Vec<&Ticket> = app
+            .tickets
+            .iter()
+            .filter(|t| app.unit_for_ticket(&t.id).is_none())
+            .filter(|t| matches_ticket(t, &q))
+            .take(50)
+            .collect();
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if available.is_empty() {
+                ui.label(
+                    RichText::new("No unattached tickets match. Tickets already in a unit are hidden.")
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+            }
+            for t in available {
+                ui.horizontal(|ui| {
+                    provider_badge(ui, Some(t), p);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    if ui
+                        .selectable_label(false, format!("{} · {}", t.external_key, t.title))
+                        .clicked()
+                    {
+                        pick = Some(t.id.clone());
+                    }
+                });
+            }
         });
+    });
 
     if !open {
         app.attach_form.open = false;
@@ -426,9 +457,7 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let mut open = true;
     let mut confirm = false;
 
-    modal("Archive Unit", 520.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
+    show_modal(ctx, "Archive Unit", 520.0, &mut open, |ui| {
             ui.label(RichText::new(&label).strong().color(p.text));
             ui.label(
                 RichText::new("Running sessions will be stopped. Archived units leave the board and graph but can be restored.")
@@ -557,9 +586,7 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
     let worktree = sess.as_ref().and_then(|s| s.worktree_path.clone());
 
     let mut open = true;
-    modal("Delete Session?", 380.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
+    show_modal(ctx, "Delete Session?", 380.0, &mut open, |ui| {
             ui.label(
                 RichText::new(format!(
                     "Delete \"{title}\"? Its terminal is closed and this cannot be undone."
