@@ -1,0 +1,626 @@
+//! Local Unix-domain-socket control server for session orchestration.
+//!
+//! Exposes a newline-delimited JSON RPC interface over `$LOOM_CONTROL_SOCK`
+//! (defaulting to `$XDG_RUNTIME_DIR/loom/control.sock`) backed directly by
+//! [`SqliteStore`] and [`SessionManager`].
+
+use crate::manager::SessionManager;
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use loom_core::control::{
+    ControlRequest, ControlResponse, SessionCreateParams, SessionIdParams, SessionLaunchParams,
+    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionView,
+    SessionWaitEntry, SessionWaitParams, SessionWaitResult, UnitCreateParams, UnitDetail,
+    UnitGetParams, UnitListParams, UnitView, WhoamiParams, WhoamiResult, default_wait_statuses,
+};
+use loom_core::hosts::local_host;
+use loom_core::models::{Host, Session, SessionStatus, Unit, UnitStatus};
+use loom_core::worktree::create_session_worktree;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+const DEFAULT_READ_LINES: usize = 100;
+const MAX_READ_LINES: usize = 5000;
+
+/// Guard for a running [`ControlServer`]. Dropping it stops accepting new
+/// connections, clears the socket path on [`SessionManager`], and removes the
+/// socket file.
+pub struct ControlServerHandle {
+    path: PathBuf,
+    manager: Arc<SessionManager>,
+    task: JoinHandle<()>,
+}
+
+impl ControlServerHandle {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ControlServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+        if self.manager.control_socket().as_deref() == Some(self.path.as_path()) {
+            self.manager.set_control_socket(None);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone)]
+struct ServerState {
+    path: PathBuf,
+    manager: Arc<SessionManager>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Starts the Loom control server on `path` inside the current Tokio runtime.
+pub fn start_control_server(
+    path: PathBuf,
+    manager: Arc<SessionManager>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) -> Result<ControlServerHandle> {
+    prepare_socket_path(&path)?;
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("bind control socket {}", path.display()))?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    manager.set_control_socket(Some(path.clone()));
+
+    let state = ServerState {
+        path: path.clone(),
+        manager: manager.clone(),
+        on_change,
+    };
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_connection(stream, st).await {
+                            tracing::debug!("control client closed: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("control socket accept error: {e:#}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
+
+    Ok(ControlServerHandle {
+        path,
+        manager,
+        task,
+    })
+}
+
+fn prepare_socket_path(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create control socket dir {}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            bail!(
+                "another Loom control server is already listening on {}",
+                path.display()
+            );
+        }
+        std::fs::remove_file(path)
+            .with_context(|| format!("remove stale socket {}", path.display()))?;
+    }
+    Ok(())
+}
+
+async fn handle_connection(stream: UnixStream, state: ServerState) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
+            Ok(req) => match dispatch(&state, &req.method, req.params).await {
+                Ok(val) => ControlResponse::ok(req.id, val),
+                Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
+            },
+            Err(e) => ControlResponse::err(0, format!("invalid request JSON: {e}")),
+        };
+        let mut out = serde_json::to_string(&resp)?;
+        out.push('\n');
+        write_half.write_all(out.as_bytes()).await?;
+        write_half.flush().await?;
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T> {
+    let val = if params.is_null() {
+        Value::Object(Default::default())
+    } else {
+        params
+    };
+    serde_json::from_value(val).context("invalid method params")
+}
+
+async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "ping" => Ok(json!({"ok": true})),
+        "whoami" => {
+            let p: WhoamiParams = parse_params(params)?;
+            let res = handle_whoami(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "host.list" => {
+            let hosts = state.manager.store().list_hosts()?;
+            Ok(serde_json::to_value(hosts)?)
+        }
+        "unit.list" => {
+            let p: UnitListParams = parse_params(params)?;
+            let res = handle_unit_list(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "unit.get" => {
+            let p: UnitGetParams = parse_params(params)?;
+            let res = handle_unit_get(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "unit.create" => {
+            let p: UnitCreateParams = parse_params(params)?;
+            let res = handle_unit_create(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.list" => {
+            let p: SessionListParams = parse_params(params)?;
+            let res = handle_session_list(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.get" => {
+            let p: SessionIdParams = parse_params(params)?;
+            let sess = require_session(state, &p.session_id)?;
+            Ok(serde_json::to_value(session_view(state, &sess))?)
+        }
+        "session.create" => {
+            let p: SessionCreateParams = parse_params(params)?;
+            let res = handle_session_create(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.launch" => {
+            let p: SessionLaunchParams = parse_params(params)?;
+            let res = handle_session_launch(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.stop" => {
+            let p: SessionIdParams = parse_params(params)?;
+            let res = handle_session_stop(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.delete" => {
+            let p: SessionIdParams = parse_params(params)?;
+            let res = handle_session_delete(state, p).await?;
+            Ok(res)
+        }
+        "session.read" => {
+            let p: SessionReadParams = parse_params(params)?;
+            let res = handle_session_read(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.send" => {
+            let p: SessionSendParams = parse_params(params)?;
+            let res = handle_session_send(state, p)?;
+            Ok(res)
+        }
+        "session.wait" => {
+            let p: SessionWaitParams = parse_params(params)?;
+            let res = handle_session_wait(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        other => bail!("unknown method: {other}"),
+    }
+}
+
+fn session_view(state: &ServerState, s: &Session) -> SessionView {
+    let live = state.manager.terminal(&s.id);
+    SessionView {
+        id: s.id.clone(),
+        unit_id: s.unit_id.clone(),
+        host_id: s.host_id.clone(),
+        title: s.title.clone(),
+        status: s.status,
+        cwd: s.cwd.clone(),
+        worktree_path: s.worktree_path.clone(),
+        attached: live.as_ref().is_some_and(|t| t.is_attached()),
+        persistent: live.as_ref().is_some_and(|t| t.is_persistent()),
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+    }
+}
+
+fn unit_view(state: &ServerState, u: &Unit) -> Result<UnitView> {
+    let count = state.manager.store().list_sessions(Some(&u.id))?.len();
+    Ok(UnitView {
+        id: u.id.clone(),
+        title: u.title.clone(),
+        ticket_id: u.ticket_id.clone(),
+        default_host_id: u.default_host_id.clone(),
+        default_cwd: u.default_cwd.clone(),
+        status: u.status,
+        session_count: count,
+        created_at: u.created_at,
+        updated_at: u.updated_at,
+    })
+}
+
+fn require_unit(state: &ServerState, unit_id: &str) -> Result<Unit> {
+    state
+        .manager
+        .store()
+        .get_unit(unit_id)?
+        .with_context(|| format!("unit not found: {unit_id}"))
+}
+
+fn require_session(state: &ServerState, session_id: &str) -> Result<Session> {
+    state
+        .manager
+        .store()
+        .get_session(session_id)?
+        .with_context(|| format!("session not found: {session_id}"))
+}
+
+fn resolve_host(state: &ServerState, host_id: &str) -> Result<Host> {
+    let hosts = state.manager.store().list_hosts()?;
+    hosts
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .or_else(|| (host_id == "local").then(local_host))
+        .with_context(|| format!("host not found: {host_id}"))
+}
+
+fn handle_whoami(state: &ServerState, p: WhoamiParams) -> Result<WhoamiResult> {
+    let (session, unit) = match p.session_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(sid) => {
+            if let Some(s) = state.manager.store().get_session(sid)? {
+                let u = state
+                    .manager
+                    .store()
+                    .get_unit(&s.unit_id)?
+                    .map(|u| unit_view(state, &u))
+                    .transpose()?;
+                (Some(session_view(state, &s)), u)
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    Ok(WhoamiResult {
+        socket: state.path.to_string_lossy().into_owned(),
+        session,
+        unit,
+    })
+}
+
+fn handle_unit_list(state: &ServerState, p: UnitListParams) -> Result<Vec<UnitView>> {
+    let units = state.manager.store().list_units(p.include_archived)?;
+    units.iter().map(|u| unit_view(state, u)).collect()
+}
+
+fn handle_unit_get(state: &ServerState, p: UnitGetParams) -> Result<UnitDetail> {
+    let u = require_unit(state, &p.unit_id)?;
+    let sessions = state
+        .manager
+        .store()
+        .list_sessions(Some(&u.id))?
+        .iter()
+        .map(|s| session_view(state, s))
+        .collect();
+    Ok(UnitDetail {
+        unit: unit_view(state, &u)?,
+        sessions,
+    })
+}
+
+fn handle_unit_create(state: &ServerState, p: UnitCreateParams) -> Result<UnitView> {
+    let title = p.title.trim().to_string();
+    if title.is_empty() {
+        bail!("unit title cannot be empty");
+    }
+    let cwd = p.cwd.trim().to_string();
+    if cwd.is_empty() {
+        bail!("unit cwd cannot be empty");
+    }
+    let host_id = p.host_id.unwrap_or_else(|| "local".into());
+    let _host = resolve_host(state, &host_id)?;
+
+    let now = Utc::now().timestamp();
+    let unit = Unit {
+        id: format!("u-{}", uuid::Uuid::new_v4()),
+        title,
+        ticket_id: None,
+        default_host_id: host_id,
+        default_cwd: cwd,
+        status: UnitStatus::Active,
+        created_at: now,
+        updated_at: now,
+    };
+    state.manager.store().upsert_unit(&unit)?;
+    (state.on_change)();
+    unit_view(state, &unit)
+}
+
+fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<SessionView>> {
+    let store = state.manager.store();
+    let active_units: Option<HashSet<String>> = if p.unit_id.is_none() && !p.include_archived {
+        Some(
+            store
+                .list_units(false)?
+                .into_iter()
+                .map(|u| u.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let sessions = store.list_sessions(p.unit_id.as_deref())?;
+    Ok(sessions
+        .into_iter()
+        .filter(|s| {
+            active_units
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&s.unit_id))
+        })
+        .filter(|s| p.status.is_none_or(|want| s.status == want))
+        .map(|s| session_view(state, &s))
+        .collect())
+}
+
+async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> Result<SessionView> {
+    let unit = require_unit(state, &p.unit_id)?;
+    let host_id = p
+        .host_id
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| unit.default_host_id.clone());
+    let host = resolve_host(state, &host_id)?;
+    let cwd = p
+        .cwd
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| unit.default_cwd.clone());
+    if cwd.is_empty() {
+        bail!("session cwd cannot be empty");
+    }
+
+    let existing_count = state.manager.store().list_sessions(Some(&unit.id))?.len();
+    let title = p
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("Session {}", existing_count + 1));
+
+    let sid = format!("s-{}", uuid::Uuid::new_v4());
+    let worktree_path = if p.use_worktree {
+        let host_c = host.clone();
+        let cwd_c = cwd.clone();
+        let unit_c = unit.clone();
+        let sid_c = sid.clone();
+        let wt = tokio::task::spawn_blocking(move || {
+            create_session_worktree(&host_c, &cwd_c, &unit_c, &sid_c)
+        })
+        .await
+        .context("worktree task panicked")??;
+        Some(wt.path)
+    } else {
+        None
+    };
+
+    let now = Utc::now().timestamp();
+    let sess = Session {
+        id: sid.clone(),
+        unit_id: unit.id.clone(),
+        host_id: host.id.clone(),
+        title,
+        status: SessionStatus::Ready,
+        rex_session_id: None,
+        rex_block_id: None,
+        cwd,
+        worktree_path,
+        created_at: now,
+        updated_at: now,
+    };
+    state.manager.store().upsert_session(&sess)?;
+    let _ = state.manager.store().upsert_unit(&Unit {
+        updated_at: now,
+        ..unit
+    });
+
+    if p.launch {
+        state
+            .manager
+            .launch_with_command(&sess, &host, p.command)
+            .await?;
+    }
+    (state.on_change)();
+    let fresh = require_session(state, &sid)?;
+    Ok(session_view(state, &fresh))
+}
+
+async fn handle_session_launch(state: &ServerState, p: SessionLaunchParams) -> Result<SessionView> {
+    let sess = require_session(state, &p.session_id)?;
+    let host = resolve_host(state, &sess.host_id)?;
+    state
+        .manager
+        .launch_with_command(&sess, &host, p.command)
+        .await?;
+    (state.on_change)();
+    let fresh = require_session(state, &p.session_id)?;
+    Ok(session_view(state, &fresh))
+}
+
+async fn handle_session_stop(state: &ServerState, p: SessionIdParams) -> Result<SessionView> {
+    let sess = require_session(state, &p.session_id)?;
+    let host = resolve_host(state, &sess.host_id)?;
+    state.manager.stop(&sess, &host).await;
+    (state.on_change)();
+    let fresh = require_session(state, &p.session_id)?;
+    Ok(session_view(state, &fresh))
+}
+
+async fn handle_session_delete(state: &ServerState, p: SessionIdParams) -> Result<Value> {
+    let sess = require_session(state, &p.session_id)?;
+    if sess.status.is_running() || state.manager.terminal(&sess.id).is_some() {
+        let host = resolve_host(state, &sess.host_id)?;
+        state.manager.stop(&sess, &host).await;
+    }
+    state.manager.store().delete_session(&sess.id)?;
+    (state.on_change)();
+    Ok(json!({"deleted": true, "session_id": sess.id}))
+}
+
+fn handle_session_read(state: &ServerState, p: SessionReadParams) -> Result<SessionReadResult> {
+    let sess = require_session(state, &p.session_id)?;
+    let lines = p.lines.unwrap_or(DEFAULT_READ_LINES).clamp(1, MAX_READ_LINES);
+    let live = state.manager.terminal(&sess.id);
+    let attached = live.as_ref().is_some_and(|t| t.is_attached());
+    let text = state.manager.read_tail(&sess.id, lines).unwrap_or_default();
+    Ok(SessionReadResult {
+        session_id: sess.id,
+        status: sess.status,
+        attached,
+        text,
+    })
+}
+
+fn handle_session_send(state: &ServerState, p: SessionSendParams) -> Result<Value> {
+    let _sess = require_session(state, &p.session_id)?;
+    let mut bytes = p.data.into_bytes();
+    if p.enter {
+        bytes.push(b'\r');
+    }
+    let len = bytes.len();
+    state.manager.write_input(&p.session_id, bytes)?;
+    Ok(json!({"sent": true, "bytes": len}))
+}
+
+async fn handle_session_wait(state: &ServerState, p: SessionWaitParams) -> Result<SessionWaitResult> {
+    if p.session_ids.is_empty() {
+        bail!("session_ids must not be empty");
+    }
+    let target_statuses: Vec<SessionStatus> = if p.statuses.is_empty() {
+        default_wait_statuses()
+    } else {
+        p.statuses
+    };
+    let id_set: HashSet<String> = p.session_ids.iter().cloned().collect();
+
+    // Subscribe BEFORE checking current statuses so we never miss a transition.
+    let mut rx = state.manager.subscribe_events();
+    let deadline = p
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+    loop {
+        let mut sessions = Vec::with_capacity(p.session_ids.len());
+        for sid in &p.session_ids {
+            sessions.push(require_session(state, sid)?);
+        }
+
+        let matched: Vec<&Session> = sessions
+            .iter()
+            .filter(|s| target_statuses.contains(&s.status))
+            .collect();
+        let done = if p.any {
+            !matched.is_empty()
+        } else {
+            matched.len() == sessions.len()
+        };
+
+        if done {
+            let entries = if p.any {
+                matched
+                    .into_iter()
+                    .map(|s| wait_entry(state, s, p.include_lines))
+                    .collect()
+            } else {
+                sessions
+                    .iter()
+                    .map(|s| wait_entry(state, s, p.include_lines))
+                    .collect()
+            };
+            return Ok(SessionWaitResult {
+                timed_out: false,
+                sessions: entries,
+            });
+        }
+
+        let recv_fut = async {
+            loop {
+                match rx.recv().await {
+                    Ok((sid, _ev)) if id_set.contains(&sid) => return true,
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => return true,
+                    Err(RecvError::Closed) => return false,
+                }
+            }
+        };
+
+        let woke = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, recv_fut).await {
+                Ok(w) => w,
+                Err(_) => {
+                    let entries = sessions
+                        .iter()
+                        .map(|s| wait_entry(state, s, p.include_lines))
+                        .collect();
+                    return Ok(SessionWaitResult {
+                        timed_out: true,
+                        sessions: entries,
+                    });
+                }
+            },
+            None => recv_fut.await,
+        };
+
+        if !woke {
+            let entries = sessions
+                .iter()
+                .map(|s| wait_entry(state, s, p.include_lines))
+                .collect();
+            return Ok(SessionWaitResult {
+                timed_out: true,
+                sessions: entries,
+            });
+        }
+    }
+}
+
+fn wait_entry(state: &ServerState, s: &Session, include_lines: Option<usize>) -> SessionWaitEntry {
+    let text = include_lines.map(|n| {
+        let clamped = n.clamp(1, MAX_READ_LINES);
+        state.manager.read_tail(&s.id, clamped).unwrap_or_default()
+    });
+    SessionWaitEntry {
+        session: session_view(state, s),
+        text,
+    }
+}

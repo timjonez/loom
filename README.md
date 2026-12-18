@@ -17,6 +17,7 @@ See [`docs/plans/units-of-work.md`](docs/plans/units-of-work.md) and [`docs/plan
 - **Archive**: Stops running sessions, optionally posts a unit summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
 - **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open unit.
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
+- **Orchestration (`loom` CLI)**: Loom listens on a local Unix control socket (`$XDG_RUNTIME_DIR/loom/control.sock`, exported to local sessions as `$LOOM_CONTROL_SOCK` alongside `$LOOM_SESSION_ID` and `$LOOM_UNIT_ID`). Any session or script can use the `loom` CLI (`cargo build -p loom-cli`) to create/list/stop/delete units and sessions, send prompts or keys, read terminal output, and block on status transitions (`loom session wait`).
 
 ## Requirements
 - [Rex](https://www.superlogical.com/rex/docs/linux/installation) on this machine and on any SSH host that should keep sessions running. Loom starts the Rex server if it isn't running, and reaches remote servers over Loom's shared ssh connection.
