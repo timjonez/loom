@@ -17,6 +17,7 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_attach_ticket_modal(app, ctx, p);
     render_archive_modal(app, ctx, p);
     render_delete_confirm_modal(app, ctx, p);
+    render_archive_session_confirm_modal(app, ctx, p);
 }
 
 fn modal_width(ctx: &egui::Context, preferred: f32) -> f32 {
@@ -616,5 +617,44 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         });
     if !open {
         app.pending_delete_session_id = None;
+    }
+}
+
+fn render_archive_session_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    let Some(sid) = app.pending_archive_session_id.clone() else {
+        return;
+    };
+    let title = app
+        .session(&sid)
+        .map(|s| s.title.clone())
+        .unwrap_or_else(|| "this session".into());
+
+    let mut open = true;
+    show_modal(ctx, "Archive Running Session?", 380.0, &mut open, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "\"{title}\" is still running. Archiving stops it and hides it from the sessions list."
+            ))
+            .size(13.0)
+            .color(p.text_secondary),
+        );
+        ui.label(
+            RichText::new("You can restore it later from Archived at the bottom of the list.")
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(12.0);
+        button_row(ui, |ui| {
+            if danger_button(ui, "Stop & Archive", p).clicked() {
+                app.archive_session(&sid);
+                app.pending_archive_session_id = None;
+            }
+            if secondary_button(ui, "Cancel", p).clicked() {
+                app.pending_archive_session_id = None;
+            }
+        });
+    });
+    if !open {
+        app.pending_archive_session_id = None;
     }
 }

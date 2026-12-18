@@ -220,6 +220,15 @@ pub struct Session {
     pub rex_block_id: Option<String>,
     pub cwd: String,
     pub worktree_path: Option<String>,
+    /// When the user archived (hid) this session; `None` while it's visible.
+    #[serde(default)]
+    pub archived_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Session {
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
 }

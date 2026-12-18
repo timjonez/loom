@@ -253,6 +253,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/tmp".into(),
             worktree_path: None,
+            archived_at: None,
             created_at,
             updated_at: created_at,
         }

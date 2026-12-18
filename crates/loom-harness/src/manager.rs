@@ -542,6 +542,7 @@ mod tests {
                 rex_block_id: None,
                 cwd: "/tmp".into(),
                 worktree_path: None,
+                archived_at: None,
                 created_at: 0,
                 updated_at: 0,
             })
@@ -605,6 +606,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/tmp".into(),
             worktree_path: None,
+            archived_at: None,
             created_at: 0,
             updated_at: 0,
         };
