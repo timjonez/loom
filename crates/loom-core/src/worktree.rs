@@ -1,5 +1,5 @@
 use crate::hosts::ssh_exec_args;
-use crate::models::{Host, HostKind, Unit};
+use crate::models::{Host, HostKind, Workstream};
 use anyhow::{Context, Result, bail};
 use std::process::{Command, Output};
 
@@ -48,7 +48,7 @@ pub fn slugify(s: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "unit".into() } else { out }
+    if out.is_empty() { "workstream".into() } else { out }
 }
 
 /// First 8 alphanumeric chars after any `x-` style prefix (e.g. `s-`, `u-`).
@@ -66,22 +66,22 @@ pub fn short_id(id: &str) -> String {
     if s.is_empty() { "x".into() } else { s }
 }
 
-/// `loom/<unit-slug>-<unit-short-id>/<session-short-id>`. The unit short id
-/// keeps same-titled units apart.
-pub fn worktree_branch(unit: &Unit, session_id: &str) -> String {
+/// `loom/<workstream-slug>-<workstream-short-id>/<session-short-id>`. The workstream short id
+/// keeps same-titled workstreams apart.
+pub fn worktree_branch(workstream: &Workstream, session_id: &str) -> String {
     format!(
         "loom/{}-{}/{}",
-        slugify(&unit.title),
-        short_id(&unit.id),
+        slugify(&workstream.title),
+        short_id(&workstream.id),
         short_id(session_id)
     )
 }
 
-pub fn worktree_path(repo_cwd: &str, unit: &Unit, session_id: &str) -> String {
+pub fn worktree_path(repo_cwd: &str, workstream: &Workstream, session_id: &str) -> String {
     format!(
         "{}/.loom-worktrees/{}-{}",
         repo_cwd.trim_end_matches('/'),
-        short_id(&unit.id),
+        short_id(&workstream.id),
         short_id(session_id)
     )
 }
@@ -120,11 +120,11 @@ fn run_ok(host: &Host, argv: &[&str]) -> Result<String> {
 pub fn create_session_worktree(
     host: &Host,
     repo_cwd: &str,
-    unit: &Unit,
+    workstream: &Workstream,
     session_id: &str,
 ) -> Result<CreatedWorktree> {
-    let path = worktree_path(repo_cwd, unit, session_id);
-    let branch = worktree_branch(unit, session_id);
+    let path = worktree_path(repo_cwd, workstream, session_id);
+    let branch = worktree_branch(workstream, session_id);
     let parent = format!("{}/.loom-worktrees", repo_cwd.trim_end_matches('/'));
     run_ok(host, &["mkdir", "-p", &parent])?;
     run_ok(
@@ -226,29 +226,29 @@ pub fn remove_session_worktree(
 mod tests {
     use super::*;
     use crate::hosts::local_host;
-    use crate::models::UnitStatus;
+    use crate::models::WorkstreamStatus;
     use std::path::PathBuf;
 
-    fn unit(id: &str, title: &str) -> Unit {
-        Unit {
+    fn workstream(id: &str, title: &str) -> Workstream {
+        Workstream {
             id: id.into(),
             title: title.into(),
             ticket_id: None,
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
-            status: UnitStatus::Active,
+            status: WorkstreamStatus::Active,
             created_at: 0,
             updated_at: 0,
         }
     }
 
     #[test]
-    fn branch_names_are_unique_per_unit_and_stable() {
-        let a = unit("u-1a2b3c4d-xxxx", "Fix tests!");
-        let b = unit("u-9f8e7d6c-xxxx", "Fix tests!");
+    fn branch_names_are_unique_per_workstream_and_stable() {
+        let a = workstream("u-1a2b3c4d-xxxx", "Fix tests!");
+        let b = workstream("u-9f8e7d6c-xxxx", "Fix tests!");
         assert_eq!(worktree_branch(&a, "s-aaaa1111-bbbb"), "loom/fix-tests-1a2b3c4d/aaaa1111");
         assert_ne!(worktree_branch(&a, "s-1"), worktree_branch(&b, "s-1"));
-        assert_eq!(slugify("  ***  "), "unit");
+        assert_eq!(slugify("  ***  "), "workstream");
         assert_eq!(
             worktree_path("/repo/", &a, "s-aaaa1111"),
             "/repo/.loom-worktrees/1a2b3c4d-aaaa1111"
@@ -280,7 +280,7 @@ mod tests {
     fn clean_worktree_is_removed_with_branch() {
         let repo = temp_repo("clean");
         let host = local_host();
-        let u = unit("u-cleanaaa", "Clean");
+        let u = workstream("u-cleanaaa", "Clean");
         let repo_s = repo.to_str().unwrap();
         let wt = create_session_worktree(&host, repo_s, &u, "s-11112222").unwrap();
 
@@ -301,7 +301,7 @@ mod tests {
     fn dirty_or_unpushed_worktree_requires_force() {
         let repo = temp_repo("dirty");
         let host = local_host();
-        let u = unit("u-dirtyaaa", "Dirty");
+        let u = workstream("u-dirtyaaa", "Dirty");
         let repo_s = repo.to_str().unwrap();
         let wt = create_session_worktree(&host, repo_s, &u, "s-33334444").unwrap();
         let wt_dir = PathBuf::from(&wt.path);

@@ -18,7 +18,7 @@ harness:
 ## Goal
 
 Every session runs the harness's **own interactive TUI**, shown in a terminal
-emulator inside the session pane. Loom stays the organizer (units, board,
+emulator inside the session pane. Loom stays the organizer (workstreams, board,
 inbox, graph, trackers, worktrees). It is no longer a chat client.
 
 ## Decisions

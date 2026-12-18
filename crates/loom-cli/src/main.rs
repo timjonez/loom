@@ -1,13 +1,13 @@
-//! `loom` — CLI for inspecting and orchestrating Loom units and sessions over
+//! `loom` — CLI for inspecting and orchestrating Loom workstreams and sessions over
 //! the local control socket (`$LOOM_CONTROL_SOCK`).
 
 use anyhow::{Context, Result, bail};
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
-    ENV_SESSION_ID, ENV_UNIT_ID, SessionCreateParams, SessionIdParams, SessionLaunchParams,
+    ENV_SESSION_ID, ENV_WORKSTREAM_ID, SessionCreateParams, SessionIdParams, SessionLaunchParams,
     SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionView,
-    SessionWaitParams, SessionWaitResult, UnitCreateParams, UnitDetail, UnitGetParams,
-    UnitListParams, UnitView, WhoamiParams, WhoamiResult, resolve_socket_path,
+    SessionWaitParams, SessionWaitResult, WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams,
+    WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult, resolve_socket_path,
 };
 use loom_core::models::{Host, SessionStatus};
 use serde::Serialize;
@@ -16,25 +16,26 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = r#"loom — control and orchestrate Loom units and sessions
+const USAGE: &str = r#"loom — control and orchestrate Loom workstreams and sessions
 
 USAGE:
   loom [--json] [--socket <path>] <command> [args...]
 
 COMMANDS:
   ping                                        Check connection to Loom
-  whoami                                      Show current session ($LOOM_SESSION_ID) and unit
+  whoami                                      Show current session ($LOOM_SESSION_ID) and workstream
   host list                                   List configured hosts
 
-  unit list [--all]                           List units (active by default)
-  unit get <unit-id>                          Show unit details and its sessions
-  unit create <title> [--cwd <dir>] [--host <id>]
-                                              Create a new unit
+  workstream list [--all]                     List workstreams (active by default)
+  workstream get <workstream-id>              Show workstream details and its sessions
+  workstream create <title> [--cwd <dir>] [--host <id>]
+                                              Create a new workstream
+  (`ws` is accepted as a short alias for `workstream`)
 
-  session list [--unit <id>] [--status <st>] [--all]
+  session list [--workstream <id>] [--status <st>] [--all]
                                               List sessions
   session get <session-id>                    Show session details
-  session create [--unit <id>] [--title <t>] [--cwd <dir>] [--host <id>]
+  session create [--workstream <id>] [--title <t>] [--cwd <dir>] [--host <id>]
                  [--worktree] [--no-launch] [--command <sh>] [-- <argv...>]
                                               Create (and launch) a session
   session launch <session-id> [--command <sh>] [-- <argv...>]
@@ -56,7 +57,7 @@ STATUSES:
 ENVIRONMENT:
   LOOM_CONTROL_SOCK   Override control socket path
   LOOM_SESSION_ID     Current session ID (set automatically inside Loom terminals)
-  LOOM_UNIT_ID        Default unit ID for `session create`
+  LOOM_WORKSTREAM_ID  Default workstream ID for `session create`
 "#;
 
 #[derive(Debug, Default)]
@@ -115,14 +116,14 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode> {
                     ),
                     None => println!("session: (not inside a Loom session)"),
                 }
-                if let Some(u) = res.unit {
-                    println!("unit:    {}  \"{}\"", u.id, u.title);
+                if let Some(u) = res.workstream {
+                    println!("workstream:    {}  \"{}\"", u.id, u.title);
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         "host" => run_host(&mut client, &opts, &args[1..]),
-        "unit" => run_unit(&mut client, &opts, &args[1..]),
+        "workstream" | "ws" => run_workstream(&mut client, &opts, &args[1..]),
         "session" => run_session(&mut client, &opts, &args[1..]),
         other => bail!("unknown command '{other}' (run `loom --help`)"),
     }
@@ -149,9 +150,9 @@ fn run_host(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
     }
 }
 
-fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
+fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
     let Some(sub) = args.first().map(String::as_str) else {
-        bail!("usage: loom unit <list|get|create>");
+        bail!("usage: loom workstream <list|get|create>");
     };
     let rest = &args[1..];
     match sub {
@@ -160,17 +161,17 @@ fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
             for a in rest {
                 match a.as_str() {
                     "--all" | "-a" => include_archived = true,
-                    other => bail!("unknown flag for `unit list`: {other}"),
+                    other => bail!("unknown flag for `workstream list`: {other}"),
                 }
             }
-            let units: Vec<UnitView> =
-                client.call("unit.list", &UnitListParams { include_archived })?;
+            let workstreams: Vec<WorkstreamView> =
+                client.call("workstream.list", &WorkstreamListParams { include_archived })?;
             if opts.json {
-                print_json(&units)?;
-            } else if units.is_empty() {
-                println!("(no units)");
+                print_json(&workstreams)?;
+            } else if workstreams.is_empty() {
+                println!("(no workstreams)");
             } else {
-                for u in units {
+                for u in workstreams {
                     println!(
                         "{}\t{}\t{} sessions\t{}\t{}",
                         u.id,
@@ -184,15 +185,15 @@ fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
             Ok(ExitCode::SUCCESS)
         }
         "get" => {
-            let unit_id = rest
+            let workstream_id = rest
                 .first()
-                .context("usage: loom unit get <unit-id>")?
+                .context("usage: loom workstream get <workstream-id>")?
                 .clone();
-            let detail: UnitDetail = client.call("unit.get", &UnitGetParams { unit_id })?;
+            let detail: WorkstreamDetail = client.call("workstream.get", &WorkstreamGetParams { workstream_id })?;
             if opts.json {
                 print_json(&detail)?;
             } else {
-                let u = &detail.unit;
+                let u = &detail.workstream;
                 println!("{}  \"{}\"", u.id, u.title);
                 println!("  status: {}  host: {}  cwd: {}", u.status.as_str(), u.default_host_id, u.default_cwd);
                 if detail.sessions.is_empty() {
@@ -220,7 +221,7 @@ fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
                         host_id = Some(next_arg(rest, &mut i, "--host")?);
                     }
                     flag if flag.starts_with('-') => {
-                        bail!("unknown flag for `unit create`: {flag}");
+                        bail!("unknown flag for `workstream create`: {flag}");
                     }
                     val => {
                         if title.is_none() {
@@ -232,7 +233,7 @@ fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
                 }
                 i += 1;
             }
-            let title = title.context("usage: loom unit create <title> [--cwd <dir>] [--host <id>]")?;
+            let title = title.context("usage: loom workstream create <title> [--cwd <dir>] [--host <id>]")?;
             let cwd = match cwd {
                 Some(c) => c,
                 None => std::env::current_dir()
@@ -240,22 +241,22 @@ fn run_unit(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
                     .to_string_lossy()
                     .into_owned(),
             };
-            let unit: UnitView = client.call(
-                "unit.create",
-                &UnitCreateParams {
+            let workstream: WorkstreamView = client.call(
+                "workstream.create",
+                &WorkstreamCreateParams {
                     title,
                     host_id,
                     cwd,
                 },
             )?;
             if opts.json {
-                print_json(&unit)?;
+                print_json(&workstream)?;
             } else {
-                println!("{}", unit.id);
+                println!("{}", workstream.id);
             }
             Ok(ExitCode::SUCCESS)
         }
-        other => bail!("unknown `unit` subcommand: {other}"),
+        other => bail!("unknown `workstream` subcommand: {other}"),
     }
 }
 
@@ -266,13 +267,13 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
     let rest = &args[1..];
     match sub {
         "list" | "ls" => {
-            let mut unit_id = None;
+            let mut workstream_id = None;
             let mut status = None;
             let mut include_archived = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--unit" | "-u" => unit_id = Some(next_arg(rest, &mut i, "--unit")?),
+                    "--workstream" => workstream_id = Some(next_arg(rest, &mut i, "--workstream")?),
                     "--status" | "-s" => {
                         let raw = next_arg(rest, &mut i, "--status")?;
                         status = Some(parse_status(&raw)?);
@@ -285,7 +286,7 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
             let sessions: Vec<SessionView> = client.call(
                 "session.list",
                 &SessionListParams {
-                    unit_id,
+                    workstream_id,
                     status,
                     include_archived,
                 },
@@ -302,7 +303,7 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
                         s.id,
                         s.status.as_str(),
                         att,
-                        s.unit_id,
+                        s.workstream_id,
                         s.host_id,
                         s.title
                     );
@@ -324,7 +325,7 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
             Ok(ExitCode::SUCCESS)
         }
         "create" => {
-            let mut unit_id: Option<String> = None;
+            let mut workstream_id: Option<String> = None;
             let mut title: Option<String> = None;
             let mut cwd: Option<String> = None;
             let mut host_id: Option<String> = None;
@@ -339,7 +340,7 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
                         command = rest[i + 1..].to_vec();
                         break;
                     }
-                    "--unit" | "-u" => unit_id = Some(next_arg(rest, &mut i, "--unit")?),
+                    "--workstream" => workstream_id = Some(next_arg(rest, &mut i, "--workstream")?),
                     "--title" | "-t" => title = Some(next_arg(rest, &mut i, "--title")?),
                     "--cwd" => cwd = Some(next_arg(rest, &mut i, "--cwd")?),
                     "--host" => host_id = Some(next_arg(rest, &mut i, "--host")?),
@@ -353,14 +354,14 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
                 }
                 i += 1;
             }
-            let unit_id = unit_id
-                .or_else(|| std::env::var(ENV_UNIT_ID).ok().filter(|v| !v.is_empty()))
-                .context("specify --unit <unit-id> (or run inside a Loom session where $LOOM_UNIT_ID is set)")?;
+            let workstream_id = workstream_id
+                .or_else(|| std::env::var(ENV_WORKSTREAM_ID).ok().filter(|v| !v.is_empty()))
+                .context("specify --workstream <workstream-id> (or run inside a Loom session where $LOOM_WORKSTREAM_ID is set)")?;
 
             let s: SessionView = client.call(
                 "session.create",
                 &SessionCreateParams {
-                    unit_id,
+                    workstream_id,
                     title,
                     host_id,
                     cwd,
@@ -672,7 +673,7 @@ fn print_session_detail(s: &SessionView) {
         s.attached,
         s.persistent
     );
-    println!("  unit:   {}  host: {}", s.unit_id, s.host_id);
+    println!("  workstream:   {}  host: {}", s.workstream_id, s.host_id);
     println!("  cwd:    {}", s.cwd);
     if let Some(wt) = &s.worktree_path {
         println!("  wt:     {wt}");

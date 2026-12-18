@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
-/// Session cards for a unit's left rail. Returns the clicked session id.
+/// Session cards for a workstream's left rail. Returns the clicked session id.
 pub fn render_session_list(
     app: &LoomApp,
     ui: &mut egui::Ui,
@@ -74,7 +74,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
         .map(|h| h.ssh_uri.clone().unwrap_or_else(|| h.name.clone()))
         .unwrap_or_else(|| "local".into());
     let has_ticket = app
-        .unit(&sess.unit_id)
+        .workstream(&sess.workstream_id)
         .is_some_and(|u| u.ticket_id.is_some());
     let running = sess.status.is_running();
     let terminal = app.manager.terminal(&sess.id);
@@ -106,7 +106,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, hint) = if app.session_fullscreen {
-                        ("Exit Fullscreen", "Back to the unit view (F11)")
+                        ("Exit Fullscreen", "Back to the workstream view (F11)")
                     } else {
                         ("Fullscreen", "Fill the window with this session (F11)")
                     };

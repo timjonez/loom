@@ -1,7 +1,7 @@
-//! Hub-and-satellite layout: each unit is a hub with its sessions arranged
-//! in a ring around it. Linked units are placed next to each other.
+//! Hub-and-satellite layout: each workstream is a hub with its sessions arranged
+//! in a ring around it. Linked workstreams are placed next to each other.
 
-use crate::models::{Session, Unit, UnitLink, UnitLinkKind};
+use crate::models::{Session, Workstream, WorkstreamLink, WorkstreamLinkKind};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::{PI, TAU};
 
@@ -16,22 +16,22 @@ const CELL_MARGIN: f32 = 40.0;
 
 #[derive(Debug, Clone)]
 pub struct HubNode {
-    pub unit_id: String,
+    pub workstream_id: String,
     pub center: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
 pub struct SatelliteNode {
     pub session_id: String,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub center: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
 pub struct LinkEdge {
-    pub from_unit_id: String,
-    pub to_unit_id: String,
-    pub kind: UnitLinkKind,
+    pub from_workstream_id: String,
+    pub to_workstream_id: String,
+    pub kind: WorkstreamLinkKind,
     pub from: [f32; 2],
     pub to: [f32; 2],
 }
@@ -62,7 +62,7 @@ fn angular_distance(a: f32, b: f32) -> f32 {
 }
 
 /// Rotation for a ring of `n` satellites that keeps them as far as possible
-/// from the directions of the hub's unit links, so link lines don't run
+/// from the directions of the hub's workstream links, so link lines don't run
 /// through session cards. With no links, satellites sit on the diagonals,
 /// leaving the lanes to grid neighbours clear.
 fn ring_offset(n: usize, link_dirs: &[f32]) -> f32 {
@@ -88,19 +88,19 @@ fn ring_offset(n: usize, link_dirs: &[f32]) -> f32 {
     best.0
 }
 
-/// Orders units so that linked units are adjacent: connected components in
+/// Orders workstreams so that linked workstreams are adjacent: connected components in
 /// input order, breadth-first within each component.
-fn order_units<'a>(units: &'a [Unit], links: &[UnitLink]) -> Vec<&'a Unit> {
-    let index: HashMap<&str, usize> = units
+fn order_workstreams<'a>(workstreams: &'a [Workstream], links: &[WorkstreamLink]) -> Vec<&'a Workstream> {
+    let index: HashMap<&str, usize> = workstreams
         .iter()
         .enumerate()
         .map(|(i, u)| (u.id.as_str(), i))
         .collect();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); workstreams.len()];
     for l in links {
         if let (Some(&a), Some(&b)) = (
-            index.get(l.from_unit_id.as_str()),
-            index.get(l.to_unit_id.as_str()),
+            index.get(l.from_workstream_id.as_str()),
+            index.get(l.to_workstream_id.as_str()),
         ) {
             adj[a].push(b);
             adj[b].push(a);
@@ -111,14 +111,14 @@ fn order_units<'a>(units: &'a [Unit], links: &[UnitLink]) -> Vec<&'a Unit> {
     }
 
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(units.len());
-    for start in 0..units.len() {
+    let mut out = Vec::with_capacity(workstreams.len());
+    for start in 0..workstreams.len() {
         if !seen.insert(start) {
             continue;
         }
         let mut q = VecDeque::from([start]);
         while let Some(u) = q.pop_front() {
-            out.push(&units[u]);
+            out.push(&workstreams[u]);
             for &v in &adj[u] {
                 if seen.insert(v) {
                     q.push_back(v);
@@ -129,26 +129,26 @@ fn order_units<'a>(units: &'a [Unit], links: &[UnitLink]) -> Vec<&'a Unit> {
     out
 }
 
-pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> GraphLayout {
-    if units.is_empty() {
+pub fn layout(workstreams: &[Workstream], sessions: &[Session], links: &[WorkstreamLink]) -> GraphLayout {
+    if workstreams.is_empty() {
         return GraphLayout::default();
     }
 
-    let mut by_unit: HashMap<&str, Vec<&Session>> = HashMap::new();
+    let mut by_workstream: HashMap<&str, Vec<&Session>> = HashMap::new();
     for s in sessions {
-        by_unit.entry(s.unit_id.as_str()).or_default().push(s);
+        by_workstream.entry(s.workstream_id.as_str()).or_default().push(s);
     }
-    for list in by_unit.values_mut() {
+    for list in by_workstream.values_mut() {
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     }
 
-    let max_radius = units
+    let max_radius = workstreams
         .iter()
-        .map(|u| ring_radius(by_unit.get(u.id.as_str()).map_or(0, Vec::len)))
+        .map(|u| ring_radius(by_workstream.get(u.id.as_str()).map_or(0, Vec::len)))
         .fold(0.0_f32, f32::max);
     let cell = 2.0 * (max_radius + SAT_W * 0.5) + CELL_MARGIN;
 
-    let ordered = order_units(units, links);
+    let ordered = order_workstreams(workstreams, links);
     let cols = (ordered.len() as f32).sqrt().ceil().max(1.0) as usize;
     let rows = ordered.len().div_ceil(cols);
 
@@ -156,28 +156,28 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
     let mut satellites = Vec::new();
     let mut centers: HashMap<&str, [f32; 2]> = HashMap::new();
 
-    for (i, unit) in ordered.iter().enumerate() {
+    for (i, workstream) in ordered.iter().enumerate() {
         let (row, col) = (i / cols, i % cols);
         let center = [
             col as f32 * cell + cell * 0.5,
             row as f32 * cell + cell * 0.5,
         ];
-        centers.insert(unit.id.as_str(), center);
+        centers.insert(workstream.id.as_str(), center);
         hubs.push(HubNode {
-            unit_id: unit.id.clone(),
+            workstream_id: workstream.id.clone(),
             center,
         });
     }
 
-    for unit in &ordered {
-        let center = centers[unit.id.as_str()];
+    for workstream in &ordered {
+        let center = centers[workstream.id.as_str()];
         let link_dirs: Vec<f32> = links
             .iter()
             .filter_map(|l| {
-                let other = if l.from_unit_id == unit.id {
-                    &l.to_unit_id
-                } else if l.to_unit_id == unit.id {
-                    &l.from_unit_id
+                let other = if l.from_workstream_id == workstream.id {
+                    &l.to_workstream_id
+                } else if l.to_workstream_id == workstream.id {
+                    &l.from_workstream_id
                 } else {
                     return None;
                 };
@@ -186,7 +186,7 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
             })
             .collect();
 
-        let sats = by_unit.get(unit.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let sats = by_workstream.get(workstream.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let n = sats.len();
         let r = ring_radius(n);
         let offset = ring_offset(n, &link_dirs);
@@ -194,7 +194,7 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
             let angle = offset + TAU * k as f32 / n as f32;
             satellites.push(SatelliteNode {
                 session_id: s.id.clone(),
-                unit_id: unit.id.clone(),
+                workstream_id: workstream.id.clone(),
                 center: [center[0] + r * angle.cos(), center[1] + r * angle.sin()],
             });
         }
@@ -203,11 +203,11 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
     let links = links
         .iter()
         .filter_map(|l| {
-            let from = *centers.get(l.from_unit_id.as_str())?;
-            let to = *centers.get(l.to_unit_id.as_str())?;
+            let from = *centers.get(l.from_workstream_id.as_str())?;
+            let to = *centers.get(l.to_workstream_id.as_str())?;
             Some(LinkEdge {
-                from_unit_id: l.from_unit_id.clone(),
-                to_unit_id: l.to_unit_id.clone(),
+                from_workstream_id: l.from_workstream_id.clone(),
+                to_workstream_id: l.to_workstream_id.clone(),
                 kind: l.kind,
                 from,
                 to,
@@ -227,25 +227,25 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{SessionStatus, UnitStatus};
+    use crate::models::{SessionStatus, WorkstreamStatus};
 
-    fn unit(id: &str) -> Unit {
-        Unit {
+    fn workstream(id: &str) -> Workstream {
+        Workstream {
             id: id.into(),
             title: id.into(),
             ticket_id: None,
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
-            status: UnitStatus::Active,
+            status: WorkstreamStatus::Active,
             created_at: 0,
             updated_at: 0,
         }
     }
 
-    fn session(id: &str, unit_id: &str, created_at: i64) -> Session {
+    fn session(id: &str, workstream_id: &str, created_at: i64) -> Session {
         Session {
             id: id.into(),
-            unit_id: unit_id.into(),
+            workstream_id: workstream_id.into(),
             host_id: "local".into(),
             title: id.into(),
             status: SessionStatus::Ready,
@@ -264,9 +264,9 @@ mod tests {
 
     #[test]
     fn satellites_do_not_overlap_each_other_or_hub() {
-        let units = vec![unit("a")];
+        let workstreams = vec![workstream("a")];
         let sessions: Vec<_> = (0..14).map(|i| session(&format!("s{i}"), "a", i)).collect();
-        let g = layout(&units, &sessions, &[]);
+        let g = layout(&workstreams, &sessions, &[]);
         assert_eq!(g.hubs.len(), 1);
         assert_eq!(g.satellites.len(), 14);
         let hub = g.hubs[0].center;
@@ -281,36 +281,36 @@ mod tests {
     }
 
     #[test]
-    fn linked_units_are_adjacent_and_links_resolved() {
-        let units = vec![unit("a"), unit("b"), unit("c"), unit("d")];
+    fn linked_workstreams_are_adjacent_and_links_resolved() {
+        let workstreams = vec![workstream("a"), workstream("b"), workstream("c"), workstream("d")];
         let links = vec![
-            UnitLink {
-                from_unit_id: "a".into(),
-                to_unit_id: "d".into(),
-                kind: UnitLinkKind::Blocks,
+            WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "d".into(),
+                kind: WorkstreamLinkKind::Blocks,
             },
-            UnitLink {
-                from_unit_id: "a".into(),
-                to_unit_id: "missing".into(),
-                kind: UnitLinkKind::Related,
+            WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "missing".into(),
+                kind: WorkstreamLinkKind::Related,
             },
         ];
-        let g = layout(&units, &[], &links);
-        let order: Vec<_> = g.hubs.iter().map(|h| h.unit_id.as_str()).collect();
+        let g = layout(&workstreams, &[], &links);
+        let order: Vec<_> = g.hubs.iter().map(|h| h.workstream_id.as_str()).collect();
         assert_eq!(order, ["a", "d", "b", "c"]);
         assert_eq!(g.links.len(), 1);
-        assert_eq!(g.links[0].kind, UnitLinkKind::Blocks);
+        assert_eq!(g.links[0].kind, WorkstreamLinkKind::Blocks);
         assert!(g.width > 0.0 && g.height > 0.0);
     }
 
     #[test]
     fn link_lanes_between_adjacent_hubs_are_clear() {
-        let units = vec![unit("a"), unit("b")];
+        let workstreams = vec![workstream("a"), workstream("b")];
         let sessions: Vec<_> = (0..4)
             .map(|i| session(&format!("a{i}"), "a", i))
             .chain((0..4).map(|i| session(&format!("b{i}"), "b", i)))
             .collect();
-        let g = layout(&units, &sessions, &[]);
+        let g = layout(&workstreams, &sessions, &[]);
         let y = g.hubs[0].center[1];
         assert_eq!(y, g.hubs[1].center[1], "hubs share a row");
         let (x0, x1) = (g.hubs[0].center[0], g.hubs[1].center[0]);
@@ -333,32 +333,32 @@ mod tests {
 
     #[test]
     fn diagonal_links_avoid_satellites() {
-        // Three units in a 2x2 grid: "a" links to both others, one of them diagonally.
-        let units = vec![unit("x"), unit("a"), unit("b")];
+        // Three workstreams in a 2x2 grid: "a" links to both others, one of them diagonally.
+        let workstreams = vec![workstream("x"), workstream("a"), workstream("b")];
         let links = vec![
-            UnitLink {
-                from_unit_id: "x".into(),
-                to_unit_id: "a".into(),
-                kind: UnitLinkKind::Blocks,
+            WorkstreamLink {
+                from_workstream_id: "x".into(),
+                to_workstream_id: "a".into(),
+                kind: WorkstreamLinkKind::Blocks,
             },
-            UnitLink {
-                from_unit_id: "a".into(),
-                to_unit_id: "b".into(),
-                kind: UnitLinkKind::Related,
+            WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "b".into(),
+                kind: WorkstreamLinkKind::Related,
             },
         ];
         let sessions: Vec<_> = ["x", "a", "b"]
             .iter()
             .flat_map(|u| (0..4).map(move |i| session(&format!("{u}{i}"), u, i)))
             .collect();
-        let g = layout(&units, &sessions, &links);
+        let g = layout(&workstreams, &sessions, &links);
         for l in &g.links {
             for s in &g.satellites {
                 assert!(
                     !segment_hits_box(l.from, l.to, s.center, SAT_W, SAT_H),
                     "link {}->{} crosses {}",
-                    l.from_unit_id,
-                    l.to_unit_id,
+                    l.from_workstream_id,
+                    l.to_workstream_id,
                     s.session_id
                 );
             }
@@ -366,8 +366,8 @@ mod tests {
     }
 
     #[test]
-    fn sessions_of_unknown_units_are_ignored() {
-        let g = layout(&[unit("a")], &[session("s", "zzz", 0)], &[]);
+    fn sessions_of_unknown_workstreams_are_ignored() {
+        let g = layout(&[workstream("a")], &[session("s", "zzz", 0)], &[]);
         assert!(g.satellites.is_empty());
     }
 }
