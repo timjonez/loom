@@ -338,6 +338,9 @@ pub fn render_unit_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pale
         app.open_unit_id = None;
         return;
     }
+    if app.fullscreen_session().is_some() {
+        return;
+    }
 
     let has_sub_modal = app.has_sub_modal();
     let screen = ctx.screen_rect();
