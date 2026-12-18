@@ -87,23 +87,23 @@ pub struct Ticket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UnitStatus {
+pub enum WorkstreamStatus {
     Active,
     Archived,
 }
 
-impl UnitStatus {
+impl WorkstreamStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
-            UnitStatus::Active => "active",
-            UnitStatus::Archived => "archived",
+            WorkstreamStatus::Active => "active",
+            WorkstreamStatus::Archived => "archived",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
-            "archived" => UnitStatus::Archived,
-            _ => UnitStatus::Active,
+            "archived" => WorkstreamStatus::Archived,
+            _ => WorkstreamStatus::Active,
         }
     }
 }
@@ -111,46 +111,46 @@ impl UnitStatus {
 /// A container for one effort: an optional ticket plus default host/cwd,
 /// holding any number of sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Unit {
+pub struct Workstream {
     pub id: String,
     pub title: String,
     pub ticket_id: Option<String>,
     pub default_host_id: String,
     pub default_cwd: String,
-    pub status: UnitStatus,
+    pub status: WorkstreamStatus,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UnitLinkKind {
+pub enum WorkstreamLinkKind {
     Related,
-    /// `from_unit_id` blocks `to_unit_id`. Informational only.
+    /// `from_workstream_id` blocks `to_workstream_id`. Informational only.
     Blocks,
 }
 
-impl UnitLinkKind {
+impl WorkstreamLinkKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            UnitLinkKind::Related => "related",
-            UnitLinkKind::Blocks => "blocks",
+            WorkstreamLinkKind::Related => "related",
+            WorkstreamLinkKind::Blocks => "blocks",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
-            "blocks" => UnitLinkKind::Blocks,
-            _ => UnitLinkKind::Related,
+            "blocks" => WorkstreamLinkKind::Blocks,
+            _ => WorkstreamLinkKind::Related,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitLink {
-    pub from_unit_id: String,
-    pub to_unit_id: String,
-    pub kind: UnitLinkKind,
+pub struct WorkstreamLink {
+    pub from_workstream_id: String,
+    pub to_workstream_id: String,
+    pub kind: WorkstreamLinkKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,7 +211,7 @@ impl SessionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub host_id: String,
     pub title: String,
     pub status: SessionStatus,

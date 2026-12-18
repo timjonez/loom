@@ -3,21 +3,21 @@
 Native Linux GUI for organizing **Claude Code**, **OpenCode**, and **Antigravity (`agy`)** agent sessions around **Linear** and **self-hosted Huly** tickets, with first-class **SSH** and **Rex** support.
 
 ## Concepts
-- **Unit**: a container for one effort. It has an optional ticket (at most one unit per ticket, or a one-off unit with none), a default host and directory, and any number of sessions. Units can be linked as `related` or `blocks`. Links are informational only and never gate sessions.
-- **Session**: one agent run inside a unit, on its own host and directory, optionally isolated in its own git worktree (`loom/<unit-slug>-<unit-id>/<session-id>`).
+- **Workstream**: a container for one effort. It has an optional ticket (at most one workstream per ticket, or a one-off workstream with none), a default host and directory, and any number of sessions. Workstreams can be linked as `related` or `blocks`. Links are informational only and never gate sessions.
+- **Session**: one agent run inside a workstream, on its own host and directory, optionally isolated in its own git worktree (`loom/<workstream-slug>-<workstream-id>/<session-id>`).
 - **Ticket**: read-only, synced in the background from Linear and Huly.
 
-See [`docs/plans/units-of-work.md`](docs/plans/units-of-work.md) and [`docs/plans/native-tui.md`](docs/plans/native-tui.md) for the design.
+See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/native-tui.md`](docs/plans/native-tui.md) for the design.
 
 ## Features
-- **Board**: Cards for active units with session status counts, "needs you" and "Blocked by" badges, and filters by provider, host, needs-you and archived. Opening a unit shows its sessions next to the selected session's terminal.
-- **Inbox**: One queue across all active units for sessions that need you, are waiting for their next prompt, have failed, or are ready to launch.
-- **Graph**: Pan/zoom canvas with each active unit as a hub and its sessions arranged around it. `related` links are dashed and `blocks` links are solid arrows. Drag one unit onto another to link them.
-- **Terminals**: Each session runs the harness's own TUI (`claude`, `opencode`, `agy`) in an embedded terminal. Sessions run inside [Rex](https://www.superlogical.com/rex/) sessions, locally or on SSH hosts, so they keep running when Loom closes and Loom reattaches on startup. Status (working, idle, needs you) comes from the Program Status Protocol (OSC 7501), which all three harnesses report themselves. Hosts without Rex fall back to a plain PTY (`ssh -t` for remote hosts) that ends when Loom closes. Finished sessions can post a summary to Linear/Huly.
-- **Archive**: Stops running sessions, optionally posts a unit summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
-- **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open unit.
+- **Board**: Cards for active workstreams with session status counts, "needs you" and "Blocked by" badges, and filters by provider, host, needs-you and archived. Opening a workstream shows its sessions next to the selected session's terminal.
+- **Inbox**: One queue across all active workstreams for sessions that need you, are waiting for their next prompt, have failed, or are ready to launch.
+- **Graph**: Pan/zoom canvas with each active workstream as a hub and its sessions arranged around it. `related` links are dashed and `blocks` links are solid arrows. Drag one workstream onto another to link them.
+- **Terminals**: Each session runs the harness's own TUI (`claude`, `opencode`, `agy`) in an embedded terminal. Sessions run inside [Rex](https://www.superlogical.com/rex/) sessions, locally or on SSH hosts, so they keep running when Loom closes and Loom reattaches on startup. Status (working, idle, needs you) comes from the Program Status Protocol (OSC 7501), which all three harnesses report themselves. Hosts without Rex fall back to a plain PTY (`ssh -t` for remote hosts) that ends when Loom closes. Finished sessions can post a summary to Linear/Huly. Press **Fullscreen** in a session's header (or **F11**) to make its terminal fill the whole window; press it or F11 again to go back.
+- **Archive**: Stops running sessions, optionally posts a workstream summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
+- **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open workstream.
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
-- **Orchestration (`loom` CLI)**: Loom listens on a local Unix control socket (`$XDG_RUNTIME_DIR/loom/control.sock`, exported to local sessions as `$LOOM_CONTROL_SOCK` alongside `$LOOM_SESSION_ID` and `$LOOM_UNIT_ID`). Any session or script can use the `loom` CLI (`cargo build -p loom-cli`) to create/list/stop/delete units and sessions, send prompts or keys, read terminal output, and block on status transitions (`loom session wait`).
+- **Orchestration (`loom` CLI)**: Loom listens on a local Unix control socket (`$XDG_RUNTIME_DIR/loom/control.sock`, exported to local sessions as `$LOOM_CONTROL_SOCK` alongside `$LOOM_SESSION_ID` and `$LOOM_WORKSTREAM_ID`). Any session or script can use the `loom` CLI (`cargo build -p loom-cli`) to create/list/stop/delete workstreams and sessions, send prompts or keys, read terminal output, and block on status transitions (`loom session wait`).
 
 ## Requirements
 - [Rex](https://www.superlogical.com/rex/docs/linux/installation) on this machine and on any SSH host that should keep sessions running. Loom starts the Rex server if it isn't running, and reaches remote servers over Loom's shared ssh connection.

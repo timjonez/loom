@@ -1,8 +1,8 @@
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
     SessionCreateParams, SessionIdParams, SessionListParams, SessionReadParams, SessionReadResult,
-    SessionSendParams, SessionView, SessionWaitParams, SessionWaitResult, UnitCreateParams,
-    UnitDetail, UnitGetParams, UnitListParams, UnitView, WhoamiParams, WhoamiResult,
+    SessionSendParams, SessionView, SessionWaitParams, SessionWaitResult, WorkstreamCreateParams,
+    WorkstreamDetail, WorkstreamGetParams, WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult,
 };
 use loom_core::hosts::local_host;
 use loom_core::models::SessionStatus;
@@ -28,7 +28,7 @@ fn setup_manager() -> Arc<SessionManager> {
 }
 
 #[tokio::test]
-async fn control_server_unit_session_crud_and_whoami() {
+async fn control_server_workstream_session_crud_and_whoami() {
     let mgr = setup_manager();
     let changes = Arc::new(AtomicUsize::new(0));
     let changes_c = changes.clone();
@@ -50,33 +50,33 @@ async fn control_server_unit_session_crud_and_whoami() {
         let pong: Value = client.call("ping", &json!({})).unwrap();
         assert_eq!(pong["ok"], true);
 
-        // Create unit
-        let unit: UnitView = client
+        // Create workstream
+        let workstream: WorkstreamView = client
             .call(
-                "unit.create",
-                &UnitCreateParams {
+                "workstream.create",
+                &WorkstreamCreateParams {
                     title: "Orchestration".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
                 },
             )
             .unwrap();
-        assert_eq!(unit.title, "Orchestration");
-        assert_eq!(unit.default_host_id, "local");
-        assert_eq!(unit.session_count, 0);
+        assert_eq!(workstream.title, "Orchestration");
+        assert_eq!(workstream.default_host_id, "local");
+        assert_eq!(workstream.session_count, 0);
 
-        let units: Vec<UnitView> = client
-            .call("unit.list", &UnitListParams { include_archived: false })
+        let workstreams: Vec<WorkstreamView> = client
+            .call("workstream.list", &WorkstreamListParams { include_archived: false })
             .unwrap();
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].id, unit.id);
+        assert_eq!(workstreams.len(), 1);
+        assert_eq!(workstreams[0].id, workstream.id);
 
         // Create unlaunched session so the test doesn't depend on Rex/PTY
         let sess: SessionView = client
             .call(
                 "session.create",
                 &SessionCreateParams {
-                    unit_id: unit.id.clone(),
+                    workstream_id: workstream.id.clone(),
                     title: Some("Worker 1".into()),
                     host_id: None,
                     cwd: None,
@@ -90,7 +90,7 @@ async fn control_server_unit_session_crud_and_whoami() {
         assert_eq!(sess.status, SessionStatus::Ready);
         assert!(!sess.attached);
 
-        // whoami resolves the calling session and its unit
+        // whoami resolves the calling session and its workstream
         let me: WhoamiResult = client
             .call(
                 "whoami",
@@ -100,11 +100,11 @@ async fn control_server_unit_session_crud_and_whoami() {
             )
             .unwrap();
         assert_eq!(me.session.as_ref().unwrap().id, sess.id);
-        assert_eq!(me.unit.as_ref().unwrap().id, unit.id);
+        assert_eq!(me.workstream.as_ref().unwrap().id, workstream.id);
 
-        // unit.get includes sessions
-        let detail: UnitDetail = client
-            .call("unit.get", &UnitGetParams { unit_id: unit.id.clone() })
+        // workstream.get includes sessions
+        let detail: WorkstreamDetail = client
+            .call("workstream.get", &WorkstreamGetParams { workstream_id: workstream.id.clone() })
             .unwrap();
         assert_eq!(detail.sessions.len(), 1);
         assert_eq!(detail.sessions[0].id, sess.id);
@@ -114,7 +114,7 @@ async fn control_server_unit_session_crud_and_whoami() {
             .call(
                 "session.list",
                 &SessionListParams {
-                    unit_id: None,
+                    workstream_id: None,
                     status: Some(SessionStatus::Ready),
                     include_archived: false,
                 },
@@ -125,7 +125,7 @@ async fn control_server_unit_session_crud_and_whoami() {
             .call(
                 "session.list",
                 &SessionListParams {
-                    unit_id: None,
+                    workstream_id: None,
                     status: Some(SessionStatus::Working),
                     include_archived: false,
                 },
@@ -162,10 +162,10 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
     let sock_setup = sock.clone();
     let (s1, s2) = tokio::task::spawn_blocking(move || {
         let mut client = ControlClient::connect(&sock_setup).unwrap();
-        let unit: UnitView = client
+        let workstream: WorkstreamView = client
             .call(
-                "unit.create",
-                &UnitCreateParams {
+                "workstream.create",
+                &WorkstreamCreateParams {
                     title: "Wait test".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
@@ -176,7 +176,7 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
             .call(
                 "session.create",
                 &SessionCreateParams {
-                    unit_id: unit.id.clone(),
+                    workstream_id: workstream.id.clone(),
                     title: Some("W1".into()),
                     host_id: None,
                     cwd: None,
@@ -190,7 +190,7 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
             .call(
                 "session.create",
                 &SessionCreateParams {
-                    unit_id: unit.id,
+                    workstream_id: workstream.id,
                     title: Some("W2".into()),
                     host_id: None,
                     cwd: None,
@@ -271,10 +271,10 @@ async fn control_server_send_and_read_on_live_session() {
     let sock_c = sock.clone();
     let out = tokio::task::spawn_blocking(move || {
         let mut client = ControlClient::connect(&sock_c).unwrap();
-        let unit: UnitView = client
+        let workstream: WorkstreamView = client
             .call(
-                "unit.create",
-                &UnitCreateParams {
+                "workstream.create",
+                &WorkstreamCreateParams {
                     title: "IO test".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
@@ -285,7 +285,7 @@ async fn control_server_send_and_read_on_live_session() {
             .call(
                 "session.create",
                 &SessionCreateParams {
-                    unit_id: unit.id,
+                    workstream_id: workstream.id,
                     title: Some("Echo".into()),
                     host_id: None,
                     cwd: Some("/tmp".into()),

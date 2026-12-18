@@ -1,17 +1,17 @@
 use crate::app::{LinkChoice, LoomApp};
 use crate::theme::Palette;
-use crate::views::board::{provider_badge, render_unit_detail_modal};
+use crate::views::board::{provider_badge, render_workstream_detail_modal};
 use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{
     danger_button, pill_badge, primary_button, search_bar, secondary_button, text_input,
 };
 use eframe::egui::{self, RichText, Stroke};
-use loom_core::models::{Host, Ticket, UnitStatus};
+use loom_core::models::{Host, Ticket, WorkstreamStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    render_unit_detail_modal(app, ctx, p);
+    render_workstream_detail_modal(app, ctx, p);
     render_ticket_detail_modal(app, ctx, p);
-    render_new_unit_modal(app, ctx, p);
+    render_new_workstream_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
     render_attach_ticket_modal(app, ctx, p);
@@ -98,8 +98,8 @@ fn matches_ticket(t: &Ticket, q: &str) -> bool {
         || t.external_key.to_lowercase().contains(q)
 }
 
-fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    if !app.new_unit.open {
+fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    if !app.new_workstream.open {
         return;
     }
     let mut open = true;
@@ -107,30 +107,30 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let mut open_existing: Option<String> = None;
     let hosts = app.hosts.clone();
 
-    show_modal(ctx, "New Unit of Work", 520.0, &mut open, |ui| {
+    show_modal(ctx, "New Workstream of Work", 520.0, &mut open, |ui| {
         field_label(ui, "Ticket", p);
         ui.horizontal(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            let one_off = app.new_unit.ticket_id.is_none();
+            let one_off = app.new_workstream.ticket_id.is_none();
             if ui.selectable_label(one_off, "One-off (no ticket)").clicked() {
-                app.new_unit.ticket_id = None;
+                app.new_workstream.ticket_id = None;
             }
-            if let Some(t) = app.new_unit.ticket_id.as_deref().and_then(|t| app.ticket(t)) {
+            if let Some(t) = app.new_workstream.ticket_id.as_deref().and_then(|t| app.ticket(t)) {
                 pill_badge(ui, &format!("{} · {}", t.external_key, t.title), p.accent, p.accent_soft);
             }
         });
         let search_w = ui.available_width();
         search_bar(
             ui,
-            &mut app.new_unit.ticket_query,
+            &mut app.new_workstream.ticket_query,
             "Search tickets…",
             search_w,
             p,
         );
-        let q = app.new_unit.ticket_query.trim().to_lowercase();
+        let q = app.new_workstream.ticket_query.trim().to_lowercase();
         let mut pick: Option<Ticket> = None;
         egui::ScrollArea::vertical()
-            .id_salt("new_unit_tickets")
+            .id_salt("new_workstream_tickets")
             .max_height(180.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -145,12 +145,12 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                     ui.horizontal(|ui| {
                         provider_badge(ui, Some(t), p);
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        let existing = app.unit_for_ticket(&t.id).map(|u| u.id.clone());
-                        let selected = app.new_unit.ticket_id.as_deref() == Some(t.id.as_str());
+                        let existing = app.workstream_for_ticket(&t.id).map(|u| u.id.clone());
+                        let selected = app.new_workstream.ticket_id.as_deref() == Some(t.id.as_str());
                         let label = format!("{} · {}", t.external_key, t.title);
                         match existing {
                             Some(uid) => {
-                                if ui.small_button("Open existing unit").clicked() {
+                                if ui.small_button("Open existing workstream").clicked() {
                                     open_existing = Some(uid);
                                 }
                                 ui.add(
@@ -169,27 +169,27 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
             });
         if let Some(t) = pick {
             let prev_title = app
-                .new_unit
+                .new_workstream
                 .ticket_id
                 .as_deref()
                 .and_then(|id| app.ticket(id))
                 .map(|t| t.title.clone());
-            if app.new_unit.title.trim().is_empty() || prev_title.as_deref() == Some(app.new_unit.title.as_str()) {
-                app.new_unit.title = t.title.clone();
+            if app.new_workstream.title.trim().is_empty() || prev_title.as_deref() == Some(app.new_workstream.title.as_str()) {
+                app.new_workstream.title = t.title.clone();
             }
-            app.new_unit.ticket_id = Some(t.id);
+            app.new_workstream.ticket_id = Some(t.id);
         }
 
         ui.add_space(8.0);
         let field_w = (ui.available_width() - 130.0).clamp(140.0, 300.0);
-        egui::Grid::new("new_unit_grid")
+        egui::Grid::new("new_workstream_grid")
             .num_columns(2)
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
                 field_label(ui, "Title", p);
                 text_input(
                     ui,
-                    &mut app.new_unit.title,
+                    &mut app.new_workstream.title,
                     "e.g. Fix flaky tests",
                     field_w,
                     false,
@@ -199,17 +199,17 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
 
                 field_label(ui, "Default host", p);
                 if let Some(h) =
-                    host_combo(ui, "new_unit_host", &hosts, &app.new_unit.host_id, field_w)
+                    host_combo(ui, "new_workstream_host", &hosts, &app.new_workstream.host_id, field_w)
                 {
                     if let Some(root) = app.default_cwd_for_host(&h) {
-                        app.new_unit.cwd = root;
+                        app.new_workstream.cwd = root;
                     }
-                    app.new_unit.host_id = h;
+                    app.new_workstream.host_id = h;
                 }
                 ui.end_row();
 
                 field_label(ui, "Default directory", p);
-                text_input(ui, &mut app.new_unit.cwd, "/path/to/repo", field_w, false, p);
+                text_input(ui, &mut app.new_workstream.cwd, "/path/to/repo", field_w, false, p);
                 ui.end_row();
             });
 
@@ -217,23 +217,23 @@ fn render_new_unit_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
         ui.separator();
         ui.add_space(6.0);
         button_row(ui, |ui| {
-            if primary_button(ui, "Create Unit", p).clicked() {
+            if primary_button(ui, "Create Workstream", p).clicked() {
                 create = true;
             }
             if secondary_button(ui, "Cancel", p).clicked() {
-                app.new_unit.open = false;
+                app.new_workstream.open = false;
             }
         });
     });
 
     if !open {
-        app.new_unit.open = false;
+        app.new_workstream.open = false;
     }
     if let Some(uid) = open_existing {
-        app.new_unit.open = false;
-        app.open_unit(&uid, None);
+        app.new_workstream.open = false;
+        app.open_workstream(&uid, None);
     } else if create {
-        app.create_unit_from_form();
+        app.create_workstream_from_form();
     }
 }
 
@@ -241,7 +241,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     if !app.add_session.open {
         return;
     }
-    let Some(unit) = app.unit(&app.add_session.unit_id).cloned() else {
+    let Some(workstream) = app.workstream(&app.add_session.workstream_id).cloned() else {
         app.add_session.open = false;
         return;
     };
@@ -251,7 +251,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     let mut new_host: Option<String> = None;
 
     show_modal(ctx, "Add Session", 460.0, &mut open, |ui| {
-            ui.label(RichText::new(app.unit_label(&unit)).size(12.5).color(p.text_muted));
+            ui.label(RichText::new(app.workstream_label(&workstream)).size(12.5).color(p.text_muted));
             ui.add_space(6.0);
             let field_w = (ui.available_width() - 100.0).clamp(140.0, 300.0);
             let form = &mut app.add_session;
@@ -312,21 +312,21 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     if !app.link_form.open {
         return;
     }
-    let Some(unit) = app.unit(&app.link_form.unit_id).cloned() else {
+    let Some(workstream) = app.workstream(&app.link_form.workstream_id).cloned() else {
         app.link_form.open = false;
         return;
     };
     let candidates: Vec<(String, String)> = app
-        .active_units()
+        .active_workstreams()
         .into_iter()
-        .filter(|u| u.id != unit.id)
-        .map(|u| (u.id.clone(), app.unit_label(&u)))
+        .filter(|u| u.id != workstream.id)
+        .map(|u| (u.id.clone(), app.workstream_label(&u)))
         .collect();
     let mut open = true;
     let mut save = false;
 
-    show_modal(ctx, "Link Units", 440.0, &mut open, |ui| {
-            ui.label(RichText::new(app.unit_label(&unit)).strong().color(p.text));
+    show_modal(ctx, "Link Workstreams", 440.0, &mut open, |ui| {
+            ui.label(RichText::new(app.workstream_label(&workstream)).strong().color(p.text));
             ui.add_space(6.0);
             let form = &mut app.link_form;
             ui.horizontal(|ui| {
@@ -340,7 +340,7 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                 .as_ref()
                 .and_then(|t| candidates.iter().find(|(id, _)| id == t))
                 .map(|(_, l)| l.clone())
-                .unwrap_or_else(|| "Select a unit…".into());
+                .unwrap_or_else(|| "Select a workstream…".into());
             let combo_w = ui.available_width().min(380.0);
             egui::ComboBox::from_id_salt("link_target")
                 .selected_text(selected)
@@ -351,7 +351,7 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                     }
                 });
             if candidates.is_empty() {
-                ui.label(RichText::new("No other active units to link to.").size(12.0).color(p.text_muted));
+                ui.label(RichText::new("No other active workstreams to link to.").size(12.0).color(p.text_muted));
             }
             ui.add_space(4.0);
             ui.label(
@@ -386,7 +386,7 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
     if !app.attach_form.open {
         return;
     }
-    let unit_id = app.attach_form.unit_id.clone();
+    let workstream_id = app.attach_form.workstream_id.clone();
     let mut open = true;
     let mut pick: Option<String> = None;
 
@@ -404,7 +404,7 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
         let available: Vec<&Ticket> = app
             .tickets
             .iter()
-            .filter(|t| app.unit_for_ticket(&t.id).is_none())
+            .filter(|t| app.workstream_for_ticket(&t.id).is_none())
             .filter(|t| matches_ticket(t, &q))
             .take(50)
             .collect();
@@ -412,7 +412,7 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
             ui.set_width(ui.available_width());
             if available.is_empty() {
                 ui.label(
-                    RichText::new("No unattached tickets match. Tickets already in a unit are hidden.")
+                    RichText::new("No unattached tickets match. Tickets already in a workstream are hidden.")
                         .size(12.0)
                         .color(p.text_muted),
                 );
@@ -436,31 +436,31 @@ fn render_attach_ticket_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palett
         app.attach_form.open = false;
     }
     if let Some(tid) = pick {
-        app.attach_ticket(&unit_id, &tid);
+        app.attach_ticket(&workstream_id, &tid);
     }
 }
 
 fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    let Some(unit_id) = app.archive_form.unit_id.clone() else {
+    let Some(workstream_id) = app.archive_form.workstream_id.clone() else {
         return;
     };
-    let Some(unit) = app.unit(&unit_id).cloned() else {
+    let Some(workstream) = app.workstream(&workstream_id).cloned() else {
         app.archive_form = Default::default();
         return;
     };
-    if unit.status == UnitStatus::Archived {
+    if workstream.status == WorkstreamStatus::Archived {
         app.archive_form = Default::default();
         return;
     }
-    let has_ticket = unit.ticket_id.is_some();
-    let label = app.unit_label(&unit);
+    let has_ticket = workstream.ticket_id.is_some();
+    let label = app.workstream_label(&workstream);
     let mut open = true;
     let mut confirm = false;
 
-    show_modal(ctx, "Archive Unit", 520.0, &mut open, |ui| {
+    show_modal(ctx, "Archive Workstream", 520.0, &mut open, |ui| {
             ui.label(RichText::new(&label).strong().color(p.text));
             ui.label(
-                RichText::new("Running sessions will be stopped. Archived units leave the board and graph but can be restored.")
+                RichText::new("Running sessions will be stopped. Archived workstreams leave the board and graph but can be restored.")
                     .size(12.0)
                     .color(p.text_muted),
             );
@@ -556,12 +556,12 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
             let inspecting = form.inspecting;
             button_row(ui, |ui| {
                 ui.add_enabled_ui(!inspecting, |ui| {
-                    if danger_button(ui, "Archive Unit", p).clicked() {
+                    if danger_button(ui, "Archive Workstream", p).clicked() {
                         confirm = true;
                     }
                 });
                 if secondary_button(ui, "Cancel", p).clicked() {
-                    form.unit_id = None;
+                    form.workstream_id = None;
                 }
             });
         });
@@ -597,7 +597,7 @@ fn render_delete_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
             if let Some(wt) = &worktree {
                 ui.label(
                     RichText::new(format!(
-                        "Its git worktree at {wt} is left on disk. Archive the unit instead to clean it up safely."
+                        "Its git worktree at {wt} is left on disk. Archive the workstream instead to clean it up safely."
                     ))
                     .size(11.5)
                     .color(p.text_muted),

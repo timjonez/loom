@@ -34,6 +34,24 @@ pub struct TerminalViewState {
     is_dragged: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
+    /// Tracks whether `egui::Event::Paste` or `Key::V`/`Key::Paste` press was
+    /// observed for the current key press, so we can detect when `egui-winit`
+    /// swallowed a paste shortcut because the clipboard held no text (e.g. an image).
+    paste_or_v_pressed: bool,
+}
+
+/// Formats pasted text for the terminal, wrapping it in bracketed-paste escape
+/// sequences when `BRACKETED_PASTE` is enabled.
+pub fn format_paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        text.as_bytes().to_vec()
+    }
 }
 
 pub struct TerminalView<'a> {
@@ -44,6 +62,7 @@ pub struct TerminalView<'a> {
     font: TerminalFont,
     theme: TerminalTheme,
     bindings_layout: BindingsLayout,
+    empty_paste: Option<&'a mut Option<Modifiers>>,
 }
 
 impl Widget for TerminalView<'_> {
@@ -83,7 +102,16 @@ impl<'a> TerminalView<'a> {
             font: TerminalFont::default(),
             theme: TerminalTheme::default(),
             bindings_layout: BindingsLayout::new(),
+            empty_paste: None,
         }
+    }
+
+    /// Receives the modifiers of a paste shortcut that `egui-winit` swallowed
+    /// because the clipboard contained no text (e.g. an image or empty clipboard).
+    #[inline]
+    pub fn on_empty_paste(mut self, target: &'a mut Option<Modifiers>) -> Self {
+        self.empty_paste = Some(target);
+        self
     }
 
     #[inline]
@@ -152,14 +180,29 @@ impl<'a> TerminalView<'a> {
     }
 
     fn process_input(
-        self,
+        mut self,
         layout: &Response,
         state: &mut TerminalViewState,
     ) -> Self {
-        if !layout.has_focus() {
+        let has_focus = layout.has_focus();
+        let pointer_inside = layout.contains_pointer();
+        // Keys need focus, but the wheel scrolls whatever terminal the
+        // pointer is over, like any other scrollable area.
+        if !has_focus && !pointer_inside {
             return self;
         }
-        let pointer_inside = layout.contains_pointer();
+        let mut empty_paste = self.empty_paste.take();
+
+        if let Some(pos) = layout.hover_pos() {
+            let content = self.backend.last_content();
+            state.current_mouse_position_on_grid =
+                TerminalBackend::selection_point(
+                    pos.x - layout.rect.min.x,
+                    pos.y - layout.rect.min.y,
+                    &content.terminal_size,
+                    content.grid.display_offset(),
+                );
+        }
 
         let modifiers = layout.ctx.input(|i| i.modifiers);
         let events = layout.ctx.input(|i| i.events.clone());
@@ -167,28 +210,88 @@ impl<'a> TerminalView<'a> {
             let mut input_actions = vec![];
 
             match event {
+                egui::Event::Paste(_) => {
+                    if has_focus {
+                        state.paste_or_v_pressed = true;
+                        input_actions.push(process_keyboard_event(
+                            event,
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ));
+                    }
+                },
+                egui::Event::Key {
+                    key: key @ (Key::V | Key::Paste),
+                    pressed: true,
+                    modifiers: key_mods,
+                    ..
+                } => {
+                    if has_focus {
+                        state.paste_or_v_pressed = true;
+                        input_actions.push(process_keyboard_event(
+                            egui::Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: key_mods,
+                            },
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ));
+                    }
+                },
+                egui::Event::Key {
+                    key: key @ (Key::V | Key::Paste),
+                    pressed: false,
+                    modifiers: key_mods,
+                    ..
+                } => {
+                    if has_focus {
+                        let seen = std::mem::take(&mut state.paste_or_v_pressed);
+                        if !seen && (key_mods.command || key == Key::Paste) {
+                            if let Some(out) = empty_paste.as_deref_mut() {
+                                *out = Some(key_mods);
+                            } else if cfg!(not(any(target_os = "ios", target_os = "macos")))
+                                && !key_mods.shift
+                            {
+                                input_actions.push(InputAction::BackendCall(
+                                    BackendCommand::Write(vec![0x16]),
+                                ));
+                            }
+                        }
+                    }
+                },
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
-                | egui::Event::Copy
-                | egui::Event::Paste(_) => {
-                    input_actions.push(process_keyboard_event(
-                        event,
-                        self.backend,
-                        &self.bindings_layout,
-                        modifiers,
-                    ))
+                | egui::Event::Copy => {
+                    if has_focus {
+                        input_actions.push(process_keyboard_event(
+                            event,
+                            self.backend,
+                            &self.bindings_layout,
+                            modifiers,
+                        ))
+                    }
                 },
                 egui::Event::MouseWheel { .. }
                 | egui::Event::PointerButton { .. }
                 | egui::Event::PointerMoved(_)
                     if !pointer_inside => {},
-                egui::Event::MouseWheel { unit, delta, .. } => input_actions
-                    .push(process_mouse_wheel(
-                        state,
-                        self.font.font_type().size,
-                        unit,
-                        delta,
-                    )),
+                egui::Event::PointerButton { .. } if !has_focus => {},
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } => input_actions.push(process_mouse_wheel(
+                    state,
+                    self.font.font_type().size,
+                    unit,
+                    delta,
+                    modifiers,
+                )),
                 egui::Event::PointerButton {
                     button,
                     pressed,
@@ -373,14 +476,20 @@ fn process_keyboard_event(
         egui::Event::Paste(text) => InputAction::BackendCall(
             #[cfg(not(any(target_os = "ios", target_os = "macos")))]
             if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-                BackendCommand::Write(text.as_bytes().to_vec())
+                BackendCommand::Write(format_paste_bytes(
+                    &text,
+                    backend.last_content().terminal_mode,
+                ))
             } else {
                 // Hotfix - Send ^V when there's not selection on view.
                 BackendCommand::Write([0x16].to_vec())
             },
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             {
-                BackendCommand::Write(text.as_bytes().to_vec())
+                BackendCommand::Write(format_paste_bytes(
+                    &text,
+                    backend.last_content().terminal_mode,
+                ))
             },
         ),
         egui::Event::Copy => {
@@ -478,24 +587,28 @@ fn process_mouse_wheel(
     font_size: f32,
     unit: MouseWheelUnit,
     delta: Vec2,
+    modifiers: Modifiers,
 ) -> InputAction {
-    match unit {
+    let lines = match unit {
         MouseWheelUnit::Line => {
-            let lines = delta.y.signum() * delta.y.abs().ceil();
-            InputAction::BackendCall(BackendCommand::Scroll(lines as i32))
+            (delta.y.signum() * delta.y.abs().ceil()) as i32
         },
         MouseWheelUnit::Point => {
             state.scroll_pixels -= delta.y;
             let lines = (state.scroll_pixels / font_size).trunc();
             state.scroll_pixels %= font_size;
-            if lines != 0.0 {
-                InputAction::BackendCall(BackendCommand::Scroll(-lines as i32))
-            } else {
-                InputAction::Ignore
-            }
+            -lines as i32
         },
-        MouseWheelUnit::Page => InputAction::Ignore,
+        MouseWheelUnit::Page => 0,
+    };
+    if lines == 0 {
+        return InputAction::Ignore;
     }
+    InputAction::BackendCall(BackendCommand::MouseWheel(
+        lines,
+        modifiers,
+        state.current_mouse_position_on_grid,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

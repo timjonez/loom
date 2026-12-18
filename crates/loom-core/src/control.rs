@@ -3,15 +3,15 @@
 //! Any session (or external script) can connect to the Unix domain socket at
 //! `$LOOM_CONTROL_SOCK` (or [`default_socket_path`]) and exchange
 //! newline-delimited JSON requests and responses to inspect and manage Loom
-//! units and sessions.
+//! workstreams and sessions.
 
-use crate::models::{SessionStatus, UnitStatus};
+use crate::models::{SessionStatus, WorkstreamStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 
 pub const ENV_SESSION_ID: &str = "LOOM_SESSION_ID";
-pub const ENV_UNIT_ID: &str = "LOOM_UNIT_ID";
+pub const ENV_WORKSTREAM_ID: &str = "LOOM_WORKSTREAM_ID";
 pub const ENV_CONTROL_SOCK: &str = "LOOM_CONTROL_SOCK";
 
 pub fn default_socket_path() -> PathBuf {
@@ -72,7 +72,7 @@ impl ControlResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionView {
     pub id: String,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub host_id: String,
     pub title: String,
     pub status: SessionStatus,
@@ -85,37 +85,37 @@ pub struct SessionView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitView {
+pub struct WorkstreamView {
     pub id: String,
     pub title: String,
     pub ticket_id: Option<String>,
     pub default_host_id: String,
     pub default_cwd: String,
-    pub status: UnitStatus,
+    pub status: WorkstreamStatus,
     pub session_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitDetail {
-    pub unit: UnitView,
+pub struct WorkstreamDetail {
+    pub workstream: WorkstreamView,
     pub sessions: Vec<SessionView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UnitListParams {
+pub struct WorkstreamListParams {
     #[serde(default)]
     pub include_archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitGetParams {
-    pub unit_id: String,
+pub struct WorkstreamGetParams {
+    pub workstream_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitCreateParams {
+pub struct WorkstreamCreateParams {
     pub title: String,
     #[serde(default)]
     pub host_id: Option<String>,
@@ -125,7 +125,7 @@ pub struct UnitCreateParams {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionListParams {
     #[serde(default)]
-    pub unit_id: Option<String>,
+    pub workstream_id: Option<String>,
     #[serde(default)]
     pub status: Option<SessionStatus>,
     #[serde(default)]
@@ -143,7 +143,7 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionCreateParams {
-    pub unit_id: String,
+    pub workstream_id: String,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -226,7 +226,7 @@ pub struct WhoamiParams {
 pub struct WhoamiResult {
     pub socket: String,
     pub session: Option<SessionView>,
-    pub unit: Option<UnitView>,
+    pub workstream: Option<WorkstreamView>,
 }
 
 /// Default statuses waited on by `session.wait` when the caller omits them:

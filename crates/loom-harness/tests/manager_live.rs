@@ -2,7 +2,7 @@
 //! `cargo test -p loom-harness --test manager_live -- --ignored`
 
 use loom_core::hosts::local_host;
-use loom_core::models::{Session, SessionStatus, Unit, UnitStatus};
+use loom_core::models::{Session, SessionStatus, Workstream, WorkstreamStatus};
 use loom_core::store::SqliteStore;
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use std::time::Duration;
@@ -12,20 +12,20 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
     let store = SqliteStore::open_in_memory().unwrap();
     store.upsert_host(&local_host()).unwrap();
     store
-        .upsert_unit(&Unit {
+        .upsert_workstream(&Workstream {
             id: "u1".into(),
             title: "Live".into(),
             ticket_id: None,
             default_host_id: "local".into(),
             default_cwd: dir.into(),
-            status: UnitStatus::Active,
+            status: WorkstreamStatus::Active,
             created_at: 0,
             updated_at: 0,
         })
         .unwrap();
     let sess = Session {
         id: "s-live-shell".into(),
-        unit_id: "u1".into(),
+        workstream_id: "u1".into(),
         host_id: "local".into(),
         title: "live shell".into(),
         status: SessionStatus::Ready,

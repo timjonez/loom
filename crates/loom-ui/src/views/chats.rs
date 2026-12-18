@@ -7,14 +7,14 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
-/// Action triggered from a session card in a unit's left rail.
+/// Action triggered from a session card in a workstream's left rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionListAction {
     Select(String),
     Close(String),
 }
 
-/// Session cards for a unit's left rail. Returns any select or close action.
+/// Session cards for a workstream's left rail. Returns any select or close action.
 pub fn render_session_list(
     app: &LoomApp,
     ui: &mut egui::Ui,
@@ -157,7 +157,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
         .map(|h| h.ssh_uri.clone().unwrap_or_else(|| h.name.clone()))
         .unwrap_or_else(|| "local".into());
     let has_ticket = app
-        .unit(&sess.unit_id)
+        .workstream(&sess.workstream_id)
         .is_some_and(|u| u.ticket_id.is_some());
     let running = sess.status.is_running();
     let terminal = app.manager.terminal(&sess.id);
@@ -188,6 +188,14 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, hint) = if app.session_fullscreen {
+                        ("Exit Fullscreen", "Back to the workstream view (F11)")
+                    } else {
+                        ("Fullscreen", "Fill the window with this session (F11)")
+                    };
+                    if secondary_button(ui, label, p).on_hover_text(hint).clicked() {
+                        app.toggle_session_fullscreen();
+                    }
                     if running {
                         if secondary_button(ui, "Stop", p).clicked() {
                             app.stop_session(&sess.id);
@@ -220,24 +228,36 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
 
             match terminal {
                 Some(term) => {
-                    let mut backend = term.backend.lock().expect("terminal backend");
-                    let size = ui.available_size();
-                    egui::Frame::NONE
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(6))
-                        .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
-                        .show(ui, |ui| {
-                            let view = TerminalView::new(ui, &mut backend)
-                                .set_size(size - egui::vec2(14.0, 14.0))
-                                .set_theme(terminal_theme())
-                                .set_font(TerminalFont::new(FontSettings {
-                                    font_type: egui::FontId::monospace(13.0),
-                                }))
-                                .set_focus(app.focus_terminal);
-                            ui.add(view);
-                        });
+                    let mut empty_paste_mods: Option<egui::Modifiers> = None;
+                    let mode = {
+                        let mut backend = term.backend.lock().expect("terminal backend");
+                        let size = ui.available_size();
+                        egui::Frame::NONE
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(6))
+                            .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
+                            .show(ui, |ui| {
+                                let view = TerminalView::new(ui, &mut backend)
+                                    .set_size(size - egui::vec2(14.0, 14.0))
+                                    .set_theme(terminal_theme())
+                                    .set_font(TerminalFont::new(FontSettings {
+                                        font_type: egui::FontId::monospace(13.0),
+                                    }))
+                                    .set_focus(app.focus_terminal)
+                                    .on_empty_paste(&mut empty_paste_mods);
+                                ui.add(view);
+                            });
+                        backend.last_content().terminal_mode
+                    };
                     app.focus_terminal = false;
+                    if let Some(mods) = empty_paste_mods {
+                        app.paste_clipboard_image(&sess.id, mode, mods, ui.ctx().clone());
+                    }
+                    let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+                    if !dropped.is_empty() {
+                        app.drop_files_into_session(&sess.id, mode, dropped, ui.ctx().clone());
+                    }
                 }
                 None if running => {
                     ui.add_space(24.0);

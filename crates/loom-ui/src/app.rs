@@ -5,8 +5,8 @@ use eframe::egui;
 use loom_core::control::resolve_socket_path;
 use loom_core::hosts::local_host;
 use loom_core::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
-    UnitStatus,
+    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLink, WorkstreamLinkKind,
+    WorkstreamStatus,
 };
 use loom_core::store::SqliteStore;
 use loom_core::worktree::{
@@ -37,7 +37,7 @@ pub enum UiEvent {
     Banner(String),
     Reload,
     ArchiveInspected {
-        unit_id: String,
+        workstream_id: String,
         reports: Vec<WorktreeReport>,
     },
     TicketDetailsLoaded {
@@ -62,10 +62,10 @@ impl WorktreeReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TicketUnitFilter {
+pub enum TicketWorkstreamFilter {
     All,
-    HasUnit,
-    NoUnit,
+    HasWorkstream,
+    NoWorkstream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,12 +78,12 @@ pub enum BoardFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphSelection {
     None,
-    Unit(String),
+    Workstream(String),
     Session(String),
 }
 
 #[derive(Default)]
-pub struct NewUnitForm {
+pub struct NewWorkstreamForm {
     pub open: bool,
     pub ticket_query: String,
     pub ticket_id: Option<String>,
@@ -94,7 +94,7 @@ pub struct NewUnitForm {
 
 pub struct AddSessionForm {
     pub open: bool,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub title: String,
     pub host_id: String,
     pub cwd: String,
@@ -108,7 +108,7 @@ impl Default for AddSessionForm {
     fn default() -> Self {
         Self {
             open: false,
-            unit_id: String::new(),
+            workstream_id: String::new(),
             title: String::new(),
             host_id: "local".into(),
             cwd: String::new(),
@@ -125,18 +125,18 @@ pub enum LinkChoice {
     BlockedBy,
 }
 
-pub struct LinkUnitForm {
+pub struct LinkWorkstreamForm {
     pub open: bool,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub target_id: Option<String>,
     pub kind: LinkChoice,
 }
 
-impl Default for LinkUnitForm {
+impl Default for LinkWorkstreamForm {
     fn default() -> Self {
         Self {
             open: false,
-            unit_id: String::new(),
+            workstream_id: String::new(),
             target_id: None,
             kind: LinkChoice::Related,
         }
@@ -146,13 +146,13 @@ impl Default for LinkUnitForm {
 #[derive(Default)]
 pub struct AttachTicketForm {
     pub open: bool,
-    pub unit_id: String,
+    pub workstream_id: String,
     pub query: String,
 }
 
 #[derive(Default)]
 pub struct ArchiveForm {
-    pub unit_id: Option<String>,
+    pub workstream_id: Option<String>,
     pub inspecting: bool,
     pub reports: Vec<WorktreeReport>,
     pub post_summary: bool,
@@ -171,10 +171,10 @@ pub struct LoomApp {
     pub hosts: Vec<Host>,
     pub rex_status: Arc<Mutex<HashMap<String, bool>>>,
     pub tickets: Vec<Ticket>,
-    pub units: Vec<Unit>,
-    pub unit_links: Vec<UnitLink>,
+    pub workstreams: Vec<Workstream>,
+    pub workstream_links: Vec<WorkstreamLink>,
     pub sessions: Vec<Session>,
-    pub open_unit_id: Option<String>,
+    pub open_workstream_id: Option<String>,
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
     pub graph_link_drag: Option<String>,
@@ -185,10 +185,12 @@ pub struct LoomApp {
     pub graph_zoom: f32,
     /// Set to give the selected session's terminal keyboard focus.
     pub focus_terminal: bool,
+    /// Whether the selected session's terminal fills the whole window.
+    pub session_fullscreen: bool,
     pub status_banner: Option<String>,
-    pub new_unit: NewUnitForm,
+    pub new_workstream: NewWorkstreamForm,
     pub add_session: AddSessionForm,
-    pub link_form: LinkUnitForm,
+    pub link_form: LinkWorkstreamForm,
     pub attach_form: AttachTicketForm,
     pub archive_form: ArchiveForm,
     pub new_host_name: String,
@@ -215,7 +217,7 @@ pub struct LoomApp {
     pub tracker_assignee_filter: Option<String>,
     pub tracker_label_filter: Option<String>,
     pub tracker_open_only: bool,
-    pub tracker_unit_filter: TicketUnitFilter,
+    pub tracker_workstream_filter: TicketWorkstreamFilter,
     pub tracker_visible_limit: usize,
     pub selected_ticket_id: Option<String>,
     pub ticket_details_cache: HashMap<String, TicketDetails>,
@@ -296,10 +298,10 @@ impl LoomApp {
             hosts,
             rex_status: Arc::new(Mutex::new(HashMap::new())),
             tickets: Vec::new(),
-            units: Vec::new(),
-            unit_links: Vec::new(),
+            workstreams: Vec::new(),
+            workstream_links: Vec::new(),
             sessions: Vec::new(),
-            open_unit_id: None,
+            open_workstream_id: None,
             selected_session_id: None,
             graph_selection: GraphSelection::None,
             graph_link_drag: None,
@@ -308,10 +310,11 @@ impl LoomApp {
             graph_pan: egui::Vec2::new(40.0, 32.0),
             graph_zoom: 0.8,
             focus_terminal: false,
+            session_fullscreen: false,
             status_banner: None,
-            new_unit: NewUnitForm::default(),
+            new_workstream: NewWorkstreamForm::default(),
             add_session: AddSessionForm::default(),
-            link_form: LinkUnitForm::default(),
+            link_form: LinkWorkstreamForm::default(),
             attach_form: AttachTicketForm::default(),
             archive_form: ArchiveForm::default(),
             new_host_name: String::new(),
@@ -341,7 +344,7 @@ impl LoomApp {
             tracker_assignee_filter: None,
             tracker_label_filter: None,
             tracker_open_only: false,
-            tracker_unit_filter: TicketUnitFilter::All,
+            tracker_workstream_filter: TicketWorkstreamFilter::All,
             tracker_visible_limit: 100,
             selected_ticket_id: None,
             ticket_details_cache: HashMap::new(),
@@ -358,20 +361,20 @@ impl LoomApp {
 
     // ---- lookups ----
 
-    pub fn unit(&self, id: &str) -> Option<&Unit> {
-        self.units.iter().find(|u| u.id == id)
+    pub fn workstream(&self, id: &str) -> Option<&Workstream> {
+        self.workstreams.iter().find(|u| u.id == id)
     }
 
     pub fn ticket(&self, id: &str) -> Option<&Ticket> {
         self.tickets.iter().find(|t| t.id == id)
     }
 
-    pub fn ticket_for_unit(&self, unit: &Unit) -> Option<&Ticket> {
-        unit.ticket_id.as_deref().and_then(|t| self.ticket(t))
+    pub fn ticket_for_workstream(&self, workstream: &Workstream) -> Option<&Ticket> {
+        workstream.ticket_id.as_deref().and_then(|t| self.ticket(t))
     }
 
-    pub fn unit_for_ticket(&self, ticket_id: &str) -> Option<&Unit> {
-        self.units
+    pub fn workstream_for_ticket(&self, ticket_id: &str) -> Option<&Workstream> {
+        self.workstreams
             .iter()
             .find(|u| u.ticket_id.as_deref() == Some(ticket_id))
     }
@@ -380,33 +383,33 @@ impl LoomApp {
         self.sessions.iter().find(|s| s.id == id)
     }
 
-    /// Sessions in a unit, oldest first.
-    pub fn unit_sessions(&self, unit_id: &str) -> Vec<Session> {
+    /// Sessions in a workstream, oldest first.
+    pub fn workstream_sessions(&self, workstream_id: &str) -> Vec<Session> {
         let mut v: Vec<_> = self
             .sessions
             .iter()
-            .filter(|s| s.unit_id == unit_id)
+            .filter(|s| s.workstream_id == workstream_id)
             .cloned()
             .collect();
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         v
     }
 
-    pub fn active_units(&self) -> Vec<Unit> {
-        self.units
+    pub fn active_workstreams(&self) -> Vec<Workstream> {
+        self.workstreams
             .iter()
-            .filter(|u| u.status == UnitStatus::Active)
+            .filter(|u| u.status == WorkstreamStatus::Active)
             .cloned()
             .collect()
     }
 
-    /// Sessions belonging to active units.
+    /// Sessions belonging to active workstreams.
     pub fn active_sessions(&self) -> Vec<Session> {
         self.sessions
             .iter()
             .filter(|s| {
-                self.unit(&s.unit_id)
-                    .is_some_and(|u| u.status == UnitStatus::Active)
+                self.workstream(&s.workstream_id)
+                    .is_some_and(|u| u.status == WorkstreamStatus::Active)
             })
             .cloned()
             .collect()
@@ -422,21 +425,21 @@ impl LoomApp {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// "ENG-42 · Title" for ticketed units, otherwise the unit title.
-    pub fn unit_label(&self, unit: &Unit) -> String {
-        match self.ticket_for_unit(unit) {
-            Some(t) => format!("{} · {}", t.external_key, unit.title),
-            None => unit.title.clone(),
+    /// "ENG-42 · Title" for ticketed workstreams, otherwise the workstream title.
+    pub fn workstream_label(&self, workstream: &Workstream) -> String {
+        match self.ticket_for_workstream(workstream) {
+            Some(t) => format!("{} · {}", t.external_key, workstream.title),
+            None => workstream.title.clone(),
         }
     }
 
-    /// Active units with a `blocks` link pointing at `unit_id`.
-    pub fn blocked_by(&self, unit_id: &str) -> Vec<Unit> {
-        self.unit_links
+    /// Active workstreams with a `blocks` link pointing at `workstream_id`.
+    pub fn blocked_by(&self, workstream_id: &str) -> Vec<Workstream> {
+        self.workstream_links
             .iter()
-            .filter(|l| l.kind == UnitLinkKind::Blocks && l.to_unit_id == unit_id)
-            .filter_map(|l| self.unit(&l.from_unit_id))
-            .filter(|u| u.status == UnitStatus::Active)
+            .filter(|l| l.kind == WorkstreamLinkKind::Blocks && l.to_workstream_id == workstream_id)
+            .filter_map(|l| self.workstream(&l.from_workstream_id))
+            .filter(|u| u.status == WorkstreamStatus::Active)
             .cloned()
             .collect()
     }
@@ -465,8 +468,8 @@ impl LoomApp {
             match ev {
                 UiEvent::Banner(msg) => self.status_banner = Some(msg),
                 UiEvent::Reload => {}
-                UiEvent::ArchiveInspected { unit_id, reports } => {
-                    if self.archive_form.unit_id.as_deref() == Some(unit_id.as_str()) {
+                UiEvent::ArchiveInspected { workstream_id, reports } => {
+                    if self.archive_form.workstream_id.as_deref() == Some(workstream_id.as_str()) {
                         self.archive_form.inspecting = false;
                         self.archive_form.reports = reports;
                     }
@@ -502,17 +505,17 @@ impl LoomApp {
     pub fn reload(&mut self) {
         self.hosts = self.store.list_hosts().unwrap_or_default();
         self.tickets = self.store.list_tickets().unwrap_or_default();
-        self.units = self.store.list_units(true).unwrap_or_default();
-        self.unit_links = self.store.list_unit_links().unwrap_or_default();
+        self.workstreams = self.store.list_workstreams(true).unwrap_or_default();
+        self.workstream_links = self.store.list_workstream_links().unwrap_or_default();
         self.sessions = self.store.list_sessions(None).unwrap_or_default();
         if let Some(sid) = &self.selected_session_id
             && !self.sessions.iter().any(|s| &s.id == sid)
         {
             self.selected_session_id = None;
         }
-        if let Some(uid) = &self.open_unit_id
-            && !self.units.iter().any(|u| &u.id == uid) {
-                self.open_unit_id = None;
+        if let Some(uid) = &self.open_workstream_id
+            && !self.workstreams.iter().any(|u| &u.id == uid) {
+                self.open_workstream_id = None;
             }
     }
 
@@ -523,20 +526,20 @@ impl LoomApp {
         self.focus_terminal = true;
     }
 
-    /// Opens a unit's detail modal, selecting `session` or keeping the current
-    /// selection if it belongs to this unit.
-    pub fn open_unit(&mut self, unit_id: &str, session: Option<&str>) {
-        self.open_unit_id = Some(unit_id.to_string());
+    /// Opens a workstream's detail modal, selecting `session` or keeping the current
+    /// selection if it belongs to this workstream.
+    pub fn open_workstream(&mut self, workstream_id: &str, session: Option<&str>) {
+        self.open_workstream_id = Some(workstream_id.to_string());
         let target = session.map(str::to_string).or_else(|| {
             let keep = self
                 .selected_session_id
                 .as_deref()
                 .and_then(|sid| self.session(sid))
-                .is_some_and(|s| s.unit_id == unit_id);
+                .is_some_and(|s| s.workstream_id == workstream_id);
             if keep {
                 self.selected_session_id.clone()
             } else {
-                self.unit_sessions(unit_id).last().map(|s| s.id.clone())
+                self.workstream_sessions(workstream_id).last().map(|s| s.id.clone())
             }
         });
         match target {
@@ -545,31 +548,62 @@ impl LoomApp {
         }
     }
 
-    pub fn close_unit(&mut self) {
-        self.open_unit_id = None;
+    pub fn close_workstream(&mut self) {
+        self.open_workstream_id = None;
+        self.session_fullscreen = false;
     }
 
-    /// Whether a secondary dialog modal is currently open above the main UI / unit modal.
+    /// The session shown in the open workstream's terminal pane, if any.
+    pub fn open_session(&self) -> Option<&Session> {
+        let uid = self.open_workstream_id.as_deref()?;
+        let sid = self.selected_session_id.as_deref()?;
+        self.session(sid).filter(|s| s.workstream_id == uid)
+    }
+
+    /// The session currently filling the window, if fullscreen is active and
+    /// still has a session to show.
+    pub fn fullscreen_session(&self) -> Option<&Session> {
+        if self.session_fullscreen {
+            self.open_session()
+        } else {
+            None
+        }
+    }
+
+    /// Toggles fullscreen for the open workstream's selected session. Does nothing
+    /// when no session is open.
+    pub fn toggle_session_fullscreen(&mut self) {
+        if self.session_fullscreen {
+            self.session_fullscreen = false;
+        } else if self.open_session().is_some() {
+            self.session_fullscreen = true;
+        } else {
+            return;
+        }
+        self.focus_terminal = true;
+    }
+
+    /// Whether a secondary dialog modal is currently open above the main UI / workstream modal.
     pub fn has_sub_modal(&self) -> bool {
-        self.new_unit.open
+        self.new_workstream.open
             || self.add_session.open
             || self.link_form.open
             || self.attach_form.open
-            || self.archive_form.unit_id.is_some()
+            || self.archive_form.workstream_id.is_some()
             || self.pending_delete_session_id.is_some()
     }
 
-    // ---- units ----
+    // ---- workstreams ----
 
-    pub fn open_new_unit(&mut self, ticket_id: Option<String>) {
+    pub fn open_new_workstream(&mut self, ticket_id: Option<String>) {
         if let Some(tid) = &ticket_id
-            && let Some(u) = self.unit_for_ticket(tid) {
+            && let Some(u) = self.workstream_for_ticket(tid) {
                 let uid = u.id.clone();
-                self.open_unit(&uid, None);
+                self.open_workstream(&uid, None);
                 return;
             }
         let host_id = "local".to_string();
-        self.new_unit = NewUnitForm {
+        self.new_workstream = NewWorkstreamForm {
             open: true,
             ticket_query: String::new(),
             title: ticket_id
@@ -583,18 +617,18 @@ impl LoomApp {
         };
     }
 
-    pub fn create_unit_from_form(&mut self) {
-        let form = &self.new_unit;
+    pub fn create_workstream_from_form(&mut self) {
+        let form = &self.new_workstream;
         if let Some(tid) = &form.ticket_id
-            && let Some(u) = self.unit_for_ticket(tid) {
+            && let Some(u) = self.workstream_for_ticket(tid) {
                 let uid = u.id.clone();
-                self.new_unit.open = false;
-                self.open_unit(&uid, None);
+                self.new_workstream.open = false;
+                self.open_workstream(&uid, None);
                 return;
             }
         let cwd = form.cwd.trim().to_string();
         if cwd.is_empty() {
-            self.status_banner = Some("Set a working directory for the unit.".into());
+            self.status_banner = Some("Set a working directory for the workstream.".into());
             return;
         }
         let title = match form.title.trim() {
@@ -603,79 +637,79 @@ impl LoomApp {
                 .as_deref()
                 .and_then(|t| self.ticket(t))
                 .map(|t| t.title.clone())
-                .unwrap_or_else(|| "Untitled unit".into()),
+                .unwrap_or_else(|| "Untitled workstream".into()),
             t => t.to_string(),
         };
         let now = Utc::now().timestamp();
-        let unit = Unit {
+        let workstream = Workstream {
             id: format!("u-{}", uuid::Uuid::new_v4()),
             title,
             ticket_id: form.ticket_id.clone(),
             default_host_id: form.host_id.clone(),
             default_cwd: cwd,
-            status: UnitStatus::Active,
+            status: WorkstreamStatus::Active,
             created_at: now,
             updated_at: now,
         };
-        match self.store.upsert_unit(&unit) {
+        match self.store.upsert_workstream(&workstream) {
             Ok(()) => {
-                self.new_unit.open = false;
+                self.new_workstream.open = false;
                 self.reload();
-                self.open_unit(&unit.id, None);
-                self.open_add_session(&unit.id);
+                self.open_workstream(&workstream.id, None);
+                self.open_add_session(&workstream.id);
             }
-            Err(e) => self.status_banner = Some(format!("Could not create unit: {e:#}")),
+            Err(e) => self.status_banner = Some(format!("Could not create workstream: {e:#}")),
         }
     }
 
-    pub fn attach_ticket(&mut self, unit_id: &str, ticket_id: &str) {
+    pub fn attach_ticket(&mut self, workstream_id: &str, ticket_id: &str) {
         let now = Utc::now().timestamp();
-        match self.store.set_unit_ticket(unit_id, Some(ticket_id), now) {
+        match self.store.set_workstream_ticket(workstream_id, Some(ticket_id), now) {
             Ok(()) => self.attach_form.open = false,
             Err(e) => self.status_banner = Some(format!("Could not attach ticket: {e:#}")),
         }
         self.reload();
     }
 
-    pub fn detach_ticket(&mut self, unit_id: &str) {
+    pub fn detach_ticket(&mut self, workstream_id: &str) {
         let now = Utc::now().timestamp();
-        if let Err(e) = self.store.set_unit_ticket(unit_id, None, now) {
+        if let Err(e) = self.store.set_workstream_ticket(workstream_id, None, now) {
             self.status_banner = Some(format!("Could not detach ticket: {e:#}"));
         }
         self.reload();
     }
 
-    pub fn unarchive_unit(&mut self, unit_id: &str) {
+    pub fn unarchive_workstream(&mut self, workstream_id: &str) {
         let now = Utc::now().timestamp();
-        let _ = self.store.set_unit_status(unit_id, UnitStatus::Active, now);
+        let _ = self.store.set_workstream_status(workstream_id, WorkstreamStatus::Active, now);
         self.reload();
     }
 
     // ---- links ----
 
-    pub fn open_link_form(&mut self, unit_id: &str, target: Option<String>) {
+    pub fn open_link_form(&mut self, workstream_id: &str, target: Option<String>) {
         let kind = target
             .as_deref()
-            .and_then(|t| self.existing_link(unit_id, t))
+            .and_then(|t| self.existing_link(workstream_id, t))
             .unwrap_or(LinkChoice::Related);
-        self.link_form = LinkUnitForm {
+        self.link_form = LinkWorkstreamForm {
             open: true,
-            unit_id: unit_id.to_string(),
+            workstream_id: workstream_id.to_string(),
             target_id: target,
             kind,
         };
     }
 
-    fn existing_link(&self, unit_id: &str, other: &str) -> Option<LinkChoice> {
-        self.unit_links.iter().find_map(|l| {
-            match (l.from_unit_id == unit_id, l.to_unit_id == unit_id) {
-                (true, false) if l.to_unit_id == other => Some(match l.kind {
-                    UnitLinkKind::Related => LinkChoice::Related,
-                    UnitLinkKind::Blocks => LinkChoice::Blocks,
+    fn existing_link(&self, workstream_id: &str, other: &str) -> Option<LinkChoice> {
+        self.workstream_links.iter().find_map(|l| {
+            match (l.from_workstream_id == workstream_id, l.to_workstream_id == workstream_id) {
+                (true, false) if l.to_workstream_id == other => Some(match l.kind {
+                    WorkstreamLinkKind::Related => LinkChoice::Related,
+                    WorkstreamLinkKind::Blocks => LinkChoice::Blocks,
                 }),
-                (false, true) if l.from_unit_id == other => Some(match l.kind {
-                    UnitLinkKind::Related => LinkChoice::Related,
-                    UnitLinkKind::Blocks => LinkChoice::BlockedBy,
+                (false, true) if l.from_workstream_id == other => Some(match l.kind {
+                    WorkstreamLinkKind::Related => LinkChoice::Related,
+                    WorkstreamLinkKind::Blocks => LinkChoice::BlockedBy,
                 }),
                 _ => None,
             }
@@ -686,52 +720,52 @@ impl LoomApp {
         let Some(target) = self.link_form.target_id.clone() else {
             return;
         };
-        let this = self.link_form.unit_id.clone();
+        let this = self.link_form.workstream_id.clone();
         let (from, to, kind) = match self.link_form.kind {
-            LinkChoice::Related => (this, target, UnitLinkKind::Related),
-            LinkChoice::Blocks => (this, target, UnitLinkKind::Blocks),
-            LinkChoice::BlockedBy => (target, this, UnitLinkKind::Blocks),
+            LinkChoice::Related => (this, target, WorkstreamLinkKind::Related),
+            LinkChoice::Blocks => (this, target, WorkstreamLinkKind::Blocks),
+            LinkChoice::BlockedBy => (target, this, WorkstreamLinkKind::Blocks),
         };
-        match self.store.upsert_unit_link(&UnitLink {
-            from_unit_id: from,
-            to_unit_id: to,
+        match self.store.upsert_workstream_link(&WorkstreamLink {
+            from_workstream_id: from,
+            to_workstream_id: to,
             kind,
         }) {
             Ok(()) => self.link_form.open = false,
-            Err(e) => self.status_banner = Some(format!("Could not link units: {e:#}")),
+            Err(e) => self.status_banner = Some(format!("Could not link workstreams: {e:#}")),
         }
         self.reload();
     }
 
     pub fn remove_link(&mut self, from: &str, to: &str) {
-        let _ = self.store.remove_unit_link(from, to);
+        let _ = self.store.remove_workstream_link(from, to);
         self.reload();
     }
 
     // ---- sessions ----
 
-    pub fn open_add_session(&mut self, unit_id: &str) {
-        let Some(unit) = self.unit(unit_id).cloned() else {
+    pub fn open_add_session(&mut self, workstream_id: &str) {
+        let Some(workstream) = self.workstream(workstream_id).cloned() else {
             return;
         };
         self.add_session = AddSessionForm {
             open: true,
-            unit_id: unit.id.clone(),
-            host_id: unit.default_host_id.clone(),
-            cwd: unit.default_cwd.clone(),
+            workstream_id: workstream.id.clone(),
+            host_id: workstream.default_host_id.clone(),
+            cwd: workstream.default_cwd.clone(),
             ..AddSessionForm::default()
         };
         self.probe_worktree_default();
     }
 
-    /// Changes the add-session host, re-deriving cwd: the unit default when
-    /// returning to the unit's host, else the host's `default_repo_root`.
+    /// Changes the add-session host, re-deriving cwd: the workstream default when
+    /// returning to the workstream's host, else the host's `default_repo_root`.
     pub fn set_add_session_host(&mut self, host_id: String) {
-        let Some(unit) = self.unit(&self.add_session.unit_id).cloned() else {
+        let Some(workstream) = self.workstream(&self.add_session.workstream_id).cloned() else {
             return;
         };
-        if host_id == unit.default_host_id {
-            self.add_session.cwd = unit.default_cwd.clone();
+        if host_id == workstream.default_host_id {
+            self.add_session.cwd = workstream.default_cwd.clone();
         } else if let Some(root) = self.host(&host_id).and_then(|h| h.default_repo_root.clone()) {
             self.add_session.cwd = root;
         }
@@ -753,8 +787,8 @@ impl LoomApp {
     }
 
     pub fn create_session_from_form(&mut self) {
-        let Some(unit) = self.unit(&self.add_session.unit_id).cloned() else {
-            self.status_banner = Some("Unit no longer exists.".into());
+        let Some(workstream) = self.workstream(&self.add_session.workstream_id).cloned() else {
+            self.status_banner = Some("Workstream no longer exists.".into());
             return;
         };
         let form = &self.add_session;
@@ -764,7 +798,7 @@ impl LoomApp {
             return;
         }
         let title = match form.title.trim() {
-            "" => format!("Session {}", self.unit_sessions(&unit.id).len() + 1),
+            "" => format!("Session {}", self.workstream_sessions(&workstream.id).len() + 1),
             t => t.to_string(),
         };
         let host = self
@@ -775,7 +809,7 @@ impl LoomApp {
         let sid = format!("s-{}", uuid::Uuid::new_v4());
 
         let worktree_path = if form.use_worktree {
-            match create_session_worktree(&host, &cwd, &unit, &sid) {
+            match create_session_worktree(&host, &cwd, &workstream, &sid) {
                 Ok(wt) => Some(wt.path),
                 Err(err) => {
                     self.status_banner = Some(format!("Worktree skipped: {err:#}"));
@@ -788,7 +822,7 @@ impl LoomApp {
 
         let sess = Session {
             id: sid.clone(),
-            unit_id: unit.id.clone(),
+            workstream_id: workstream.id.clone(),
             host_id: host.id.clone(),
             title,
             status: SessionStatus::Ready,
@@ -803,14 +837,14 @@ impl LoomApp {
             self.status_banner = Some(format!("Could not create session: {e:#}"));
             return;
         }
-        let _ = self.store.upsert_unit(&Unit {
+        let _ = self.store.upsert_workstream(&Workstream {
             updated_at: now,
-            ..unit.clone()
+            ..workstream.clone()
         });
         self.add_session.open = false;
         self.add_session.title.clear();
         self.reload();
-        self.open_unit(&unit.id, Some(&sid));
+        self.open_workstream(&workstream.id, Some(&sid));
         self.launch_session_obj(sess);
     }
 
@@ -858,6 +892,81 @@ impl LoomApp {
         });
     }
 
+    /// Reads an image from the system clipboard and delivers its path to the
+    /// session (or falls back to `^V` when the clipboard has no image).
+    pub fn paste_clipboard_image(
+        &self,
+        sid: &str,
+        mode: loom_term::TerminalMode,
+        modifiers: egui::Modifiers,
+        ctx: egui::Context,
+    ) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        let mgr = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        let sid = sid.to_string();
+        self.runtime.spawn(async move {
+            let img = tokio::task::spawn_blocking(crate::clipboard::read_clipboard_image)
+                .await
+                .ok()
+                .flatten();
+            if let Some((bytes, ext)) = img {
+                crate::clipboard::deliver_bytes_to_session(
+                    mgr, sid, host, mode, bytes, ext, tx, ctx,
+                )
+                .await;
+            } else if cfg!(not(any(target_os = "ios", target_os = "macos"))) && !modifiers.shift {
+                let _ = mgr.write_input(&sid, vec![0x16]);
+            }
+        });
+    }
+
+    /// Pastes dropped files into a running session, uploading to remote hosts first.
+    pub fn drop_files_into_session(
+        &self,
+        sid: &str,
+        mode: loom_term::TerminalMode,
+        files: Vec<egui::DroppedFile>,
+        ctx: egui::Context,
+    ) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        for file in files {
+            let mgr = self.manager.clone();
+            let tx = self.ui_tx.clone();
+            let sid = sid.to_string();
+            let host = host.clone();
+            let ctx = ctx.clone();
+            if let Some(path) = file.path {
+                self.runtime.spawn(async move {
+                    crate::clipboard::deliver_file_to_session(
+                        mgr, sid, host, mode, path, tx, ctx,
+                    )
+                    .await;
+                });
+            } else if let Some(bytes) = file.bytes {
+                self.runtime.spawn(async move {
+                    crate::clipboard::deliver_bytes_to_session(
+                        mgr,
+                        sid,
+                        host,
+                        mode,
+                        bytes.to_vec(),
+                        "png",
+                        tx,
+                        ctx,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
     /// Reconnects to the sessions that were running when Loom last closed.
     pub fn reattach_running_sessions(&self) {
         let targets: Vec<(Session, Host)> = self
@@ -886,21 +995,24 @@ impl LoomApp {
         {
             self.stop_session(sid);
         }
-        let next_selection = self.session(sid).map(|s| s.unit_id.clone()).and_then(|uid| {
-            if self.open_unit_id.as_deref() != Some(uid.as_str())
-                || self.selected_session_id.as_deref() != Some(sid)
-            {
-                return None;
-            }
-            let list = self.unit_sessions(&uid);
-            let idx = list.iter().position(|s| s.id == sid)?;
-            let rest: Vec<_> = list.into_iter().filter(|s| s.id != sid).collect();
-            if rest.is_empty() {
-                None
-            } else {
-                Some(rest[idx.min(rest.len() - 1)].id.clone())
-            }
-        });
+        let next_selection = self
+            .session(sid)
+            .map(|s| s.workstream_id.clone())
+            .and_then(|wid| {
+                if self.open_workstream_id.as_deref() != Some(wid.as_str())
+                    || self.selected_session_id.as_deref() != Some(sid)
+                {
+                    return None;
+                }
+                let list = self.workstream_sessions(&wid);
+                let idx = list.iter().position(|s| s.id == sid)?;
+                let rest: Vec<_> = list.into_iter().filter(|s| s.id != sid).collect();
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest[idx.min(rest.len() - 1)].id.clone())
+                }
+            });
         let _ = self.store.delete_session(sid);
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
@@ -923,11 +1035,11 @@ impl LoomApp {
             return;
         };
         let Some(ticket) = self
-            .unit(&sess.unit_id)
-            .and_then(|u| self.ticket_for_unit(u))
+            .workstream(&sess.workstream_id)
+            .and_then(|u| self.ticket_for_workstream(u))
             .cloned()
         else {
-            self.status_banner = Some("This unit has no ticket to post to.".into());
+            self.status_banner = Some("This workstream has no ticket to post to.".into());
             return;
         };
         let body = format!(
@@ -1121,13 +1233,13 @@ impl LoomApp {
 
     /// Opens the archive dialog and inspects each session worktree in the
     /// background for uncommitted or unpushed work.
-    pub fn open_archive(&mut self, unit_id: &str) {
-        let Some(unit) = self.unit(unit_id).cloned() else {
+    pub fn open_archive(&mut self, workstream_id: &str) {
+        let Some(workstream) = self.workstream(workstream_id).cloned() else {
             return;
         };
-        let has_ticket = unit.ticket_id.is_some();
+        let has_ticket = workstream.ticket_id.is_some();
         let targets: Vec<(Session, Host)> = self
-            .unit_sessions(unit_id)
+            .workstream_sessions(workstream_id)
             .into_iter()
             .filter(|s| s.worktree_path.is_some())
             .map(|s| {
@@ -1136,7 +1248,7 @@ impl LoomApp {
             })
             .collect();
         self.archive_form = ArchiveForm {
-            unit_id: Some(unit_id.to_string()),
+            workstream_id: Some(workstream_id.to_string()),
             inspecting: !targets.is_empty(),
             reports: Vec::new(),
             post_summary: has_ticket,
@@ -1147,7 +1259,7 @@ impl LoomApp {
             return;
         }
         let tx = self.ui_tx.clone();
-        let uid = unit_id.to_string();
+        let uid = workstream_id.to_string();
         self.runtime.spawn(async move {
             let reports = tokio::task::spawn_blocking(move || {
                 targets
@@ -1168,7 +1280,7 @@ impl LoomApp {
             .unwrap_or_default();
             let _ = tx
                 .send(UiEvent::ArchiveInspected {
-                    unit_id: uid,
+                    workstream_id: uid,
                     reports,
                 })
                 .await;
@@ -1177,21 +1289,21 @@ impl LoomApp {
 
     pub fn confirm_archive(&mut self) {
         let form = std::mem::take(&mut self.archive_form);
-        let Some(unit_id) = form.unit_id else {
+        let Some(workstream_id) = form.workstream_id else {
             return;
         };
-        let Some(unit) = self.unit(&unit_id).cloned() else {
+        let Some(workstream) = self.workstream(&workstream_id).cloned() else {
             return;
         };
 
         // Summarize before stopping, while the terminals are still there.
         if form.post_summary
-            && let Some(ticket) = self.ticket_for_unit(&unit).cloned() {
-                let body = self.unit_summary(&unit);
+            && let Some(ticket) = self.ticket_for_workstream(&workstream).cloned() {
+                let body = self.workstream_summary(&workstream);
                 self.post_comment(ticket, body);
             }
 
-        for s in self.unit_sessions(&unit_id) {
+        for s in self.workstream_sessions(&workstream_id) {
             if s.status.is_running() {
                 self.stop_session(&s.id);
             }
@@ -1207,13 +1319,13 @@ impl LoomApp {
         };
 
         let now = Utc::now().timestamp();
-        let _ = self.store.set_unit_status(&unit_id, UnitStatus::Archived, now);
-        if self.open_unit_id.as_deref() == Some(unit_id.as_str()) {
-            self.open_unit_id = None;
+        let _ = self.store.set_workstream_status(&workstream_id, WorkstreamStatus::Archived, now);
+        if self.open_workstream_id.as_deref() == Some(workstream_id.as_str()) {
+            self.open_workstream_id = None;
         }
         self.reload();
 
-        let title = unit.title.clone();
+        let title = workstream.title.clone();
         if to_remove.is_empty() {
             self.status_banner = Some(format!("Archived \"{title}\"."));
             return;
@@ -1260,9 +1372,9 @@ impl LoomApp {
         terminal_excerpt(&text)
     }
 
-    fn unit_summary(&self, unit: &Unit) -> String {
-        let mut body = format!("**Loom Unit: {}**\n", unit.title);
-        for s in self.unit_sessions(&unit.id) {
+    fn workstream_summary(&self, workstream: &Workstream) -> String {
+        let mut body = format!("**Loom Workstream: {}**\n", workstream.title);
+        for s in self.workstream_sessions(&workstream.id) {
             body.push_str(&format!(
                 "\n### {} ({})\n\n{}\n",
                 s.title,
@@ -1315,6 +1427,13 @@ impl LoomApp {
 
 impl eframe::App for LoomApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+
+impl LoomApp {
+    /// Renders one frame of the whole window.
+    pub fn render(&mut self, ctx: &egui::Context) {
         if !self.theme_configured {
             configure_theme(ctx);
             self.theme_configured = true;
@@ -1324,10 +1443,23 @@ impl eframe::App for LoomApp {
         // With a terminal or text field focused, keys belong to it.
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
         if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
-            self.open_new_unit(None);
+            self.open_new_workstream(None);
+        }
+        // F11 toggles session fullscreen. Consumed here so the terminal
+        // doesn't also receive it.
+        if !self.has_sub_modal()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11))
+        {
+            self.toggle_session_fullscreen();
         }
 
         let p = palette();
+        if render_fullscreen_session(self, ctx, &p) {
+            modals::render_modals(self, ctx, &p);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+
         egui::SidePanel::left("loom_sidebar")
             .exact_width(248.0)
             .resizable(false)
@@ -1390,6 +1522,24 @@ pub fn render_tab(app: &mut LoomApp, ui: &mut egui::Ui, p: &crate::theme::Palett
         Tab::Tracker => tracker::render_tracker(app, ui, p),
         Tab::Settings => settings::render_settings(app, ui, p),
     }
+}
+
+/// Renders the fullscreen session, if one is active, in place of the regular
+/// layout. Returns whether it did.
+pub fn render_fullscreen_session(
+    app: &mut LoomApp,
+    ctx: &egui::Context,
+    p: &crate::theme::Palette,
+) -> bool {
+    let Some(sess) = app.fullscreen_session().cloned() else {
+        // The session went away (deleted, workstream closed): fall back to normal.
+        app.session_fullscreen = false;
+        return false;
+    };
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(p.bg))
+        .show(ctx, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
+    true
 }
 
 fn dirs_db_path() -> PathBuf {
@@ -1462,76 +1612,76 @@ mod tests {
     }
 
     #[test]
-    fn unit_workflow_end_to_end() {
+    fn workstream_workflow_end_to_end() {
         let mut app = app_with_data();
         render_all(&mut app);
 
-        // New ticketed unit; the add-session form opens prefilled.
-        app.open_new_unit(Some("linear:1".into()));
-        assert_eq!(app.new_unit.title, "Linear work");
-        app.new_unit.cwd = "/tmp".into();
-        app.create_unit_from_form();
-        let uid = app.open_unit_id.clone().expect("unit opened");
+        // New ticketed workstream; the add-session form opens prefilled.
+        app.open_new_workstream(Some("linear:1".into()));
+        assert_eq!(app.new_workstream.title, "Linear work");
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let uid = app.open_workstream_id.clone().expect("workstream opened");
         assert!(app.add_session.open);
         assert_eq!(app.add_session.cwd, "/tmp");
 
         app.skip_launch = true;
         app.add_session.use_worktree = false;
         app.create_session_from_form();
-        assert_eq!(app.unit_sessions(&uid).len(), 1);
-        assert_eq!(app.unit_sessions(&uid)[0].title, "Session 1");
+        assert_eq!(app.workstream_sessions(&uid).len(), 1);
+        assert_eq!(app.workstream_sessions(&uid)[0].title, "Session 1");
         assert!(app.selected_session_id.is_some());
 
-        // Starting a unit for the same ticket reopens it instead.
-        app.open_unit_id = None;
-        app.open_new_unit(Some("linear:1".into()));
-        assert!(!app.new_unit.open);
-        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+        // Starting a workstream for the same ticket reopens it instead.
+        app.open_workstream_id = None;
+        app.open_new_workstream(Some("linear:1".into()));
+        assert!(!app.new_workstream.open);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
-        // One-off unit blocked by the ticketed one.
-        app.open_new_unit(None);
-        app.new_unit.title = "Scratch".into();
-        app.new_unit.cwd = "/tmp".into();
-        app.create_unit_from_form();
-        let one_off = app.open_unit_id.clone().unwrap();
+        // One-off workstream blocked by the ticketed one.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Scratch".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let one_off = app.open_workstream_id.clone().unwrap();
         app.open_link_form(&one_off, Some(uid.clone()));
         app.link_form.kind = LinkChoice::BlockedBy;
         app.save_link_form();
         assert_eq!(app.blocked_by(&one_off).len(), 1);
 
         render_all(&mut app);
-        app.open_unit_id = Some(uid.clone());
+        app.open_workstream_id = Some(uid.clone());
         render_all(&mut app);
 
         // Detach and re-attach the ticket to the one-off.
         app.detach_ticket(&uid);
         app.attach_ticket(&one_off, "linear:1");
-        assert_eq!(app.unit(&one_off).unwrap().ticket_id.as_deref(), Some("linear:1"));
+        assert_eq!(app.workstream(&one_off).unwrap().ticket_id.as_deref(), Some("linear:1"));
 
         // Archive without worktrees.
         app.open_archive(&uid);
         assert!(!app.archive_form.inspecting);
         app.confirm_archive();
-        assert_eq!(app.unit(&uid).unwrap().status, UnitStatus::Archived);
+        assert_eq!(app.workstream(&uid).unwrap().status, WorkstreamStatus::Archived);
         assert!(app.blocked_by(&one_off).is_empty(), "archived blockers don't count");
         render_all(&mut app);
     }
 
     #[test]
-    fn unit_modal_preserves_tab_and_closes_on_escape() {
+    fn workstream_modal_preserves_tab_and_closes_on_escape() {
         let mut app = app_with_data();
-        app.open_new_unit(Some("linear:1".into()));
-        app.new_unit.cwd = "/tmp".into();
-        app.create_unit_from_form();
-        let uid = app.open_unit_id.clone().expect("unit opened");
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let uid = app.open_workstream_id.clone().expect("workstream opened");
         app.add_session.open = false;
-        app.close_unit();
+        app.close_workstream();
 
-        // Opening a unit from Graph keeps Graph active underneath the modal.
+        // Opening a workstream from Graph keeps Graph active underneath the modal.
         app.tab = Tab::Graph;
-        app.open_unit(&uid, None);
+        app.open_workstream(&uid, None);
         assert_eq!(app.tab, Tab::Graph);
-        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
         let ctx = egui::Context::default();
         configure_theme(&ctx);
@@ -1547,7 +1697,7 @@ mod tests {
             input
         };
 
-        // Escape does not dismiss the unit modal while a sub-modal is open.
+        // Escape does not dismiss the workstream modal while a sub-modal is open.
         app.open_add_session(&uid);
         assert!(app.has_sub_modal());
         let _ = ctx.run(escape_input(), |ctx| {
@@ -1555,17 +1705,82 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
             modals::render_modals(&mut app, ctx, &p);
         });
-        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
-        // Once sub-modal closes, Escape dismisses the unit modal.
+        // Once sub-modal closes, Escape dismisses the workstream modal.
         app.add_session.open = false;
         let _ = ctx.run(escape_input(), |ctx| {
             let p = palette();
             egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
             modals::render_modals(&mut app, ctx, &p);
         });
-        assert!(app.open_unit_id.is_none());
+        assert!(app.open_workstream_id.is_none());
         assert_eq!(app.tab, Tab::Graph);
+    }
+
+    #[test]
+    fn session_fullscreen_toggles_and_falls_back() {
+        let mut app = app_with_data();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let key_input = |key: egui::Key| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+        let frame = |app: &mut LoomApp, input: egui::RawInput| {
+            let _ = ctx.run(input, |ctx| app.render(ctx));
+        };
+
+        // Nothing to show: toggling is a no-op.
+        app.toggle_session_fullscreen();
+        assert!(!app.session_fullscreen);
+
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let uid = app.open_workstream_id.clone().unwrap();
+        app.skip_launch = true;
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+        let sid = app.selected_session_id.clone().unwrap();
+
+        // F11 enters fullscreen and hides the workstream modal.
+        frame(&mut app, key_input(egui::Key::F11));
+        assert!(app.session_fullscreen);
+        assert_eq!(app.fullscreen_session().map(|s| s.id.as_str()), Some(sid.as_str()));
+        frame(&mut app, egui::RawInput::default());
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new("workstream_detail_overlay"))).is_none(),
+            "workstream modal is hidden while a session is fullscreen"
+        );
+
+        // Escape belongs to the terminal: it neither exits fullscreen nor closes the workstream.
+        frame(&mut app, key_input(egui::Key::Escape));
+        assert!(app.session_fullscreen);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
+
+        // F11 again returns to the workstream view.
+        frame(&mut app, key_input(egui::Key::F11));
+        assert!(!app.session_fullscreen);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
+
+        // Deleting the session drops out of fullscreen.
+        app.toggle_session_fullscreen();
+        app.delete_session(&sid);
+        frame(&mut app, egui::RawInput::default());
+        assert!(!app.session_fullscreen);
+
+        // Closing the workstream clears it as well.
+        app.session_fullscreen = true;
+        app.close_workstream();
+        assert!(!app.session_fullscreen);
     }
 
     #[test]
@@ -1593,7 +1808,7 @@ mod tests {
                 .unwrap();
         }
         let mut app = LoomApp::with_store(store, egui::Context::default());
-        app.open_new_unit(Some("linear:1".into()));
+        app.open_new_workstream(Some("linear:1".into()));
 
         let assert_stable_width = |app: &mut LoomApp, title: &str, max_expected: f32, screen_w: f32| {
             let ctx = egui::Context::default();
@@ -1625,28 +1840,28 @@ mod tests {
             );
         };
 
-        // New Unit of Work (preferred inner width 520 + 34 frame/margin = 554).
-        assert_stable_width(&mut app, "New Unit of Work", 560.0, 1600.0);
+        // New Workstream of Work (preferred inner width 520 + 34 frame/margin = 554).
+        assert_stable_width(&mut app, "New Workstream of Work", 560.0, 1600.0);
         // Narrow viewport clamps cleanly below viewport width.
-        assert_stable_width(&mut app, "New Unit of Work", 400.0, 400.0);
-        app.new_unit.open = false;
+        assert_stable_width(&mut app, "New Workstream of Work", 400.0, 400.0);
+        app.new_workstream.open = false;
 
         // Attach Ticket (preferred inner width 480 + 34 = 514).
         app.attach_form.open = true;
-        app.attach_form.unit_id = "unit-1".into();
+        app.attach_form.workstream_id = "workstream-1".into();
         assert_stable_width(&mut app, "Attach Ticket", 520.0, 1600.0);
         app.attach_form.open = false;
     }
 
     #[test]
-    fn unit_session_list_close_button_and_selection_fallback() {
+    fn workstream_session_list_close_button_and_selection_fallback() {
         let mut app = app_with_data();
         app.skip_launch = true;
 
-        app.open_new_unit(Some("linear:1".into()));
-        app.new_unit.cwd = "/tmp".into();
-        app.create_unit_from_form();
-        let uid = app.open_unit_id.clone().expect("unit opened");
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().expect("workstream opened");
 
         // Create three sessions, including one with a very long title to verify truncation
         // does not push the close button out of the rail.
@@ -1655,12 +1870,12 @@ mod tests {
             "Second session with an exceedingly long title that must truncate before the close button",
             "Third session",
         ] {
-            app.open_add_session(&uid);
+            app.open_add_session(&wid);
             app.add_session.title = title.into();
             app.add_session.use_worktree = false;
             app.create_session_from_form();
         }
-        let sessions = app.unit_sessions(&uid);
+        let sessions = app.workstream_sessions(&wid);
         assert_eq!(sessions.len(), 3);
         let (s0, s1, s2) = (
             sessions[0].id.clone(),
@@ -1804,17 +2019,17 @@ mod tests {
 
         // Deleting a non-selected session keeps current selection.
         app.delete_session(&s1);
-        assert_eq!(app.unit_sessions(&uid).len(), 2);
+        assert_eq!(app.workstream_sessions(&wid).len(), 2);
         assert_eq!(app.selected_session_id.as_deref(), Some(s0.as_str()));
 
         // Deleting the selected session falls back to the remaining sibling.
         app.delete_session(&s0);
-        assert_eq!(app.unit_sessions(&uid).len(), 1);
+        assert_eq!(app.workstream_sessions(&wid).len(), 1);
         assert_eq!(app.selected_session_id.as_deref(), Some(s2.as_str()));
 
         // Deleting the last session clears selection.
         app.delete_session(&s2);
-        assert!(app.unit_sessions(&uid).is_empty());
+        assert!(app.workstream_sessions(&wid).is_empty());
         assert!(app.selected_session_id.is_none());
     }
 }
