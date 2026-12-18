@@ -1518,4 +1518,74 @@ mod tests {
         assert!(app.open_unit_id.is_none());
         assert_eq!(app.tab, Tab::Graph);
     }
+
+    #[test]
+    fn modals_do_not_grow_horizontally() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for i in 1..=15 {
+            store
+                .upsert_ticket(&Ticket {
+                    id: format!("linear:{i}"),
+                    provider: TicketProvider::Linear,
+                    external_id: Some(i.to_string()),
+                    external_key: format!("DV-{i}"),
+                    title: format!(
+                        "Ticket {i} with a very long title that would otherwise stretch an unbounded modal window far beyond its intended width"
+                    ),
+                    description: "Details".into(),
+                    status: "Todo".into(),
+                    project: Some("DV".into()),
+                    priority: None,
+                    assignee: None,
+                    labels: Vec::new(),
+                    url: None,
+                    updated_at: i as i64,
+                })
+                .unwrap();
+        }
+        let mut app = LoomApp::with_store(store, egui::Context::default());
+        app.open_new_unit(Some("linear:1".into()));
+
+        let assert_stable_width = |app: &mut LoomApp, title: &str, max_expected: f32, screen_w: f32| {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx);
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(screen_w, 1000.0),
+            ));
+
+            let mut widths = Vec::new();
+            for frame in 0..20 {
+                let mut frame_input = input.clone();
+                frame_input.time = Some(frame as f64 * 0.016);
+                let _ = ctx.run(frame_input, |ctx| {
+                    let p = palette();
+                    modals::render_modals(app, ctx, &p);
+                });
+                if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::new(title))) {
+                    widths.push(rect.width());
+                }
+            }
+            assert_eq!(widths.len(), 20, "{title}: expected 20 frames");
+            let settled = widths[2];
+            let last = *widths.last().unwrap();
+            assert!(
+                (last - settled).abs() < 1.0 && last <= max_expected,
+                "{title}: width drifted or exceeded {max_expected}: {widths:?}"
+            );
+        };
+
+        // New Unit of Work (preferred inner width 520 + 34 frame/margin = 554).
+        assert_stable_width(&mut app, "New Unit of Work", 560.0, 1600.0);
+        // Narrow viewport clamps cleanly below viewport width.
+        assert_stable_width(&mut app, "New Unit of Work", 400.0, 400.0);
+        app.new_unit.open = false;
+
+        // Attach Ticket (preferred inner width 480 + 34 = 514).
+        app.attach_form.open = true;
+        app.attach_form.unit_id = "unit-1".into();
+        assert_stable_width(&mut app, "Attach Ticket", 520.0, 1600.0);
+        app.attach_form.open = false;
+    }
 }

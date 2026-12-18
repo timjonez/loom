@@ -93,7 +93,9 @@ pub fn search_bar(
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            let inner_w = (width - 20.0).max(80.0);
+            // Subtract both inner horizontal margins (20) and stroke widths so the outer
+            // frame never exceeds `width` and cannot ratchet auto-sizing windows wider.
+            let inner_w = (width - 20.0 - border_w * 2.0).max(80.0);
             ui.set_width(inner_w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
