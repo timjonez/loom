@@ -185,6 +185,8 @@ pub struct LoomApp {
     pub graph_zoom: f32,
     /// Set to give the selected session's terminal keyboard focus.
     pub focus_terminal: bool,
+    /// Whether the selected session's terminal fills the whole window.
+    pub session_fullscreen: bool,
     pub status_banner: Option<String>,
     pub new_unit: NewUnitForm,
     pub add_session: AddSessionForm,
@@ -308,6 +310,7 @@ impl LoomApp {
             graph_pan: egui::Vec2::new(40.0, 32.0),
             graph_zoom: 0.8,
             focus_terminal: false,
+            session_fullscreen: false,
             status_banner: None,
             new_unit: NewUnitForm::default(),
             add_session: AddSessionForm::default(),
@@ -547,6 +550,37 @@ impl LoomApp {
 
     pub fn close_unit(&mut self) {
         self.open_unit_id = None;
+        self.session_fullscreen = false;
+    }
+
+    /// The session shown in the open unit's terminal pane, if any.
+    pub fn open_session(&self) -> Option<&Session> {
+        let uid = self.open_unit_id.as_deref()?;
+        let sid = self.selected_session_id.as_deref()?;
+        self.session(sid).filter(|s| s.unit_id == uid)
+    }
+
+    /// The session currently filling the window, if fullscreen is active and
+    /// still has a session to show.
+    pub fn fullscreen_session(&self) -> Option<&Session> {
+        if self.session_fullscreen {
+            self.open_session()
+        } else {
+            None
+        }
+    }
+
+    /// Toggles fullscreen for the open unit's selected session. Does nothing
+    /// when no session is open.
+    pub fn toggle_session_fullscreen(&mut self) {
+        if self.session_fullscreen {
+            self.session_fullscreen = false;
+        } else if self.open_session().is_some() {
+            self.session_fullscreen = true;
+        } else {
+            return;
+        }
+        self.focus_terminal = true;
     }
 
     /// Whether a secondary dialog modal is currently open above the main UI / unit modal.
@@ -1367,6 +1401,13 @@ impl LoomApp {
 
 impl eframe::App for LoomApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+
+impl LoomApp {
+    /// Renders one frame of the whole window.
+    pub fn render(&mut self, ctx: &egui::Context) {
         if !self.theme_configured {
             configure_theme(ctx);
             self.theme_configured = true;
@@ -1378,8 +1419,21 @@ impl eframe::App for LoomApp {
         if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.open_new_unit(None);
         }
+        // F11 toggles session fullscreen. Consumed here so the terminal
+        // doesn't also receive it.
+        if !self.has_sub_modal()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11))
+        {
+            self.toggle_session_fullscreen();
+        }
 
         let p = palette();
+        if render_fullscreen_session(self, ctx, &p) {
+            modals::render_modals(self, ctx, &p);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+
         egui::SidePanel::left("loom_sidebar")
             .exact_width(248.0)
             .resizable(false)
@@ -1442,6 +1496,24 @@ pub fn render_tab(app: &mut LoomApp, ui: &mut egui::Ui, p: &crate::theme::Palett
         Tab::Tracker => tracker::render_tracker(app, ui, p),
         Tab::Settings => settings::render_settings(app, ui, p),
     }
+}
+
+/// Renders the fullscreen session, if one is active, in place of the regular
+/// layout. Returns whether it did.
+pub fn render_fullscreen_session(
+    app: &mut LoomApp,
+    ctx: &egui::Context,
+    p: &crate::theme::Palette,
+) -> bool {
+    let Some(sess) = app.fullscreen_session().cloned() else {
+        // The session went away (deleted, unit closed): fall back to normal.
+        app.session_fullscreen = false;
+        return false;
+    };
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(p.bg))
+        .show(ctx, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
+    true
 }
 
 fn dirs_db_path() -> PathBuf {
@@ -1618,6 +1690,71 @@ mod tests {
         });
         assert!(app.open_unit_id.is_none());
         assert_eq!(app.tab, Tab::Graph);
+    }
+
+    #[test]
+    fn session_fullscreen_toggles_and_falls_back() {
+        let mut app = app_with_data();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let key_input = |key: egui::Key| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+        let frame = |app: &mut LoomApp, input: egui::RawInput| {
+            let _ = ctx.run(input, |ctx| app.render(ctx));
+        };
+
+        // Nothing to show: toggling is a no-op.
+        app.toggle_session_fullscreen();
+        assert!(!app.session_fullscreen);
+
+        app.open_new_unit(Some("linear:1".into()));
+        app.new_unit.cwd = "/tmp".into();
+        app.create_unit_from_form();
+        let uid = app.open_unit_id.clone().unwrap();
+        app.skip_launch = true;
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+        let sid = app.selected_session_id.clone().unwrap();
+
+        // F11 enters fullscreen and hides the unit modal.
+        frame(&mut app, key_input(egui::Key::F11));
+        assert!(app.session_fullscreen);
+        assert_eq!(app.fullscreen_session().map(|s| s.id.as_str()), Some(sid.as_str()));
+        frame(&mut app, egui::RawInput::default());
+        assert!(
+            ctx.memory(|m| m.area_rect(egui::Id::new("unit_detail_overlay"))).is_none(),
+            "unit modal is hidden while a session is fullscreen"
+        );
+
+        // Escape belongs to the terminal: it neither exits fullscreen nor closes the unit.
+        frame(&mut app, key_input(egui::Key::Escape));
+        assert!(app.session_fullscreen);
+        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+
+        // F11 again returns to the unit view.
+        frame(&mut app, key_input(egui::Key::F11));
+        assert!(!app.session_fullscreen);
+        assert_eq!(app.open_unit_id.as_deref(), Some(uid.as_str()));
+
+        // Deleting the session drops out of fullscreen.
+        app.toggle_session_fullscreen();
+        app.delete_session(&sid);
+        frame(&mut app, egui::RawInput::default());
+        assert!(!app.session_fullscreen);
+
+        // Closing the unit clears it as well.
+        app.session_fullscreen = true;
+        app.close_unit();
+        assert!(!app.session_fullscreen);
     }
 
     #[test]
