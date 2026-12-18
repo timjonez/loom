@@ -1,7 +1,8 @@
 use crate::app::LoomApp;
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
-    danger_button, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
+    danger_button, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
+    status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
@@ -48,6 +49,7 @@ pub(crate) fn render_session_card(
         let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
         let dot_col = status_color(sess.status, p);
         let host = app.host_label(&sess.host_id);
+        let program = app.session_program(sess);
         let mut row_close_clicked = false;
 
         let frame_resp = egui::Frame::NONE
@@ -81,18 +83,24 @@ pub(crate) fn render_session_card(
                             )
                             .truncate(),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    host,
-                                    sess.status.display_label()
-                                ))
-                                .size(11.0)
-                                .color(p.text_muted),
-                            )
-                            .truncate(),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(program) = &program {
+                                program_chip(ui, program, p);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        host,
+                                        sess.status.display_label()
+                                    ))
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                     let btn_resp = ui
                         .scope(|ui| {

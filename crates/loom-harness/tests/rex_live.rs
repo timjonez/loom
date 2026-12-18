@@ -25,6 +25,8 @@ async fn create_attach_type_and_destroy() {
 
     let mut screen = String::new();
     let mut statuses = Vec::new();
+    let mut apps = Vec::new();
+    let mut foregrounds = Vec::new();
     let mut exit = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut typed = false;
@@ -37,6 +39,8 @@ async fn create_attach_type_and_destroy() {
             RexEvent::Repaint { content, .. } => screen.push_str(&content),
             RexEvent::Output(b) => screen.push_str(&String::from_utf8_lossy(&b)),
             RexEvent::Status(s) => statuses.push(s),
+            RexEvent::App(a) => apps.push(a),
+            RexEvent::Foreground(f) => foregrounds.push(f),
             RexEvent::Exited(c) => exit = Some(c),
             RexEvent::Closed(r) => panic!("closed early: {r}; screen: {screen:?}"),
         }
@@ -49,6 +53,13 @@ async fn create_attach_type_and_destroy() {
     assert_eq!(statuses.first(), Some(&SessionStatus::Idle), "{statuses:?}");
     assert!(statuses.contains(&SessionStatus::Working), "{statuses:?}");
     assert_eq!(exit, Some(3));
+    assert_eq!(apps.first(), Some(&Some("test".to_string())), "{apps:?}");
+    assert!(apps.contains(&None), "the app-less report clears it: {apps:?}");
+    assert_eq!(
+        foregrounds.first(),
+        Some(&Some("sh".to_string())),
+        "Rex reports the foreground process name: {foregrounds:?}"
+    );
 
     assert!(rex::session_exists(&sock, &target.session_id).await.unwrap());
     rex::destroy_session(&sock, &target.session_id).await.unwrap();

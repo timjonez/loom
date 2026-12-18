@@ -1,7 +1,8 @@
 use crate::app::LoomApp;
 use crate::theme::Palette;
 use crate::widgets::{
-    centered_column, empty_state_card, pill_badge, primary_button, secondary_button, status_pill,
+    centered_column, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
+    status_pill,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
@@ -109,6 +110,9 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         status_pill(ui, sess.status, None, p);
+                        if let Some(program) = app.session_program(sess) {
+                            program_chip(ui, &program, p);
+                        }
                         ui.label(
                             RichText::new(&host_name)
                                 .size(11.5)

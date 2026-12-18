@@ -13,6 +13,26 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// A small monospace chip naming the program a session's terminal is running
+/// (`opencode`, `cargo`, `zsh`).
+pub fn program_chip(ui: &mut egui::Ui, program: &str, p: &Palette) -> egui::Response {
+    egui::Frame::NONE
+        .fill(p.elevated)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(program)
+                    .monospace()
+                    .size(10.5)
+                    .color(p.text_secondary),
+            );
+        })
+        .response
+        .on_hover_text(format!("Running {program}"))
+}
+
 /// Renders a status pill with a colored indicator dot and text label.
 pub fn status_pill(
     ui: &mut egui::Ui,
