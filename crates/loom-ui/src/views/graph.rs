@@ -9,7 +9,7 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 use loom_core::layout::{self, GraphLayout, HUB_H, HUB_W, SAT_H, SAT_W};
-use loom_core::models::{Session, SessionStatus, TicketProvider, Unit, UnitLinkKind};
+use loom_core::models::{Session, SessionStatus, TicketProvider, Workstream, WorkstreamLinkKind};
 use std::collections::HashMap;
 
 const MIN_ZOOM: f32 = 0.25;
@@ -18,7 +18,7 @@ const MAX_ZOOM: f32 = 2.0;
 #[derive(Default)]
 struct Actions {
     select: Option<GraphSelection>,
-    open_unit: Option<(String, Option<String>)>,
+    open_workstream: Option<(String, Option<String>)>,
     add_session: Option<String>,
     link: Option<(String, Option<String>)>,
     archive: Option<String>,
@@ -28,19 +28,19 @@ struct Actions {
 }
 
 pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
-    let units = app.active_units();
-    if units.is_empty() {
+    let workstreams = app.active_workstreams();
+    if workstreams.is_empty() {
         let top_pad = ((ui.available_height() - 160.0) * 0.4).max(24.0);
         ui.add_space(top_pad);
         centered_column(ui, 440.0, |ui| {
             empty_state_card(
                 ui,
-                "No active units",
-                "Each active unit appears here as a hub with its sessions around it.",
+                "No active workstreams",
+                "Each active workstream appears here as a hub with its sessions around it.",
                 p,
                 |ui| {
-                    if primary_button(ui, "+ New Unit", p).clicked() {
-                        app.open_new_unit(None);
+                    if primary_button(ui, "+ New Workstream", p).clicked() {
+                        app.open_new_workstream(None);
                     }
                 },
             );
@@ -49,8 +49,8 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     }
 
     let sessions = app.active_sessions();
-    let g = layout::layout(&units, &sessions, &app.unit_links);
-    let unit_by_id: HashMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let g = layout::layout(&workstreams, &sessions, &app.workstream_links);
+    let workstream_by_id: HashMap<&str, &Workstream> = workstreams.iter().map(|u| (u.id.as_str(), u)).collect();
     let sess_by_id: HashMap<&str, &Session> =
         sessions.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -88,14 +88,14 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let hub_centers: HashMap<&str, Pos2> = g
         .hubs
         .iter()
-        .map(|h| (h.unit_id.as_str(), to_screen(h.center)))
+        .map(|h| (h.workstream_id.as_str(), to_screen(h.center)))
         .collect();
     let hub_half = Vec2::new(HUB_W, HUB_H) * 0.5 * zoom;
     let sat_half = Vec2::new(SAT_W, SAT_H) * 0.5 * zoom;
 
     // Spokes from each hub to its sessions.
     for sat in &g.satellites {
-        if let Some(&hc) = hub_centers.get(sat.unit_id.as_str()) {
+        if let Some(&hc) = hub_centers.get(sat.workstream_id.as_str()) {
             let sc = to_screen(sat.center);
             painter.line_segment(
                 [rect_edge(hc, sc, hub_half), rect_edge(sc, hc, sat_half)],
@@ -104,14 +104,14 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         }
     }
 
-    // Unit links: related = dashed, blocks = solid with arrowhead.
+    // Workstream links: related = dashed, blocks = solid with arrowhead.
     for l in &g.links {
         let a = to_screen(l.from);
         let b = to_screen(l.to);
         let start = rect_edge(a, b, hub_half);
         let end = rect_edge(b, a, hub_half);
         match l.kind {
-            UnitLinkKind::Related => {
+            WorkstreamLinkKind::Related => {
                 painter.extend(Shape::dashed_line(
                     &[start, end],
                     Stroke::new(1.6_f32, p.text_muted),
@@ -119,7 +119,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     6.0 * zoom,
                 ));
             }
-            UnitLinkKind::Blocks => {
+            WorkstreamLinkKind::Blocks => {
                 let stroke = Stroke::new(2.2_f32, p.failed);
                 painter.line_segment([start, end], stroke);
                 arrowhead(&painter, start, end, 10.0 * zoom.max(0.6), p.failed);
@@ -138,38 +138,38 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         }
         let resp = ui.interact(rect, egui::Id::new(("graph_sat", &sess.id)), Sense::click());
         if resp.clicked() {
-            actions.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+            actions.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         }
         resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
         let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
         paint_satellite(&painter, rect, sess, selected, resp.hovered(), zoom, p);
     }
 
-    // Hubs (units). Dragging from one hub to another starts a link.
+    // Hubs (workstreams). Dragging from one hub to another starts a link.
     let mut hub_rects: Vec<(String, Rect)> = Vec::with_capacity(g.hubs.len());
     for hub in &g.hubs {
-        let Some(unit) = unit_by_id.get(hub.unit_id.as_str()) else {
+        let Some(workstream) = workstream_by_id.get(hub.workstream_id.as_str()) else {
             continue;
         };
         let rect = Rect::from_center_size(to_screen(hub.center), hub_half * 2.0);
-        hub_rects.push((unit.id.clone(), rect));
+        hub_rects.push((workstream.id.clone(), rect));
         if !avail_rect.intersects(rect) {
             continue;
         }
         let resp = ui.interact(
             rect,
-            egui::Id::new(("graph_hub", &unit.id)),
+            egui::Id::new(("graph_hub", &workstream.id)),
             Sense::click_and_drag(),
         );
         if resp.drag_started() {
-            app.graph_link_drag = Some(unit.id.clone());
+            app.graph_link_drag = Some(workstream.id.clone());
         }
         if resp.clicked() {
-            actions.open_unit = Some((unit.id.clone(), None));
+            actions.open_workstream = Some((workstream.id.clone(), None));
         }
-        resp.context_menu(|ui| unit_menu(ui, unit, &mut actions));
-        let selected = app.graph_selection == GraphSelection::Unit(unit.id.clone());
-        paint_hub(app, &painter, rect, unit, &sessions, selected, resp.hovered(), zoom, p);
+        resp.context_menu(|ui| workstream_menu(ui, workstream, &mut actions));
+        let selected = app.graph_selection == GraphSelection::Workstream(workstream.id.clone());
+        paint_hub(app, &painter, rect, workstream, &sessions, selected, resp.hovered(), zoom, p);
     }
 
     if let Some(from) = app.graph_link_drag.clone() {
@@ -214,8 +214,8 @@ fn apply_actions(app: &mut LoomApp, a: Actions) {
         }
         app.graph_selection = sel;
     }
-    if let Some((uid, sid)) = a.open_unit {
-        app.open_unit(&uid, sid.as_deref());
+    if let Some((uid, sid)) = a.open_workstream {
+        app.open_workstream(&uid, sid.as_deref());
     }
     if let Some(uid) = a.add_session {
         app.open_add_session(&uid);
@@ -237,22 +237,22 @@ fn apply_actions(app: &mut LoomApp, a: Actions) {
     }
 }
 
-fn unit_menu(ui: &mut egui::Ui, unit: &Unit, a: &mut Actions) {
-    if ui.button("Open Unit").clicked() {
-        a.open_unit = Some((unit.id.clone(), None));
+fn workstream_menu(ui: &mut egui::Ui, workstream: &Workstream, a: &mut Actions) {
+    if ui.button("Open Workstream").clicked() {
+        a.open_workstream = Some((workstream.id.clone(), None));
         ui.close_menu();
     }
     if ui.button("+ Add Session").clicked() {
-        a.add_session = Some(unit.id.clone());
+        a.add_session = Some(workstream.id.clone());
         ui.close_menu();
     }
-    if ui.button("Link to Unit…").clicked() {
-        a.link = Some((unit.id.clone(), None));
+    if ui.button("Link to Workstream…").clicked() {
+        a.link = Some((workstream.id.clone(), None));
         ui.close_menu();
     }
     ui.separator();
     if ui.button("Archive…").clicked() {
-        a.archive = Some(unit.id.clone());
+        a.archive = Some(workstream.id.clone());
         ui.close_menu();
     }
 }
@@ -262,8 +262,8 @@ fn is_running(s: &Session) -> bool {
 }
 
 fn session_menu(ui: &mut egui::Ui, sess: &Session, a: &mut Actions) {
-    if ui.button("Open in Unit").clicked() {
-        a.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+    if ui.button("Open in Workstream").clicked() {
+        a.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         ui.close_menu();
     }
     if is_running(sess) {
@@ -411,17 +411,17 @@ fn paint_hub(
     app: &LoomApp,
     painter: &egui::Painter,
     rect: Rect,
-    unit: &Unit,
+    workstream: &Workstream,
     sessions: &[Session],
     selected: bool,
     hovered: bool,
     zoom: f32,
     p: &Palette,
 ) {
-    let ticket = app.ticket_for_unit(unit);
-    let own: Vec<&Session> = sessions.iter().filter(|s| s.unit_id == unit.id).collect();
+    let ticket = app.ticket_for_workstream(workstream);
+    let own: Vec<&Session> = sessions.iter().filter(|s| s.workstream_id == workstream.id).collect();
     let needs_you = own.iter().filter(|s| s.status == SessionStatus::NeedsYou).count();
-    let blocked = !app.blocked_by(&unit.id).is_empty();
+    let blocked = !app.blocked_by(&workstream.id).is_empty();
 
     let fill = if selected || hovered { p.card_hover } else { p.elevated };
     let border = if selected {
@@ -498,7 +498,7 @@ fn paint_hub(
         &clip,
         Pos2::new(x, rect.top() + 30.0 * zoom),
         Align2::LEFT_TOP,
-        &unit.title,
+        &workstream.title,
         FontId::proportional(14.5 * zoom),
         p.text,
         max_w,
@@ -511,7 +511,7 @@ fn paint_hub(
             "{} session{} · {}",
             own.len(),
             if own.len() == 1 { "" } else { "s" },
-            app.host_label(&unit.default_host_id)
+            app.host_label(&workstream.default_host_id)
         ),
         FontId::proportional(11.0 * zoom),
         p.text_muted,
@@ -549,7 +549,7 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Drag one unit onto another to link")
+                    RichText::new("Drag one workstream onto another to link")
                         .size(11.0)
                         .color(p.text_muted),
                 );
@@ -571,7 +571,7 @@ fn render_inspector(
     }
     let content = match &app.graph_selection {
         GraphSelection::None => return,
-        GraphSelection::Unit(uid) => match app.unit(uid).cloned() {
+        GraphSelection::Workstream(uid) => match app.workstream(uid).cloned() {
             Some(u) => Ok(u),
             None => return,
         },
@@ -593,7 +593,7 @@ fn render_inspector(
         .show(&mut insp_ui, |ui| {
             ui.set_width(ui.available_width());
             match content {
-                Ok(unit) => unit_inspector(app, ui, &unit, sessions, p, a),
+                Ok(workstream) => workstream_inspector(app, ui, &workstream, sessions, p, a),
                 Err(sess) => session_inspector(app, ui, &sess, p, a),
             }
         });
@@ -607,15 +607,15 @@ fn close_button(ui: &mut egui::Ui, a: &mut Actions) {
     });
 }
 
-fn unit_inspector(
+fn workstream_inspector(
     app: &LoomApp,
     ui: &mut egui::Ui,
-    unit: &Unit,
+    workstream: &Workstream,
     sessions: &[Session],
     p: &Palette,
     a: &mut Actions,
 ) {
-    let ticket = app.ticket_for_unit(unit);
+    let ticket = app.ticket_for_workstream(workstream);
     ui.horizontal(|ui| {
         crate::views::board::provider_badge(ui, ticket, p);
         if let Some(t) = ticket {
@@ -624,38 +624,38 @@ fn unit_inspector(
         close_button(ui, a);
     });
     ui.add_space(6.0);
-    ui.label(RichText::new(app.unit_label(unit)).size(14.5).strong().color(p.text));
+    ui.label(RichText::new(app.workstream_label(workstream)).size(14.5).strong().color(p.text));
     ui.add_space(6.0);
-    let own: Vec<&Session> = sessions.iter().filter(|s| s.unit_id == unit.id).collect();
-    egui::Grid::new("insp_unit_meta")
+    let own: Vec<&Session> = sessions.iter().filter(|s| s.workstream_id == workstream.id).collect();
+    egui::Grid::new("insp_workstream_meta")
         .num_columns(2)
         .spacing([10.0, 4.0])
         .show(ui, |ui| {
-            meta_row(ui, "Host", &app.host_label(&unit.default_host_id), p);
-            meta_row(ui, "Directory", &unit.default_cwd, p);
+            meta_row(ui, "Host", &app.host_label(&workstream.default_host_id), p);
+            meta_row(ui, "Directory", &workstream.default_cwd, p);
             meta_row(ui, "Sessions", &own.len().to_string(), p);
         });
-    for b in app.blocked_by(&unit.id) {
+    for b in app.blocked_by(&workstream.id) {
         ui.add_space(4.0);
-        pill_badge(ui, &format!("Blocked by {}", app.unit_label(&b)), p.failed, p.failed_soft);
+        pill_badge(ui, &format!("Blocked by {}", app.workstream_label(&b)), p.failed, p.failed_soft);
     }
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if primary_button(ui, "Open", p).clicked() {
-            a.open_unit = Some((unit.id.clone(), None));
+            a.open_workstream = Some((workstream.id.clone(), None));
         }
         if secondary_button(ui, "+ Session", p).clicked() {
-            a.add_session = Some(unit.id.clone());
+            a.add_session = Some(workstream.id.clone());
         }
         if secondary_button(ui, "Link…", p).clicked() {
-            a.link = Some((unit.id.clone(), None));
+            a.link = Some((workstream.id.clone(), None));
         }
     });
     ui.add_space(6.0);
     if danger_button(ui, "Archive…", p).clicked() {
-        a.archive = Some(unit.id.clone());
+        a.archive = Some(workstream.id.clone());
     }
 }
 
@@ -666,8 +666,8 @@ fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palet
     });
     ui.add_space(6.0);
     ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
-    if let Some(u) = app.unit(&sess.unit_id) {
-        ui.label(RichText::new(app.unit_label(u)).size(11.5).color(p.text_muted));
+    if let Some(u) = app.workstream(&sess.workstream_id) {
+        ui.label(RichText::new(app.workstream_label(u)).size(11.5).color(p.text_muted));
     }
     ui.add_space(6.0);
     let host = app
@@ -689,7 +689,7 @@ fn session_inspector(app: &LoomApp, ui: &mut egui::Ui, sess: &Session, p: &Palet
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if primary_button(ui, "Open Terminal", p).clicked() {
-            a.open_unit = Some((sess.unit_id.clone(), Some(sess.id.clone())));
+            a.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         }
         if is_running(sess) {
             if secondary_button(ui, "Stop", p).clicked() {

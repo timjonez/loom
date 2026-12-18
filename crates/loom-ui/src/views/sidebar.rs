@@ -22,10 +22,10 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             )
         })
         .count();
-    let active_units = app.active_units();
-    let unit_count = active_units.len();
+    let active_workstreams = app.active_workstreams();
+    let workstream_count = active_workstreams.len();
 
-    let mut open_unit: Option<String> = None;
+    let mut open_workstream: Option<String> = None;
 
     ui.vertical(|ui| {
         // ── Brand & Primary Action ─────────────────────────────────────
@@ -36,11 +36,11 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             ui.add_space(4.0);
             ui.label(RichText::new("Loom").size(16.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "+ Unit", p)
-                    .on_hover_text("New unit of work (Ctrl+N)")
+                if primary_button(ui, "+ Workstream", p)
+                    .on_hover_text("New workstream of work (Ctrl+N)")
                     .clicked()
                 {
-                    app.open_new_unit(None);
+                    app.open_new_workstream(None);
                 }
             });
         });
@@ -48,7 +48,7 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         ui.add_space(14.0);
 
         // ── Primary Navigation ─────────────────────────────────────────
-        nav_row(ui, app, Tab::Board, "Board", Some(unit_count), false, p);
+        nav_row(ui, app, Tab::Board, "Board", Some(workstream_count), false, p);
         ui.add_space(4.0);
         nav_row(ui, app, Tab::Graph, "Graph", None, false, p);
         ui.add_space(4.0);
@@ -66,7 +66,7 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
         ui.add_space(16.0);
         ui.label(
-            RichText::new("Active Units")
+            RichText::new("Active Workstreams")
                 .size(11.5)
                 .strong()
                 .color(p.text_muted),
@@ -78,15 +78,15 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         egui::ScrollArea::vertical()
             .max_height(list_h)
             .show(ui, |ui| {
-                if active_units.is_empty() {
+                if active_workstreams.is_empty() {
                     ui.label(
-                        RichText::new("No active units yet")
+                        RichText::new("No active workstreams yet")
                             .size(12.0)
                             .color(p.text_muted),
                     );
                 }
-                for u in &active_units {
-                    let is_open = app.open_unit_id.as_deref() == Some(u.id.as_str());
+                for u in &active_workstreams {
+                    let is_open = app.open_workstream_id.as_deref() == Some(u.id.as_str());
                     let ticket_key = u
                         .ticket_id
                         .as_deref()
@@ -121,7 +121,7 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         .response
                         .interact(egui::Sense::click());
                     if resp.clicked() {
-                        open_unit = Some(u.id.clone());
+                        open_workstream = Some(u.id.clone());
                     }
                     ui.add_space(5.0);
                 }
@@ -157,8 +157,8 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         });
     });
 
-    if let Some(uid) = open_unit {
-        app.open_unit(&uid, None);
+    if let Some(uid) = open_workstream {
+        app.open_workstream(&uid, None);
     }
 }
 
@@ -212,7 +212,7 @@ fn nav_row(
         .interact(egui::Sense::click());
     if resp.clicked() {
         app.tab = tab;
-        app.close_unit();
+        app.close_workstream();
     }
 }
 

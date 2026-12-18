@@ -6,7 +6,7 @@ use crate::widgets::{
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 
-/// Cross-unit inbox: sessions in active units that need you, are waiting for
+/// Cross-workstream inbox: sessions in active workstreams that need you, are waiting for
 /// their next prompt, failed, or haven't been launched.
 pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let active = app.active_sessions();
@@ -25,7 +25,7 @@ pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                 centered_column(ui, 860.0, |ui| {
                     ui.label(RichText::new("Inbox").size(20.0).strong().color(p.text));
                     ui.label(
-                        RichText::new("Sessions across all active units waiting on you.")
+                        RichText::new("Sessions across all active workstreams waiting on you.")
                             .size(12.5)
                             .color(p.text_muted),
                     );
@@ -38,8 +38,8 @@ pub fn render_next(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             "No sessions currently need your input, recovery, or launch.",
                             p,
                             |ui| {
-                                if primary_button(ui, "+ New Unit", p).clicked() {
-                                    app.open_new_unit(None);
+                                if primary_button(ui, "+ New Workstream", p).clicked() {
+                                    app.open_new_workstream(None);
                                 }
                             },
                         );
@@ -91,9 +91,9 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
         _ => p.border,
     };
     let host_name = app.host_label(&sess.host_id);
-    let unit_label = app
-        .unit(&sess.unit_id)
-        .map(|u| app.unit_label(u))
+    let workstream_label = app
+        .workstream(&sess.workstream_id)
+        .map(|u| app.workstream_label(u))
         .unwrap_or_default();
 
     let mut btn_min_x = f32::MAX;
@@ -117,7 +117,7 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new(&sess.title).size(14.5).strong().color(p.text));
-                    ui.label(RichText::new(&unit_label).size(11.5).color(p.text_muted));
+                    ui.label(RichText::new(&workstream_label).size(11.5).color(p.text_muted));
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -126,7 +126,7 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                         btn_min_x = btn_min_x.min(r.rect.min.x);
                         if r.clicked() {
                             btn_clicked = true;
-                            app.open_unit(&sess.unit_id, Some(&sess.id));
+                            app.open_workstream(&sess.workstream_id, Some(&sess.id));
                         }
                     } else {
                         let label = if is_failed { "Retry" } else { "Launch" };
@@ -135,13 +135,13 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
                         if r1.clicked() {
                             btn_clicked = true;
                             app.launch_session(&sess.id);
-                            app.open_unit(&sess.unit_id, Some(&sess.id));
+                            app.open_workstream(&sess.workstream_id, Some(&sess.id));
                         }
                         let r2 = secondary_button(ui, "Open", p);
                         btn_min_x = btn_min_x.min(r2.rect.min.x);
                         if r2.clicked() {
                             btn_clicked = true;
-                            app.open_unit(&sess.unit_id, Some(&sess.id));
+                            app.open_workstream(&sess.workstream_id, Some(&sess.id));
                         }
                     }
                 });
@@ -162,6 +162,6 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
         .clicked()
         && !btn_clicked
     {
-        app.open_unit(&sess.unit_id, Some(&sess.id));
+        app.open_workstream(&sess.workstream_id, Some(&sess.id));
     }
 }
