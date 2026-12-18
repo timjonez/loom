@@ -1,5 +1,5 @@
 use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
-use crate::osc::Osc7501StreamParser;
+use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -370,16 +370,26 @@ impl SessionManager {
         // it from the first byte; its input side connects once the PTY exists.
         let (io_tx, io_rx) = std::sync::mpsc::channel::<Arc<dyn TermIo>>();
         let lazy_io: Arc<dyn TermIo> = Arc::new(LazyIo::new(io_rx));
-        let (live, mut feeder) = self.new_terminal(lazy_io, true, None);
+        let (live, mut feeder) = self.new_terminal(lazy_io.clone(), true, None);
 
         let bus = self.bus.clone();
         let out_sid = sid.to_string();
+        let osc_io = lazy_io;
         let mut osc = Osc7501StreamParser::default();
         let on_output = move |bytes: &[u8]| {
-            feeder.feed(bytes);
-            for s in osc.feed(bytes) {
-                bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
+            // Answer OSC 7501 queries before feeding the emulator so our reply
+            // precedes any trailing DA1/DECRQM sentinel reply in the same chunk.
+            for ev in osc.feed(bytes) {
+                match ev {
+                    Osc7501Event::Status(s) => {
+                        bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
+                    }
+                    Osc7501Event::Query { bell_terminated } => {
+                        osc_io.write(osc7501_query_response(bell_terminated).to_vec());
+                    }
+                }
             }
+            feeder.feed(bytes);
         };
         let bus = self.bus.clone();
         let exit_sid = sid.to_string();
@@ -566,5 +576,87 @@ mod tests {
         mgr.apply_event("s", &HarnessEvent::Launched);
         mgr.apply_event("s", &HarnessEvent::Detached("gone".into()));
         assert_eq!(status(), SessionStatus::Finished, "a lost run without a terminal ends");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pty_answers_osc7501_query_before_da1_and_tracks_status() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let host = local_host();
+        store.upsert_host(&host).unwrap();
+        store
+            .upsert_unit(&Unit {
+                id: "u".into(),
+                title: "u".into(),
+                ticket_id: None,
+                default_host_id: "local".into(),
+                default_cwd: "/tmp".into(),
+                status: UnitStatus::Active,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let sess = Session {
+            id: "s-osc".into(),
+            unit_id: "u".into(),
+            host_id: "local".into(),
+            title: "s-osc".into(),
+            status: SessionStatus::Ready,
+            rex_session_id: None,
+            rex_block_id: None,
+            cwd: "/tmp".into(),
+            worktree_path: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        store.upsert_session(&sess).unwrap();
+
+        let (mgr, mut rx) = SessionManager::new(store.clone(), egui::Context::default());
+        mgr.emit(&sess.id, HarnessEvent::Launched);
+
+        // Mirrors how harnesses like `agy` probe OSC 7501 support in a PTY:
+        // send `OSC 7501;? BEL` plus a trailing `CSI c` (DA1) sentinel in one
+        // write, verify the OSC 7501 capability reply arrives before the DA1
+        // reply, and only then emit status reports.
+        let script = r#"
+            stty raw -echo min 0 time 3
+            printf '\033]7501;?\007\033[c'
+            resp=$(cat | od -An -tx1 | tr -d ' \n')
+            # hex for "7501;?:" = 373530313b3f3a, hex for "\x1b[?" = 1b5b3f
+            case "$resp" in
+                *373530313b3f3a*1b5b3f*)
+                    printf '\033]7501;state=blocked:kind=permission:app=antigravity\007'
+                    printf '\033]7501;state=idle:app=antigravity\007'
+                    exit 0
+                    ;;
+                *)
+                    printf 'unexpected reply hex: %s\n' "$resp" >&2
+                    exit 9
+                    ;;
+            esac
+        "#;
+        let spec = ShellSpec {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: "/tmp".into(),
+            env: Vec::new(),
+        };
+        mgr.start_pty(&sess.id, &host, &spec).unwrap();
+
+        let mut statuses = Vec::new();
+        let mut exit_code = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while exit_code.is_none() {
+            let (_sid, ev) = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for PTY exit")
+                .expect("event channel closed");
+            match ev {
+                HarnessEvent::StatusChanged(s) => statuses.push(s),
+                HarnessEvent::Exited(code) => exit_code = Some(code),
+                _ => {}
+            }
+        }
+
+        assert_eq!(exit_code, Some(0), "probe script failed; statuses={statuses:?}");
+        assert_eq!(statuses, vec![SessionStatus::NeedsYou, SessionStatus::Idle]);
     }
 }
