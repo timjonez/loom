@@ -2,6 +2,7 @@ use crate::theme::{configure_theme, palette};
 use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
+use loom_core::control::resolve_socket_path;
 use loom_core::hosts::local_host;
 use loom_core::models::{
     Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
@@ -11,6 +12,7 @@ use loom_core::store::SqliteStore;
 use loom_core::worktree::{
     WorktreeState, create_session_worktree, inspect_session_worktree, remove_session_worktree,
 };
+use loom_harness::control::{ControlServerHandle, start_control_server};
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
@@ -219,6 +221,7 @@ pub struct LoomApp {
     pub ticket_details_cache: HashMap<String, TicketDetails>,
     pub ticket_details_loading: Option<String>,
     pub ticket_details_error: Option<(String, String)>,
+    control_server: Option<ControlServerHandle>,
     theme_configured: bool,
     #[cfg(test)]
     skip_launch: bool,
@@ -234,10 +237,33 @@ impl LoomApp {
                 SqliteStore::open_in_memory().expect("in-memory store")
             }
         };
-        let app = Self::with_store(store, ctx);
+        let mut app = Self::with_store(store, ctx.clone());
+        app.start_control_server(ctx);
         app.start_background_sync();
         app.reattach_running_sessions();
         app
+    }
+
+    fn start_control_server(&mut self, ctx: egui::Context) {
+        let path = resolve_socket_path();
+        let ui_tx = self.ui_tx.clone();
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = ui_tx.try_send(UiEvent::Reload);
+            ctx.request_repaint();
+        });
+        let _guard = self.runtime.enter();
+        match start_control_server(path.clone(), self.manager.clone(), on_change) {
+            Ok(handle) => {
+                tracing::info!("control socket listening at {}", handle.path().display());
+                self.control_server = Some(handle);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "couldn't start control socket at {}: {e:#}",
+                    path.display()
+                );
+            }
+        }
     }
 
     pub fn with_store(store: SqliteStore, ctx: egui::Context) -> Self {
@@ -321,6 +347,7 @@ impl LoomApp {
             ticket_details_cache: HashMap::new(),
             ticket_details_loading: None,
             ticket_details_error: None,
+            control_server: None,
             theme_configured: false,
             #[cfg(test)]
             skip_launch: false,
@@ -428,7 +455,6 @@ impl LoomApp {
     pub fn poll_events(&mut self) {
         let mut dirty = false;
         while let Ok((sid, ev)) = self.event_rx.try_recv() {
-            self.manager.apply_event(&sid, &ev);
             if let HarnessEvent::LaunchFailed(msg) = &ev {
                 let title = self.session(&sid).map(|s| s.title.clone()).unwrap_or_default();
                 self.status_banner = Some(format!("Couldn't launch \"{title}\": {msg}"));
