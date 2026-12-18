@@ -7,64 +7,147 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
 use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
 
-/// Session cards for a unit's left rail. Returns the clicked session id.
+/// Action triggered from a session card in a unit's left rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionListAction {
+    Select(String),
+    Close(String),
+}
+
+/// Session cards for a unit's left rail. Returns any select or close action.
 pub fn render_session_list(
     app: &LoomApp,
     ui: &mut egui::Ui,
     p: &Palette,
     sessions: &[Session],
-) -> Option<String> {
-    let mut clicked = None;
+) -> Option<SessionListAction> {
+    let mut action = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         for sess in sessions {
-            let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
-            let dot_col = status_color(sess.status, p);
-            let host = app.host_label(&sess.host_id);
-            let resp = egui::Frame::NONE
-                .fill(if active { p.card_hover } else { p.card })
-                .stroke(Stroke::new(
-                    if active { 1.4 } else { 1.0_f32 },
-                    if active { p.accent } else { p.border_subtle },
-                ))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&sess.title).size(13.0).strong().color(p.text),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        host,
-                                        sess.status.display_label()
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text_muted),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            if resp.clicked() {
-                clicked = Some(sess.id.clone());
+            let (card_action, _, _) = render_session_card(app, ui, p, sess);
+            if card_action.is_some() {
+                action = card_action;
             }
             ui.add_space(6.0);
         }
     });
-    clicked
+    action
+}
+
+pub(crate) fn render_session_card(
+    app: &LoomApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    sess: &Session,
+) -> (Option<SessionListAction>, egui::Rect, egui::Rect) {
+    let mut action = None;
+    let mut card_rect = egui::Rect::NOTHING;
+    let mut close_btn_rect = egui::Rect::NOTHING;
+
+    ui.push_id(&sess.id, |ui| {
+        let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let dot_col = status_color(sess.status, p);
+        let host = app.host_label(&sess.host_id);
+        let mut row_close_clicked = false;
+
+        let frame_resp = egui::Frame::NONE
+            .fill(if active { p.card_hover } else { p.card })
+            .stroke(Stroke::new(
+                if active { 1.4 } else { 1.0_f32 },
+                if active { p.accent } else { p.border_subtle },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let close_size = 20.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let text_w =
+                        (ui.available_width() - 8.0 - close_size - spacing * 2.0).max(40.0);
+
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+                    ui.vertical(|ui| {
+                        ui.set_width(text_w);
+                        ui.set_max_width(text_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&sess.title)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    host,
+                                    sess.status.display_label()
+                                ))
+                                .size(11.0)
+                                .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    let btn_resp = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(0.0, 0.0);
+                            let visuals = ui.visuals_mut();
+                            visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_muted);
+                            visuals.widgets.hovered.weak_bg_fill = p.failed_soft;
+                            visuals.widgets.hovered.bg_fill = p.failed_soft;
+                            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+                            visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.failed);
+                            visuals.widgets.active.weak_bg_fill = p.failed_soft;
+                            visuals.widgets.active.bg_fill = p.failed_soft;
+                            visuals.widgets.active.bg_stroke = Stroke::NONE;
+                            visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.failed);
+
+                            ui.add(
+                                egui::Button::new(RichText::new("×").size(14.0))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(close_size, close_size)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Close session")
+                        })
+                        .inner;
+                    close_btn_rect = btn_resp.rect;
+                    if btn_resp.clicked() {
+                        row_close_clicked = true;
+                    }
+                });
+            });
+
+        card_rect = frame_resp.response.rect;
+        let mut click_rect = card_rect;
+        if close_btn_rect.is_positive() {
+            click_rect.max.x = (close_btn_rect.min.x - 4.0).max(click_rect.min.x);
+        }
+        let card_resp = ui
+            .interact(
+                click_rect,
+                ui.id().with("session_row_click"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        if row_close_clicked {
+            action = Some(SessionListAction::Close(sess.id.clone()));
+        } else if card_resp.clicked() {
+            action = Some(SessionListAction::Select(sess.id.clone()));
+        }
+    });
+
+    (action, card_rect, close_btn_rect)
 }
 
 /// Header and the harness's own TUI for one session.
