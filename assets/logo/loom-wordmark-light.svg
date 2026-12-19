@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 551 160" width="551" height="160">
+  <defs>
+    <linearGradient id="s1_wl" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#364054"/>
+      <stop offset="52%" stop-color="#212736"/>
+      <stop offset="100%" stop-color="#121621"/>
+    </linearGradient>
+    <linearGradient id="s2_wl" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#424d63"/>
+      <stop offset="52%" stop-color="#293042"/>
+      <stop offset="100%" stop-color="#161b27"/>
+    </linearGradient>
+    <linearGradient id="e1_wl" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff8b3b"/>
+      <stop offset="50%" stop-color="#e66316"/>
+      <stop offset="100%" stop-color="#b84208"/>
+    </linearGradient>
+    <linearGradient id="e2_wl" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f57b28"/>
+      <stop offset="50%" stop-color="#d65510"/>
+      <stop offset="100%" stop-color="#a63906"/>
+    </linearGradient>
+    <linearGradient id="shV_wl" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="72%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="shH_wl" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="72%" stop-color="#000000" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="mV1_wl" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="168.0" y="264.5" width="85.0" height="74.0" fill="black"/>
+    </mask>
+    <mask id="mV2_wl" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="259.0" y="173.5" width="85.0" height="74.0" fill="black"/>
+    </mask>
+    <mask id="mH1_wl" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="173.5" y="168.0" width="74.0" height="85.0" fill="black"/>
+    </mask>
+    <mask id="mH2_wl" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="264.5" y="259.0" width="74.0" height="85.0" fill="black"/>
+    </mask>
+    <clipPath id="clipV1_wl"><rect x="184.0" y="113.0" width="53.0" height="286.0" rx="17.0"/></clipPath>
+    <clipPath id="clipV2_wl"><rect x="275.0" y="113.0" width="53.0" height="286.0" rx="17.0"/></clipPath>
+    <clipPath id="clipH1_wl"><rect x="113.0" y="184.0" width="286.0" height="53.0" rx="17.0"/></clipPath>
+    <clipPath id="clipH2_wl"><rect x="113.0" y="275.0" width="286.0" height="53.0" rx="17.0"/></clipPath>
+  </defs>
+  <g>
+    <g transform="translate(84.00 80.00) scale(0.3920) rotate(45) translate(-256 -256)">
+      <g mask="url(#mV1_wl)">
+        <g clip-path="url(#clipV1_wl)">
+          <rect x="184.0" y="113.0" width="53.0" height="286.0" fill="url(#s1_wl)"/>
+          <rect x="184.0" y="247.5" width="53.0" height="108.0" fill="url(#shV_wl)"/>
+          <rect x="185.5" y="114.5" width="50.0" height="283.0" rx="16.0" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mV2_wl)">
+        <g clip-path="url(#clipV2_wl)">
+          <rect x="275.0" y="113.0" width="53.0" height="286.0" fill="url(#s2_wl)"/>
+          <rect x="275.0" y="156.5" width="53.0" height="108.0" fill="url(#shV_wl)"/>
+          <rect x="276.5" y="114.5" width="50.0" height="283.0" rx="16.0" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mH1_wl)">
+        <g clip-path="url(#clipH1_wl)">
+          <rect x="113.0" y="184.0" width="286.0" height="53.0" fill="url(#e1_wl)"/>
+          <rect x="156.5" y="184.0" width="108.0" height="53.0" fill="url(#shH_wl)"/>
+          <rect x="114.5" y="185.5" width="283.0" height="50.0" rx="16.0" fill="none" stroke="#ffe1c2" stroke-opacity="0.35" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mH2_wl)">
+        <g clip-path="url(#clipH2_wl)">
+          <rect x="113.0" y="275.0" width="286.0" height="53.0" fill="url(#e2_wl)"/>
+          <rect x="247.5" y="275.0" width="108.0" height="53.0" fill="url(#shH_wl)"/>
+          <rect x="114.5" y="276.5" width="283.0" height="50.0" rx="16.0" fill="none" stroke="#ffe1c2" stroke-opacity="0.35" stroke-width="2"/>
+        </g>
+      </g>
+    </g>
+  </g>
+  <path d="M172.00 131.50L172.00 25.50L194.05 25.50L194.05 112.67L242.55 112.67L242.55 131.50ZM284.88 133.50C277.29 133.50 270.60 131.85 264.82 128.56C259.05 125.27 254.55 120.67 251.32 114.75C248.10 108.84 246.49 101.94 246.49 94.06C246.49 86.15 248.10 79.23 251.32 73.31C254.55 67.40 259.05 62.78 264.82 59.47C270.60 56.16 277.29 54.50 284.88 54.50C292.57 54.50 299.29 56.16 305.04 59.47C310.79 62.78 315.27 67.40 318.49 73.31C321.72 79.23 323.34 86.15 323.34 94.06C323.34 101.94 321.72 108.84 318.49 114.75C315.27 120.67 310.79 125.27 305.04 128.56C299.29 131.85 292.57 133.50 284.88 133.50ZM284.88 116.45C288.32 116.45 291.32 115.56 293.90 113.77C296.48 111.98 298.48 109.41 299.91 106.06C301.35 102.71 302.07 98.71 302.07 94.06C302.07 89.32 301.35 85.28 299.91 81.94C298.48 78.59 296.48 76.03 293.90 74.23C291.32 72.43 288.32 71.53 284.88 71.53C281.48 71.53 278.50 72.43 275.91 74.23C273.34 76.03 271.34 78.59 269.90 81.94C268.47 85.28 267.76 89.32 267.76 94.06C267.76 98.75 268.47 102.76 269.90 106.09C271.34 109.42 273.34 111.98 275.91 113.77C278.50 115.56 281.48 116.45 284.88 116.45ZM366.17 133.50C358.58 133.50 351.89 131.85 346.11 128.56C340.34 125.27 335.84 120.67 332.61 114.75C329.39 108.84 327.78 101.94 327.78 94.06C327.78 86.15 329.39 79.23 332.61 73.31C335.84 67.40 340.34 62.78 346.11 59.47C351.89 56.16 358.58 54.50 366.17 54.50C373.86 54.50 380.58 56.16 386.33 59.47C392.08 62.78 396.56 67.40 399.78 73.31C403.01 79.23 404.62 86.15 404.62 94.06C404.62 101.94 403.01 108.84 399.78 114.75C396.56 120.67 392.08 125.27 386.33 128.56C380.58 131.85 373.86 133.50 366.17 133.50ZM366.17 116.45C369.61 116.45 372.61 115.56 375.19 113.77C377.77 111.98 379.77 109.41 381.20 106.06C382.64 102.71 383.36 98.71 383.36 94.06C383.36 89.32 382.64 85.28 381.20 81.94C379.77 78.59 377.77 76.03 375.19 74.23C372.61 72.43 369.61 71.53 366.17 71.53C362.77 71.53 359.79 72.43 357.20 74.23C354.63 76.03 352.62 78.59 351.19 81.94C349.76 85.28 349.05 89.32 349.05 94.06C349.05 98.75 349.76 102.76 351.19 106.09C352.62 109.42 354.63 111.98 357.20 113.77C359.79 115.56 362.77 116.45 366.17 116.45ZM412.37 131.50L412.37 56.20L432.70 56.20L432.70 73.03L431.41 73.03C432.75 68.86 434.63 65.40 437.07 62.67C439.51 59.93 442.32 57.89 445.52 56.53C448.72 55.18 452.09 54.50 455.62 54.50C461.40 54.50 466.41 56.15 470.66 59.45C474.91 62.76 477.49 67.28 478.40 73.03L476.18 73.03C477.12 69.19 478.82 65.89 481.26 63.12C483.70 60.37 486.67 58.24 490.18 56.75C493.69 55.25 497.50 54.50 501.60 54.50C506.46 54.50 510.82 55.55 514.66 57.66C518.51 59.75 521.53 62.81 523.73 66.83C525.92 70.85 527.02 75.74 527.02 81.50L527.02 131.50L505.96 131.50L505.96 85.33C505.96 80.81 504.73 77.43 502.27 75.19C499.81 72.95 496.77 71.83 493.15 71.83C490.47 71.83 488.12 72.43 486.12 73.62C484.12 74.81 482.58 76.46 481.51 78.58C480.43 80.70 479.90 83.18 479.90 86.05L479.90 131.50L459.55 131.50L459.55 84.77C459.55 80.86 458.38 77.73 456.04 75.38C453.70 73.01 450.68 71.83 446.96 71.83C444.47 71.83 442.21 72.41 440.18 73.58C438.16 74.75 436.54 76.46 435.32 78.73C434.10 81.00 433.49 83.74 433.49 86.97L433.49 131.50Z" fill="#171b26"/>
+</svg>
