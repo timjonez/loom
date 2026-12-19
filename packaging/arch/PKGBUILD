@@ -65,7 +65,7 @@ package_loom-desktop() {
 
   cd "$pkgbase-$pkgver"
   install -Dm755 target/release/loom-ui "$pkgdir/usr/bin/loom-desktop"
-  install -Dm644 packaging/arch/loom-desktop.desktop "$pkgdir/usr/share/applications/loom-desktop.desktop"
+  install -Dm644 packaging/loom-desktop.desktop "$pkgdir/usr/share/applications/loom-desktop.desktop"
   install -Dm644 assets/logo/loom-icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/loom-desktop.svg"
   install -Dm644 assets/logo/loom-icon-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/loom-desktop.png"
   install -Dm644 assets/logo/loom-icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/loom-desktop.png"
