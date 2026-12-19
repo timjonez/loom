@@ -471,7 +471,7 @@ fn render_appearance_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) 
                         .color(p.text_muted),
                     );
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     let polarity = if p.is_light { "Light" } else { "Dark" };
                     pill_badge(
                         ui,
