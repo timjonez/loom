@@ -4,6 +4,7 @@ use chrono::Utc;
 use eframe::egui;
 use loom_core::control::resolve_socket_path;
 use loom_core::hosts::local_host;
+use loom_core::layout::GraphPositions;
 use loom_core::models::{
     Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
     UnitStatus,
@@ -78,6 +79,12 @@ pub enum BoardFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphSelection {
     None,
+    Unit(String),
+    Session(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphNodeDrag {
     Unit(String),
     Session(String),
 }
@@ -178,6 +185,8 @@ pub struct LoomApp {
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
     pub graph_link_drag: Option<String>,
+    pub graph_node_drag: Option<GraphNodeDrag>,
+    pub graph_positions: GraphPositions,
     /// Cleared to make the graph fit itself to the viewport on next render.
     pub graph_fitted: bool,
     pub tracker_cfg_path: PathBuf,
@@ -303,6 +312,8 @@ impl LoomApp {
             selected_session_id: None,
             graph_selection: GraphSelection::None,
             graph_link_drag: None,
+            graph_node_drag: None,
+            graph_positions: GraphPositions::default(),
             graph_fitted: false,
             tracker_cfg_path: cfg_path,
             graph_pan: egui::Vec2::new(40.0, 32.0),
@@ -505,6 +516,9 @@ impl LoomApp {
         self.units = self.store.list_units(true).unwrap_or_default();
         self.unit_links = self.store.list_unit_links().unwrap_or_default();
         self.sessions = self.store.list_sessions(None).unwrap_or_default();
+        if self.graph_node_drag.is_none() {
+            self.graph_positions = self.store.load_graph_positions().unwrap_or_default();
+        }
         if let Some(sid) = &self.selected_session_id
             && !self.sessions.iter().any(|s| &s.id == sid)
         {
@@ -547,6 +561,24 @@ impl LoomApp {
 
     pub fn close_unit(&mut self) {
         self.open_unit_id = None;
+    }
+
+    pub fn save_hub_position(&self, unit_id: &str) {
+        if let Some(&pos) = self.graph_positions.hubs.get(unit_id) {
+            let _ = self.store.set_hub_position(unit_id, pos);
+        }
+    }
+
+    pub fn save_satellite_offset(&self, session_id: &str) {
+        if let Some(&offset) = self.graph_positions.satellites.get(session_id) {
+            let _ = self.store.set_satellite_offset(session_id, offset);
+        }
+    }
+
+    pub fn reset_graph_positions(&mut self) {
+        self.graph_positions = GraphPositions::default();
+        let _ = self.store.clear_graph_positions();
+        self.graph_fitted = false;
     }
 
     /// Whether a secondary dialog modal is currently open above the main UI / unit modal.
@@ -1613,5 +1645,158 @@ mod tests {
         app.attach_form.unit_id = "unit-1".into();
         assert_stable_width(&mut app, "Attach Ticket", 520.0, 1600.0);
         app.attach_form.open = false;
+    }
+
+    #[test]
+    fn graph_drag_moves_unit_and_session_and_persists() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+
+        // Create a unit with one session.
+        app.open_new_unit(None);
+        app.new_unit.title = "Workstream A".into();
+        app.new_unit.cwd = "/tmp".into();
+        app.create_unit_from_form();
+        let uid = app.open_unit_id.clone().unwrap();
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+        let sid = app.unit_sessions(&uid)[0].id.clone();
+        app.close_unit();
+        app.tab = Tab::Graph;
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let mut time = 0.0_f64;
+
+        let mut run_frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
+            time += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let p = palette();
+                egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
+            });
+        };
+
+        // Initial render so graph fits and widget rects are registered.
+        run_frame(&mut app, vec![]);
+
+        let initial_layout = loom_core::layout::layout_with_positions(
+            &app.active_units(),
+            &app.active_sessions(),
+            &app.unit_links,
+            &app.graph_positions,
+        );
+        let hub_world = initial_layout.hubs[0].center;
+        let sat_world = initial_layout.satellites[0].center;
+        let zoom = app.graph_zoom;
+        let pan = app.graph_pan;
+        let to_screen = |pt: [f32; 2]| {
+            egui::pos2(
+                screen.min.x + pan.x + pt[0] * zoom,
+                screen.min.y + pan.y + pt[1] * zoom,
+            )
+        };
+
+        // Drag the hub by (+60, +40) screen pixels.
+        let hub_start = to_screen(hub_world);
+        let hub_end = hub_start + egui::vec2(60.0, 40.0);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(hub_start)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: hub_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(&mut app, vec![egui::Event::PointerMoved(hub_end)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: hub_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let moved_hub = app
+            .graph_positions
+            .hubs
+            .get(&uid)
+            .copied()
+            .expect("hub position saved after drag");
+        assert!(
+            (moved_hub[0] - (hub_world[0] + 60.0 / zoom)).abs() < 2.0,
+            "expected hub x near {}, got {}",
+            hub_world[0] + 60.0 / zoom,
+            moved_hub[0]
+        );
+        assert!(
+            (moved_hub[1] - (hub_world[1] + 40.0 / zoom)).abs() < 2.0,
+            "expected hub y near {}, got {}",
+            hub_world[1] + 40.0 / zoom,
+            moved_hub[1]
+        );
+        assert!(app.graph_node_drag.is_none());
+
+        // Render one frame so satellite rect updates to its new position alongside the moved hub.
+        run_frame(&mut app, vec![]);
+        let sat_start = to_screen([
+            sat_world[0] + (moved_hub[0] - hub_world[0]),
+            sat_world[1] + (moved_hub[1] - hub_world[1]),
+        ]);
+        let sat_end = sat_start + egui::vec2(-30.0, 50.0);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(sat_start)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: sat_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(&mut app, vec![egui::Event::PointerMoved(sat_end)]);
+        run_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: sat_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let saved_sat = app
+            .graph_positions
+            .satellites
+            .get(&sid)
+            .copied()
+            .expect("satellite offset saved after drag");
+        let expected_dx = (sat_world[0] - hub_world[0]) - 30.0 / zoom;
+        let expected_dy = (sat_world[1] - hub_world[1]) + 50.0 / zoom;
+        assert!(
+            (saved_sat[0] - expected_dx).abs() < 2.0 && (saved_sat[1] - expected_dy).abs() < 2.0,
+            "expected sat offset near ({expected_dx}, {expected_dy}), got {saved_sat:?}"
+        );
+
+        // Positions persist across reload.
+        app.graph_positions = loom_core::layout::GraphPositions::default();
+        app.reload();
+        assert_eq!(app.graph_positions.hubs.get(&uid), Some(&moved_hub));
+        assert_eq!(app.graph_positions.satellites.get(&sid), Some(&saved_sat));
+
+        // Reset clears custom positions in memory and store.
+        app.reset_graph_positions();
+        assert!(app.graph_positions.is_empty());
+        assert!(app.store.load_graph_positions().unwrap().is_empty());
     }
 }

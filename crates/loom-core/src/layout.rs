@@ -36,6 +36,20 @@ pub struct LinkEdge {
     pub to: [f32; 2],
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GraphPositions {
+    /// Custom world-space center `[x, y]` for a unit hub.
+    pub hubs: HashMap<String, [f32; 2]>,
+    /// Custom offset `[dx, dy]` relative to its parent hub's center for a session satellite.
+    pub satellites: HashMap<String, [f32; 2]>,
+}
+
+impl GraphPositions {
+    pub fn is_empty(&self) -> bool {
+        self.hubs.is_empty() && self.satellites.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GraphLayout {
     pub hubs: Vec<HubNode>,
@@ -130,6 +144,15 @@ fn order_units<'a>(units: &'a [Unit], links: &[UnitLink]) -> Vec<&'a Unit> {
 }
 
 pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> GraphLayout {
+    layout_with_positions(units, sessions, links, &GraphPositions::default())
+}
+
+pub fn layout_with_positions(
+    units: &[Unit],
+    sessions: &[Session],
+    links: &[UnitLink],
+    positions: &GraphPositions,
+) -> GraphLayout {
     if units.is_empty() {
         return GraphLayout::default();
     }
@@ -154,14 +177,21 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
 
     let mut hubs = Vec::with_capacity(ordered.len());
     let mut satellites = Vec::new();
+    let mut default_centers: HashMap<&str, [f32; 2]> = HashMap::new();
     let mut centers: HashMap<&str, [f32; 2]> = HashMap::new();
 
     for (i, unit) in ordered.iter().enumerate() {
         let (row, col) = (i / cols, i % cols);
-        let center = [
+        let default_center = [
             col as f32 * cell + cell * 0.5,
             row as f32 * cell + cell * 0.5,
         ];
+        default_centers.insert(unit.id.as_str(), default_center);
+        let center = positions
+            .hubs
+            .get(&unit.id)
+            .copied()
+            .unwrap_or(default_center);
         centers.insert(unit.id.as_str(), center);
         hubs.push(HubNode {
             unit_id: unit.id.clone(),
@@ -170,7 +200,10 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
     }
 
     for unit in &ordered {
+        let default_center = default_centers[unit.id.as_str()];
         let center = centers[unit.id.as_str()];
+        // Use default grid centers for ring rotation so dragging a linked hub
+        // moves its satellite cluster rigidly instead of spinning it mid-drag.
         let link_dirs: Vec<f32> = links
             .iter()
             .filter_map(|l| {
@@ -181,8 +214,8 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
                 } else {
                     return None;
                 };
-                let o = centers.get(other.as_str())?;
-                Some((o[1] - center[1]).atan2(o[0] - center[0]))
+                let o = default_centers.get(other.as_str())?;
+                Some((o[1] - default_center[1]).atan2(o[0] - default_center[0]))
             })
             .collect();
 
@@ -191,11 +224,18 @@ pub fn layout(units: &[Unit], sessions: &[Session], links: &[UnitLink]) -> Graph
         let r = ring_radius(n);
         let offset = ring_offset(n, &link_dirs);
         for (k, s) in sats.iter().enumerate() {
-            let angle = offset + TAU * k as f32 / n as f32;
+            let sat_center = positions
+                .satellites
+                .get(&s.id)
+                .map(|off| [center[0] + off[0], center[1] + off[1]])
+                .unwrap_or_else(|| {
+                    let angle = offset + TAU * k as f32 / n as f32;
+                    [center[0] + r * angle.cos(), center[1] + r * angle.sin()]
+                });
             satellites.push(SatelliteNode {
                 session_id: s.id.clone(),
                 unit_id: unit.id.clone(),
-                center: [center[0] + r * angle.cos(), center[1] + r * angle.sin()],
+                center: sat_center,
             });
         }
     }
@@ -369,5 +409,49 @@ mod tests {
     fn sessions_of_unknown_units_are_ignored() {
         let g = layout(&[unit("a")], &[session("s", "zzz", 0)], &[]);
         assert!(g.satellites.is_empty());
+    }
+
+    #[test]
+    fn custom_hub_position_moves_cluster_and_updates_links() {
+        let units = vec![unit("a"), unit("b")];
+        let sessions = vec![session("s1", "a", 1), session("s2", "a", 2)];
+        let links = vec![UnitLink {
+            from_unit_id: "a".into(),
+            to_unit_id: "b".into(),
+            kind: UnitLinkKind::Blocks,
+        }];
+
+        let base = layout(&units, &sessions, &links);
+        let base_a = base.hubs.iter().find(|h| h.unit_id == "a").unwrap().center;
+        let base_s1 = base.satellites.iter().find(|s| s.session_id == "s1").unwrap().center;
+
+        let delta = [150.0, -80.0];
+        let mut pos = GraphPositions::default();
+        pos.hubs.insert("a".into(), [base_a[0] + delta[0], base_a[1] + delta[1]]);
+
+        let moved = layout_with_positions(&units, &sessions, &links, &pos);
+        let moved_a = moved.hubs.iter().find(|h| h.unit_id == "a").unwrap().center;
+        let moved_s1 = moved.satellites.iter().find(|s| s.session_id == "s1").unwrap().center;
+
+        assert!((moved_a[0] - (base_a[0] + delta[0])).abs() < 1e-3);
+        assert!((moved_a[1] - (base_a[1] + delta[1])).abs() < 1e-3);
+        // Un-customized satellites translate rigidly with their hub.
+        assert!((moved_s1[0] - (base_s1[0] + delta[0])).abs() < 1e-3);
+        assert!((moved_s1[1] - (base_s1[1] + delta[1])).abs() < 1e-3);
+        // Link endpoint tracks the moved hub.
+        assert_eq!(moved.links[0].from, moved_a);
+    }
+
+    #[test]
+    fn custom_satellite_offset_moves_with_hub() {
+        let units = vec![unit("a")];
+        let sessions = vec![session("s1", "a", 1)];
+        let mut pos = GraphPositions::default();
+        pos.hubs.insert("a".into(), [400.0, 300.0]);
+        pos.satellites.insert("s1".into(), [120.0, -60.0]);
+
+        let g = layout_with_positions(&units, &sessions, &[], &pos);
+        assert_eq!(g.hubs[0].center, [400.0, 300.0]);
+        assert_eq!(g.satellites[0].center, [520.0, 240.0]);
     }
 }
