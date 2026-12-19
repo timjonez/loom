@@ -3,6 +3,7 @@ use crate::omarchy::{
     load_active_omarchy_theme,
 };
 use crate::theme::{Palette, ResolvedTheme, ThemeMode, ThemeSettings, configure_theme};
+use crate::trackers;
 use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
@@ -10,7 +11,7 @@ use loom_core::control::resolve_socket_path;
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLink, WorkstreamLinkKind,
+    Host, HostKind, Session, SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind,
     WorkstreamStatus,
 };
 use loom_core::store::SqliteStore;
@@ -21,8 +22,9 @@ use loom_harness::control::{ControlServerHandle, start_control_server};
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
-use loom_tracker::sync::{TicketDetails, TrackerChoice, TrackerSettings, TrackerSyncService};
-use std::collections::HashMap;
+use loom_tracker::sync::DISABLED_PROVIDER;
+use loom_tracker::{PluginConfig, TicketDetails, TrackerSettings, TrackerSyncService};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -211,11 +213,10 @@ pub struct LoomApp {
     pub new_host_repo_root: String,
     pub ssh_host_error: Option<String>,
     pub pending_remove_host_id: Option<String>,
-    pub active_tracker: TrackerChoice,
-    pub linear_key_input: String,
-    pub huly_url_input: String,
-    pub huly_workspace_input: String,
-    pub huly_token_input: String,
+    /// Id of the tracker plugin selected in Settings; `None` disables syncing.
+    pub active_tracker: Option<String>,
+    /// Settings inputs for each tracker plugin, keyed by plugin id.
+    pub tracker_inputs: BTreeMap<String, PluginConfig>,
     pub sync_interval_input: String,
     pub pending_delete_session_id: Option<String>,
     /// A running session awaiting confirmation before it's stopped and archived.
@@ -312,7 +313,7 @@ impl LoomApp {
         let cfg_path = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".config/loom/trackers.json"))
             .unwrap_or_else(|| PathBuf::from("/tmp/loom-trackers.json"));
-        let tracker_cfg = TrackerSettings::load(&cfg_path);
+        let tracker_cfg = TrackerSettings::load(&cfg_path, trackers::registry());
 
         let mut app = Self {
             tab: Tab::Board,
@@ -351,11 +352,10 @@ impl LoomApp {
             new_host_repo_root: String::new(),
             ssh_host_error: None,
             pending_remove_host_id: None,
-            active_tracker: TrackerChoice::from_provider(tracker_cfg.resolved_provider()),
-            linear_key_input: tracker_cfg.linear_api_key.unwrap_or_default(),
-            huly_url_input: tracker_cfg.huly_url.unwrap_or_default(),
-            huly_workspace_input: tracker_cfg.huly_workspace.unwrap_or_default(),
-            huly_token_input: tracker_cfg.huly_token.unwrap_or_default(),
+            active_tracker: tracker_cfg
+                .resolved_provider(trackers::registry())
+                .map(|p| p.id().to_string()),
+            tracker_inputs: tracker_cfg.plugins.clone(),
             sync_interval_input: tracker_cfg
                 .sync_interval_minutes
                 .map(|m| m.to_string())
@@ -1293,10 +1293,10 @@ impl LoomApp {
 
     fn post_comment(&self, ticket: Ticket, body: String) {
         let store = self.store.clone();
-        let cfg = TrackerSettings::load(&self.tracker_cfg_path);
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, &cfg);
+            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
             let msg = match svc.post_comment(&ticket, &body).await {
                 Ok(()) => format!("Posted summary to {}.", ticket.external_key),
                 Err(e) => format!("Failed to post comment: {e:#}"),
@@ -1322,10 +1322,10 @@ impl LoomApp {
             self.ticket_details_error = None;
         }
         let store = self.store.clone();
-        let cfg = TrackerSettings::load(&self.tracker_cfg_path);
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, &cfg);
+            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
             let result = svc
                 .fetch_ticket_details(&ticket)
                 .await
@@ -1338,23 +1338,20 @@ impl LoomApp {
 
     pub fn trigger_tracker_sync(&mut self) {
         let store = self.store.clone();
-        let cfg = TrackerSettings::load(&self.tracker_cfg_path);
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
         let tx = self.ui_tx.clone();
         let provider_label = cfg
-            .resolved_provider()
-            .map(|p| p.label())
+            .resolved_provider(trackers::registry())
+            .map(|p| p.name())
             .unwrap_or("tracker");
         self.status_banner = Some(format!("Syncing {provider_label}…"));
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, &cfg);
+            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
             let msg = if !svc.is_configured() {
                 "No tracker configured. Choose a platform and add credentials in Settings."
                     .to_string()
             } else {
-                let name = svc
-                    .provider()
-                    .map(|p| p.label())
-                    .unwrap_or("tracker");
+                let name = svc.provider().map(|p| p.name()).unwrap_or("tracker");
                 match svc.sync_all().await {
                     Ok(n) => format!("Synced {n} tickets from {name}."),
                     Err(e) => format!("Tracker sync failed: {e:#}"),
@@ -1372,9 +1369,9 @@ impl LoomApp {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             loop {
-                let cfg = TrackerSettings::load(&path);
+                let cfg = TrackerSettings::load(&path, trackers::registry());
                 let interval = cfg.sync_interval();
-                let svc = TrackerSyncService::from_settings(store.clone(), &cfg);
+                let svc = TrackerSyncService::from_settings(store.clone(), trackers::registry(), &cfg);
                 if interval.is_some() && svc.is_configured() {
                     let ev = match svc.sync_all().await {
                         Ok(_) => UiEvent::Reload,
@@ -1399,12 +1396,25 @@ impl LoomApp {
                 }
             },
         };
+        let plugins = self
+            .tracker_inputs
+            .iter()
+            .map(|(id, inputs)| {
+                let config: PluginConfig = inputs
+                    .iter()
+                    .filter_map(|(k, v)| opt(v).map(|v| (k.clone(), v)))
+                    .collect();
+                (id.clone(), config)
+            })
+            .filter(|(_, config)| !config.is_empty())
+            .collect();
         let cfg = TrackerSettings {
-            active_provider: Some(self.active_tracker),
-            linear_api_key: opt(&self.linear_key_input),
-            huly_url: opt(&self.huly_url_input),
-            huly_workspace: opt(&self.huly_workspace_input),
-            huly_token: opt(&self.huly_token_input),
+            active_provider: Some(
+                self.active_tracker
+                    .clone()
+                    .unwrap_or_else(|| DISABLED_PROVIDER.to_string()),
+            ),
+            plugins,
             sync_interval_minutes: interval,
         };
         match cfg.save(&self.tracker_cfg_path) {
@@ -1804,7 +1814,7 @@ mod tests {
         store
             .upsert_ticket(&Ticket {
                 id: "linear:1".into(),
-                provider: TicketProvider::Linear,
+                provider: "linear".into(),
                 external_id: Some("1".into()),
                 external_key: "ENG-1".into(),
                 title: "Linear work".into(),
@@ -2038,7 +2048,7 @@ mod tests {
             store
                 .upsert_ticket(&Ticket {
                     id: format!("linear:{i}"),
-                    provider: TicketProvider::Linear,
+                    provider: "linear".into(),
                     external_id: Some(i.to_string()),
                     external_key: format!("DV-{i}"),
                     title: format!(

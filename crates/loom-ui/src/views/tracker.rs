@@ -1,5 +1,6 @@
 use crate::app::{LoomApp, Tab, TicketWorkstreamFilter};
 use crate::theme::Palette;
+use crate::trackers;
 use crate::views::board::provider_badge;
 use crate::widgets::{
     centered_column, pill_badge, primary_button, search_bar, searchable_filter_dropdown,
@@ -7,8 +8,8 @@ use crate::widgets::{
 };
 use chrono::DateTime;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke};
-use loom_core::models::{Ticket, TicketProvider, WorkstreamStatus};
-use loom_tracker::sync::TicketDetails;
+use loom_core::models::{Ticket, WorkstreamStatus};
+use loom_tracker::TicketDetails;
 use std::collections::BTreeSet;
 
 enum RowAction {
@@ -44,14 +45,17 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         .strong()
                                         .color(p.text),
                                 );
-                                let subtitle = match app.active_tracker.as_provider() {
-                                    Some(TicketProvider::Huly) => {
-                                        "Synced from self-hosted Huly · click any ticket to view full details."
-                                    }
-                                    Some(TicketProvider::Linear) => {
-                                        "Synced from Linear · click any ticket to view full details."
-                                    }
-                                    None => "No issue tracker selected · configure one in Settings.",
+                                let subtitle = match app
+                                    .active_tracker
+                                    .as_deref()
+                                    .and_then(|id| trackers::registry().get(id))
+                                {
+                                    Some(plugin) => format!(
+                                        "Synced from {} · click any ticket to view full details.",
+                                        plugin.settings_label()
+                                    ),
+                                    None => "No issue tracker selected · configure one in Settings."
+                                        .to_string(),
                                 };
                                 ui.label(RichText::new(subtitle).size(12.0).color(p.text_muted));
                             });
@@ -69,10 +73,10 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         });
 
                         ui.add_space(16.0);
-                        let active_provider = app.active_tracker.as_provider();
+                        let active_provider = app.active_tracker.clone();
                         let prev_sig = (
                             app.tracker_search.clone(),
-                            active_provider,
+                            active_provider.clone(),
                             app.tracker_project_filter.clone(),
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
@@ -89,7 +93,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         let mut all_labels = BTreeSet::new();
                         let mut active_total = 0usize;
                         for t in &app.tickets {
-                            if active_provider.is_some_and(|pf| t.provider != pf) {
+                            if active_provider.as_deref().is_some_and(|pf| t.provider != pf) {
                                 continue;
                             }
                             active_total += 1;
@@ -247,7 +251,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                         let cur_sig = (
                             app.tracker_search.clone(),
-                            active_provider,
+                            active_provider.clone(),
                             app.tracker_project_filter.clone(),
                             app.tracker_status_filter.clone(),
                             app.tracker_priority_filter.clone(),
@@ -265,7 +269,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             .tickets
                             .iter()
                             .filter(|t| {
-                                if active_provider.is_some_and(|pf| t.provider != pf) {
+                                if active_provider.as_deref().is_some_and(|pf| t.provider != pf) {
                                     return false;
                                 }
                                 if app.tracker_open_only && is_closed_status(&t.status) {

@@ -11,6 +11,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 loom-core = { path = "../loom-core" }
 loom-harness = { path = "../loom-harness" }
 loom-tracker = { path = "../loom-tracker" }
+loom-tracker-huly = { path = "../loom-tracker-huly" }
+loom-tracker-linear = { path = "../loom-tracker-linear" }
 eframe.workspace = true
 serde.workspace = true
 serde_json.workspace = true

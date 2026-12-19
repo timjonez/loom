@@ -1,6 +1,6 @@
 use crate::layout::GraphPositions;
 use crate::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLink, WorkstreamLinkKind,
+    Host, HostKind, Session, SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind,
     WorkstreamStatus,
 };
 use anyhow::{Context, Result, bail};
@@ -549,7 +549,7 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
     let labels: Vec<String> = serde_json::from_str(&labels_raw).unwrap_or_default();
     Ok(Ticket {
         id: r.get(0)?,
-        provider: TicketProvider::from_str(&r.get::<_, String>(1)?),
+        provider: r.get(1)?,
         external_id: r.get(2)?,
         external_key: r.get(3)?,
         title: r.get(4)?,
@@ -782,7 +782,7 @@ mod tests {
     fn ticket(id: &str) -> Ticket {
         Ticket {
             id: id.into(),
-            provider: TicketProvider::Linear,
+            provider: "linear".into(),
             external_id: Some(format!("ext-{id}")),
             external_key: format!("ENG-{id}"),
             title: format!("Ticket {id}"),

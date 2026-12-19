@@ -2,6 +2,7 @@ mod app;
 mod clipboard;
 mod omarchy;
 mod theme;
+mod trackers;
 mod views;
 mod widgets;
 

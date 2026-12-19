@@ -1,11 +1,11 @@
 use crate::app::LoomApp;
 use crate::theme::{Palette, ThemeMode};
+use crate::trackers;
 use crate::widgets::{
     centered_column, danger_button, pill_badge, primary_button, secondary_button, text_input,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Host, HostKind};
-use loom_tracker::sync::TrackerChoice;
 
 pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let hosts = app.hosts.clone();
@@ -275,12 +275,16 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         .color(p.text_secondary),
                                 );
                                 ui.add_space(8.0);
-                                for (choice, label) in [
-                                    (TrackerChoice::None, "None"),
-                                    (TrackerChoice::Linear, "Linear"),
-                                    (TrackerChoice::Huly, "Self-hosted Huly"),
-                                ] {
-                                    let active = app.active_tracker == choice;
+                                let mut choices: Vec<(Option<&'static str>, &'static str)> =
+                                    vec![(None, "None")];
+                                choices.extend(
+                                    trackers::registry()
+                                        .plugins()
+                                        .iter()
+                                        .map(|plugin| (Some(plugin.id()), plugin.settings_label())),
+                                );
+                                for (choice, label) in choices {
+                                    let active = app.active_tracker.as_deref() == choice;
                                     let btn = egui::Button::new(
                                         RichText::new(label)
                                             .size(12.0)
@@ -293,108 +297,52 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                     ))
                                     .corner_radius(CornerRadius::same(12));
                                     if ui.add(btn).clicked() {
-                                        app.active_tracker = choice;
+                                        app.active_tracker = choice.map(str::to_string);
                                     }
                                 }
                             });
 
                             ui.add_space(12.0);
 
-                            match app.active_tracker {
-                                TrackerChoice::None => {
+                            match app
+                                .active_tracker
+                                .as_deref()
+                                .and_then(|id| trackers::registry().get(id))
+                            {
+                                None => {
                                     ui.label(
                                         RichText::new(
-                                            "Ticket syncing is disabled. Select Linear or Self-hosted Huly above to connect.",
+                                            "Ticket syncing is disabled. Select a platform above to connect.",
                                         )
                                         .size(12.0)
                                         .color(p.text_muted),
                                     );
                                 }
-                                TrackerChoice::Linear => {
-                                    egui::Grid::new("tracker_cfg_linear_grid")
+                                Some(plugin) => {
+                                    let inputs = app
+                                        .tracker_inputs
+                                        .entry(plugin.id().to_string())
+                                        .or_default();
+                                    egui::Grid::new(("tracker_cfg_grid", plugin.id()))
                                         .num_columns(2)
                                         .spacing([14.0, 8.0])
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Linear API Key")
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                            text_input(
-                                                ui,
-                                                &mut app.linear_key_input,
-                                                "lin_api_…",
-                                                360.0,
-                                                true,
-                                                p,
-                                            );
-                                            ui.end_row();
-
-                                            ui.label(
-                                                RichText::new("Sync Interval (min)")
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                            text_input(
-                                                ui,
-                                                &mut app.sync_interval_input,
-                                                "10",
-                                                100.0,
-                                                false,
-                                                p,
-                                            );
-                                            ui.end_row();
-                                        });
-                                }
-                                TrackerChoice::Huly => {
-                                    egui::Grid::new("tracker_cfg_huly_grid")
-                                        .num_columns(2)
-                                        .spacing([14.0, 8.0])
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Huly Base URL")
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                            text_input(
-                                                ui,
-                                                &mut app.huly_url_input,
-                                                "https://huly.yourdomain.com",
-                                                360.0,
-                                                false,
-                                                p,
-                                            );
-                                            ui.end_row();
-
-                                            ui.label(
-                                                RichText::new("Huly Workspace")
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                            text_input(
-                                                ui,
-                                                &mut app.huly_workspace_input,
-                                                "workspace-slug",
-                                                360.0,
-                                                false,
-                                                p,
-                                            );
-                                            ui.end_row();
-
-                                            ui.label(
-                                                RichText::new("Huly Token")
-                                                    .size(12.5)
-                                                    .color(p.text_secondary),
-                                            );
-                                            text_input(
-                                                ui,
-                                                &mut app.huly_token_input,
-                                                "Bearer API token",
-                                                360.0,
-                                                true,
-                                                p,
-                                            );
-                                            ui.end_row();
+                                            for field in plugin.config_fields() {
+                                                ui.label(
+                                                    RichText::new(field.label)
+                                                        .size(12.5)
+                                                        .color(p.text_secondary),
+                                                );
+                                                text_input(
+                                                    ui,
+                                                    inputs.entry(field.key.to_string()).or_default(),
+                                                    field.placeholder,
+                                                    360.0,
+                                                    field.secret,
+                                                    p,
+                                                );
+                                                ui.end_row();
+                                            }
 
                                             ui.label(
                                                 RichText::new("Sync Interval (min)")
@@ -419,7 +367,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 if primary_button(ui, "Save Tracker Settings", p).clicked() {
                                     app.save_tracker_settings();
                                 }
-                                if app.active_tracker != TrackerChoice::None
+                                if app.active_tracker.is_some()
                                     && secondary_button(ui, "Sync Now", p).clicked()
                                 {
                                     app.save_tracker_settings();

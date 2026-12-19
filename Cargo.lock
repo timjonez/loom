@@ -2071,14 +2071,40 @@ name = "loom-tracker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "loom-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "loom-tracker-huly"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
  "chrono",
  "loom-core",
+ "loom-tracker",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "uuid",
+]
+
+[[package]]
+name = "loom-tracker-linear"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "loom-core",
+ "loom-tracker",
+ "reqwest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2094,6 +2120,8 @@ dependencies = [
  "loom-harness",
  "loom-term",
  "loom-tracker",
+ "loom-tracker-huly",
+ "loom-tracker-linear",
  "serde",
  "serde_json",
  "tokio",
