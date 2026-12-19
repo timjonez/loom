@@ -1,6 +1,29 @@
 use alacritty_terminal::vte::ansi::{self, NamedColor};
 use egui::Color32;
 use std::collections::HashMap;
+use std::sync::RwLock;
+
+/// The theme used to answer programs' color queries (OSC 4/10/11/12), so
+/// apps like opencode can tell whether the terminal is light or dark. It is
+/// process-wide because programs query before their terminal is ever drawn.
+static QUERY_THEME: RwLock<Option<TerminalTheme>> = RwLock::new(None);
+
+/// Sets the theme that answers color queries from every terminal.
+pub fn set_query_theme(theme: TerminalTheme) {
+    if let Ok(mut current) = QUERY_THEME.write() {
+        *current = Some(theme);
+    }
+}
+
+/// The color a program sees when it queries `index`, as numbered by
+/// alacritty: 0-255 are the palette, 256 the foreground, 257 the background
+/// and 258 the cursor.
+pub fn query_color(index: usize) -> ansi::Rgb {
+    let guard = QUERY_THEME.read().ok();
+    let fallback = TerminalTheme::default();
+    let theme = guard.as_ref().and_then(|g| g.as_ref()).unwrap_or(&fallback);
+    theme.query_rgb(index)
+}
 
 #[derive(Debug, Clone)]
 pub struct ColorPalette {
@@ -120,6 +143,16 @@ impl TerminalTheme {
         ansi256_colors
     }
 
+    /// The color for alacritty color index `index`; see [`query_color`].
+    pub fn query_rgb(&self, index: usize) -> ansi::Rgb {
+        let color = match index {
+            0..=255 => self.get_color(ansi::Color::Indexed(index as u8)),
+            257 => self.get_color(ansi::Color::Named(NamedColor::Background)),
+            _ => self.get_color(ansi::Color::Named(NamedColor::Foreground)),
+        };
+        ansi::Rgb { r: color.r(), g: color.g(), b: color.b() }
+    }
+
     pub fn get_color(&self, c: ansi::Color) -> Color32 {
         match c {
             ansi::Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
@@ -202,6 +235,25 @@ impl TerminalTheme {
                     .unwrap_or_else(|_| panic!("invalid color {}", color))
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_rgb_maps_foreground_background_and_palette() {
+        let theme = TerminalTheme::new(Box::new(ColorPalette {
+            foreground: "#102030".into(),
+            background: "#fafbfd".into(),
+            red: "#c62828".into(),
+            ..ColorPalette::default()
+        }));
+        assert_eq!(theme.query_rgb(257), ansi::Rgb { r: 0xfa, g: 0xfb, b: 0xfd });
+        assert_eq!(theme.query_rgb(256), ansi::Rgb { r: 0x10, g: 0x20, b: 0x30 });
+        assert_eq!(theme.query_rgb(258), ansi::Rgb { r: 0x10, g: 0x20, b: 0x30 });
+        assert_eq!(theme.query_rgb(1), ansi::Rgb { r: 0xc6, g: 0x28, b: 0x28 });
     }
 }
 

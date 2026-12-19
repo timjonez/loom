@@ -221,3 +221,29 @@ fn wheel_sends_arrows_on_alt_screen_without_mouse_capture() {
     wheel_frame(&ctx, &mut backend, true, wheel_up(2.0));
     assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1bOA\x1bOA");
 }
+
+#[test]
+fn answers_background_color_queries_with_the_active_theme() {
+    loom_term::set_query_theme(loom_term::TerminalTheme::new(Box::new(
+        loom_term::ColorPalette {
+            background: "#fafbfd".into(),
+            foreground: "#1c202a".into(),
+            ..loom_term::ColorPalette::default()
+        },
+    )));
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (_backend, mut feeder) = TerminalBackend::new(1, ctx, io.clone(), true);
+    feeder.feed(b"\x1b]11;?\x07\x1b]10;?\x1b\\");
+    let reply = String::from_utf8(io.writes.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        reply,
+        "\x1b]11;rgb:fafa/fbfb/fdfd\x07\x1b]10;rgb:1c1c/2020/2a2a\x1b\\"
+    );
+
+    // Without query answering (Rex answers upstream), nothing is written.
+    let quiet = Arc::new(Recorder::default());
+    let (_backend, mut feeder) = TerminalBackend::new(2, egui::Context::default(), quiet.clone(), false);
+    feeder.feed(b"\x1b]11;?\x07");
+    assert!(quiet.writes.lock().unwrap().is_empty());
+}
