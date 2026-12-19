@@ -238,6 +238,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PKGVER: ${{ needs.prepare.outputs.pkgver }}
         run: |
@@ -277,8 +278,9 @@ jobs:
           \`\`\`
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              --repo "$GH_REPO" \
               "$assets_dir"/*.pkg.tar.zst \
               "$assets_dir"/*.deb \
               "$assets_dir/PKGBUILD" \
@@ -286,6 +288,7 @@ jobs:
               --clobber
           else
             gh release create "$TAG" \
+              --repo "$GH_REPO" \
               "$assets_dir"/*.pkg.tar.zst \
               "$assets_dir"/*.deb \
               "$assets_dir/PKGBUILD" \
