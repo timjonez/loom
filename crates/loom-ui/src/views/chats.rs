@@ -6,7 +6,7 @@ use crate::widgets::{
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
-use loom_term::{ColorPalette, FontSettings, TerminalFont, TerminalTheme, TerminalView};
+use loom_term::{FontSettings, TerminalFont, TerminalView};
 
 /// Action triggered from a workstream's session rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,11 +328,11 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                             .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::same(6))
-                            .fill(Color32::from_rgb(TERM_BG.0, TERM_BG.1, TERM_BG.2))
+                            .fill(p.term_bg)
                             .show(ui, |ui| {
                                 let view = TerminalView::new(ui, &mut backend)
                                     .set_size(size - egui::vec2(14.0, 14.0))
-                                    .set_theme(terminal_theme())
+                                    .set_theme(app.terminal_theme())
                                     .set_font(TerminalFont::new(FontSettings {
                                         font_type: egui::FontId::monospace(13.0),
                                     }))
@@ -379,13 +379,3 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
         });
 }
 
-const TERM_BG: (u8, u8, u8) = (10, 11, 14);
-
-fn terminal_theme() -> TerminalTheme {
-    TerminalTheme::new(Box::new(ColorPalette {
-        background: format!("#{:02x}{:02x}{:02x}", TERM_BG.0, TERM_BG.1, TERM_BG.2),
-        foreground: "#e6e9ef".into(),
-        black: format!("#{:02x}{:02x}{:02x}", TERM_BG.0, TERM_BG.1, TERM_BG.2),
-        ..ColorPalette::default()
-    }))
-}

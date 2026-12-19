@@ -366,8 +366,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
         .show(ctx, |ui| {
             // Paint dimmed scrim and capture clicks outside the modal card.
             let backdrop_resp = ui.allocate_rect(screen, egui::Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(165));
+            ui.painter().rect_filled(screen, 0.0, p.scrim);
 
             if !has_sub_modal
                 && backdrop_resp.clicked()
@@ -387,7 +386,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
                         offset: [0, 12],
                         blur: 32,
                         spread: 0,
-                        color: Color32::from_black_alpha(160),
+                        color: p.shadow,
                     })
                     .show(ui, |ui| {
                         ui.set_min_size(modal_rect.size());

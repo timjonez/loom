@@ -12,6 +12,7 @@ loom-core = { path = "../loom-core" }
 loom-harness = { path = "../loom-harness" }
 loom-tracker = { path = "../loom-tracker" }
 eframe.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

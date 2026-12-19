@@ -61,7 +61,7 @@ pub fn status_pill(
 /// Primary accent button.
 pub fn primary_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).strong().color(p.bg))
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(p.on_accent))
             .fill(p.accent)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(6)),
