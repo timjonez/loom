@@ -16,5 +16,5 @@ pub use backend::{BackendCommand, TermFeeder, TermIo, TerminalBackend, TerminalM
 pub use bindings::{Binding, BindingAction, InputKind, KeyboardBinding};
 pub use font::{FontSettings, TerminalFont};
 pub use pty::{PtyChild, PtyCommand, spawn_pty};
-pub use theme::{ColorPalette, TerminalTheme};
+pub use theme::{query_color, set_query_theme, ColorPalette, TerminalTheme};
 pub use view::{TerminalView, format_paste_bytes};

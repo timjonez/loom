@@ -683,8 +683,15 @@ pub struct EventProxy {
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        if let (Event::PtyWrite(text), Some(io)) = (event, &self.io) {
-            io.write(text.into_bytes());
+        let Some(io) = &self.io else { return };
+        match event {
+            Event::PtyWrite(text) => io.write(text.into_bytes()),
+            // OSC 4/10/11/12 queries: reply with the active theme's color so
+            // programs pick a light or dark look that matches the terminal.
+            Event::ColorRequest(index, format) => {
+                io.write(format(crate::theme::query_color(index)).into_bytes());
+            },
+            _ => {},
         }
     }
 }

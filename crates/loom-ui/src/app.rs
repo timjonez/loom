@@ -432,6 +432,9 @@ impl LoomApp {
         self.refresh_system_omarchy_cache();
         self.omarchy_last_poll = Instant::now();
         self.theme = ResolvedTheme::resolve(&self.theme_settings);
+        // Set now, not on the first frame: restored sessions may query their
+        // terminal's colors before anything is drawn.
+        loom_term::set_query_theme(self.theme.terminal.clone());
         self.theme_dirty = true;
     }
 
@@ -1687,6 +1690,7 @@ impl LoomApp {
         self.poll_omarchy_theme();
         if self.theme_dirty {
             configure_theme(ctx, &self.theme.palette);
+            loom_term::set_query_theme(self.theme.terminal.clone());
             self.theme_dirty = false;
         }
         self.poll_events();
