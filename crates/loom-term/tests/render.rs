@@ -1,4 +1,4 @@
-use loom_term::{TermIo, TerminalBackend, TerminalView};
+use loom_term::{TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -44,4 +44,180 @@ fn renders_fed_output_and_forwards_typing_and_size() {
     let sizes = io.sizes.lock().unwrap();
     assert!(!sizes.is_empty(), "the view resizes the terminal to fit");
     assert!(sizes.iter().all(|&(c, r)| c > 10 && r > 5), "{sizes:?}");
+}
+
+#[test]
+fn format_paste_bytes_respects_bracketed_paste() {
+    assert_eq!(
+        format_paste_bytes("/tmp/a.png", TerminalMode::empty()),
+        b"/tmp/a.png"
+    );
+    assert_eq!(
+        format_paste_bytes("/tmp/a.png", TerminalMode::BRACKETED_PASTE),
+        b"\x1b[200~/tmp/a.png\x1b[201~"
+    );
+}
+
+#[test]
+fn detects_swallowed_paste_shortcut_on_v_release() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+
+    let mut run_frame = |events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        let mut empty_paste = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let view = TerminalView::new(ui, &mut backend)
+                    .set_focus(true)
+                    .on_empty_paste(&mut empty_paste);
+                ui.add(view);
+            });
+        });
+        empty_paste
+    };
+
+    // Focus the terminal first.
+    assert!(run_frame(Vec::new(), egui::Modifiers::NONE).is_none());
+
+    // Normal V press + release does NOT trigger empty_paste.
+    assert!(
+        run_frame(
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        )
+        .is_none()
+    );
+
+    // Event::Paste followed by V release does NOT trigger empty_paste.
+    assert!(
+        run_frame(
+            vec![
+                egui::Event::Paste("hello".into()),
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+            egui::Modifiers::COMMAND,
+        )
+        .is_none()
+    );
+
+    // V release with COMMAND and no preceding Paste or V press DOES trigger empty_paste.
+    let mods = run_frame(
+        vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+        egui::Modifiers::COMMAND,
+    );
+    assert_eq!(mods, Some(egui::Modifiers::COMMAND));
+}
+
+/// Runs one frame of a terminal view filling an 800x600 screen.
+fn wheel_frame(
+    ctx: &egui::Context,
+    backend: &mut TerminalBackend,
+    focus: bool,
+    events: Vec<egui::Event>,
+) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let view = TerminalView::new(ui, backend).set_focus(focus);
+            ui.add(view);
+        });
+    });
+}
+
+fn wheel_up(lines: f32) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, lines),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn wheel_scrolls_scrollback_without_focus() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    wheel_frame(&ctx, &mut backend, false, Vec::new());
+    for i in 0..200 {
+        feeder.feed(format!("line {i}\r\n").as_bytes());
+    }
+    wheel_frame(&ctx, &mut backend, false, Vec::new());
+    assert_eq!(backend.last_content().grid.display_offset(), 0);
+
+    wheel_frame(&ctx, &mut backend, false, wheel_up(3.0));
+    wheel_frame(&ctx, &mut backend, false, Vec::new());
+    assert_eq!(backend.last_content().grid.display_offset(), 3);
+    assert!(io.writes.lock().unwrap().is_empty(), "nothing is sent to the program");
+}
+
+#[test]
+fn wheel_is_reported_to_programs_that_capture_the_mouse() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    wheel_frame(&ctx, &mut backend, true, Vec::new());
+    // Alt screen, button-event mouse tracking, SGR encoding: what TUIs like
+    // Claude Code and opencode turn on.
+    feeder.feed(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    wheel_frame(&ctx, &mut backend, true, Vec::new());
+
+    wheel_frame(&ctx, &mut backend, true, wheel_up(2.0));
+    let writes = String::from_utf8(io.writes.lock().unwrap().clone()).unwrap();
+    assert!(writes.starts_with("\x1b[<64;"), "{writes:?}");
+    assert_eq!(writes.matches("\x1b[<64;").count(), 2, "{writes:?}");
+    assert!(writes.ends_with('M'), "{writes:?}");
+}
+
+#[test]
+fn wheel_sends_arrows_on_alt_screen_without_mouse_capture() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    wheel_frame(&ctx, &mut backend, true, Vec::new());
+    feeder.feed(b"\x1b[?1049h");
+    wheel_frame(&ctx, &mut backend, true, Vec::new());
+
+    wheel_frame(&ctx, &mut backend, true, wheel_up(2.0));
+    assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1bOA\x1bOA");
 }

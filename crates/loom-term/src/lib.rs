@@ -17,4 +17,4 @@ pub use bindings::{Binding, BindingAction, InputKind, KeyboardBinding};
 pub use font::{FontSettings, TerminalFont};
 pub use pty::{PtyChild, PtyCommand, spawn_pty};
 pub use theme::{ColorPalette, TerminalTheme};
-pub use view::TerminalView;
+pub use view::{TerminalView, format_paste_bytes};

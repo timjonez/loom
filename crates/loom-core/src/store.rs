@@ -1,14 +1,14 @@
 use crate::layout::GraphPositions;
 use crate::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Unit, UnitLink, UnitLinkKind,
-    UnitStatus,
+    Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLink, WorkstreamLinkKind,
+    WorkstreamStatus,
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -39,8 +39,8 @@ CREATE TABLE tickets (
 );
 "#;
 
-const UNITS_SQL: &str = r#"
-CREATE TABLE units (
+const WORKSTREAMS_SQL: &str = r#"
+CREATE TABLE workstreams (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     ticket_id TEXT UNIQUE REFERENCES tickets(id) ON DELETE SET NULL,
@@ -51,19 +51,19 @@ CREATE TABLE units (
     updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE unit_links (
-    from_unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
-    to_unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+CREATE TABLE workstream_links (
+    from_workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+    to_workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
-    PRIMARY KEY (from_unit_id, to_unit_id),
-    CHECK (from_unit_id != to_unit_id)
+    PRIMARY KEY (from_workstream_id, to_workstream_id),
+    CHECK (from_workstream_id != to_workstream_id)
 );
 "#;
 
 const SESSIONS_SQL: &str = r#"
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
-    unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
     host_id TEXT NOT NULL REFERENCES hosts(id),
     title TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -71,10 +71,11 @@ CREATE TABLE sessions (
     rex_block_id TEXT,
     cwd TEXT NOT NULL,
     worktree_path TEXT,
+    archived_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-CREATE INDEX idx_sessions_unit ON sessions(unit_id);
+CREATE INDEX idx_sessions_workstream ON sessions(workstream_id);
 "#;
 
 const GRAPH_POSITIONS_SQL: &str = r#"
@@ -87,8 +88,8 @@ CREATE TABLE IF NOT EXISTS graph_positions (
 );
 "#;
 
-const SESSION_COLS: &str = "id, unit_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at";
-const UNIT_COLS: &str =
+const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
+const WORKSTREAM_COLS: &str =
     "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at";
 const TICKET_COLS: &str =
     "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at";
@@ -251,13 +252,13 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    // ---- units ----
+    // ---- workstreams ----
 
-    pub fn upsert_unit(&self, u: &Unit) -> Result<()> {
+    pub fn upsert_workstream(&self, u: &Workstream) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
             r#"
-            INSERT INTO units (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at)
+            INSERT INTO workstreams (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
@@ -282,104 +283,104 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn get_unit(&self, id: &str) -> Result<Option<Unit>> {
+    pub fn get_workstream(&self, id: &str) -> Result<Option<Workstream>> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.query_row(
-            &format!("SELECT {UNIT_COLS} FROM units WHERE id = ?1"),
+            &format!("SELECT {WORKSTREAM_COLS} FROM workstreams WHERE id = ?1"),
             params![id],
-            map_unit,
+            map_workstream,
         )
         .optional()
         .map_err(Into::into)
     }
 
-    pub fn unit_for_ticket(&self, ticket_id: &str) -> Result<Option<Unit>> {
+    pub fn workstream_for_ticket(&self, ticket_id: &str) -> Result<Option<Workstream>> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.query_row(
-            &format!("SELECT {UNIT_COLS} FROM units WHERE ticket_id = ?1"),
+            &format!("SELECT {WORKSTREAM_COLS} FROM workstreams WHERE ticket_id = ?1"),
             params![ticket_id],
-            map_unit,
+            map_workstream,
         )
         .optional()
         .map_err(Into::into)
     }
 
-    pub fn list_units(&self, include_archived: bool) -> Result<Vec<Unit>> {
+    pub fn list_workstreams(&self, include_archived: bool) -> Result<Vec<Workstream>> {
         let conn = self.conn.lock().expect("sqlite lock");
         let sql = if include_archived {
-            format!("SELECT {UNIT_COLS} FROM units ORDER BY updated_at DESC")
+            format!("SELECT {WORKSTREAM_COLS} FROM workstreams ORDER BY updated_at DESC")
         } else {
-            format!("SELECT {UNIT_COLS} FROM units WHERE status = 'active' ORDER BY updated_at DESC")
+            format!("SELECT {WORKSTREAM_COLS} FROM workstreams WHERE status = 'active' ORDER BY updated_at DESC")
         };
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_unit)?;
+        let rows = stmt.query_map([], map_workstream)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     /// Attaches (`Some`) or detaches (`None`) a ticket. Fails if the ticket
-    /// already belongs to another unit.
-    pub fn set_unit_ticket(&self, unit_id: &str, ticket_id: Option<&str>, now: i64) -> Result<()> {
+    /// already belongs to another workstream.
+    pub fn set_workstream_ticket(&self, workstream_id: &str, ticket_id: Option<&str>, now: i64) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
-            "UPDATE units SET ticket_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![ticket_id, now, unit_id],
+            "UPDATE workstreams SET ticket_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![ticket_id, now, workstream_id],
         )
         .map_err(|e| unique_ticket_err(e, ticket_id))?;
         Ok(())
     }
 
-    pub fn set_unit_status(&self, unit_id: &str, status: UnitStatus, now: i64) -> Result<()> {
+    pub fn set_workstream_status(&self, workstream_id: &str, status: WorkstreamStatus, now: i64) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
-            "UPDATE units SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status.as_str(), now, unit_id],
+            "UPDATE workstreams SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), now, workstream_id],
         )?;
         Ok(())
     }
 
-    // ---- unit links ----
+    // ---- workstream links ----
 
-    /// Adds or updates the link between two units. Any existing link in the
+    /// Adds or updates the link between two workstreams. Any existing link in the
     /// opposite direction is replaced so a pair has at most one link.
-    pub fn upsert_unit_link(&self, link: &UnitLink) -> Result<()> {
-        if link.from_unit_id == link.to_unit_id {
-            bail!("a unit cannot be linked to itself");
+    pub fn upsert_workstream_link(&self, link: &WorkstreamLink) -> Result<()> {
+        if link.from_workstream_id == link.to_workstream_id {
+            bail!("a workstream cannot be linked to itself");
         }
         let mut conn = self.conn.lock().expect("sqlite lock");
         let tx = conn.transaction()?;
         tx.execute(
-            "DELETE FROM unit_links WHERE from_unit_id = ?1 AND to_unit_id = ?2",
-            params![link.to_unit_id, link.from_unit_id],
+            "DELETE FROM workstream_links WHERE from_workstream_id = ?1 AND to_workstream_id = ?2",
+            params![link.to_workstream_id, link.from_workstream_id],
         )?;
         tx.execute(
             r#"
-            INSERT INTO unit_links (from_unit_id, to_unit_id, kind)
+            INSERT INTO workstream_links (from_workstream_id, to_workstream_id, kind)
             VALUES (?1, ?2, ?3)
-            ON CONFLICT(from_unit_id, to_unit_id) DO UPDATE SET kind = excluded.kind
+            ON CONFLICT(from_workstream_id, to_workstream_id) DO UPDATE SET kind = excluded.kind
             "#,
-            params![link.from_unit_id, link.to_unit_id, link.kind.as_str()],
+            params![link.from_workstream_id, link.to_workstream_id, link.kind.as_str()],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn remove_unit_link(&self, from_unit_id: &str, to_unit_id: &str) -> Result<()> {
+    pub fn remove_workstream_link(&self, from_workstream_id: &str, to_workstream_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
-            "DELETE FROM unit_links WHERE from_unit_id = ?1 AND to_unit_id = ?2",
-            params![from_unit_id, to_unit_id],
+            "DELETE FROM workstream_links WHERE from_workstream_id = ?1 AND to_workstream_id = ?2",
+            params![from_workstream_id, to_workstream_id],
         )?;
         Ok(())
     }
 
-    pub fn list_unit_links(&self) -> Result<Vec<UnitLink>> {
+    pub fn list_workstream_links(&self) -> Result<Vec<WorkstreamLink>> {
         let conn = self.conn.lock().expect("sqlite lock");
-        let mut stmt = conn.prepare("SELECT from_unit_id, to_unit_id, kind FROM unit_links")?;
+        let mut stmt = conn.prepare("SELECT from_workstream_id, to_workstream_id, kind FROM workstream_links")?;
         let rows = stmt.query_map([], |r| {
-            Ok(UnitLink {
-                from_unit_id: r.get(0)?,
-                to_unit_id: r.get(1)?,
-                kind: UnitLinkKind::from_str(&r.get::<_, String>(2)?),
+            Ok(WorkstreamLink {
+                from_workstream_id: r.get(0)?,
+                to_workstream_id: r.get(1)?,
+                kind: WorkstreamLinkKind::from_str(&r.get::<_, String>(2)?),
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -393,9 +394,9 @@ impl SqliteStore {
             &format!(
                 r#"
             INSERT INTO sessions ({SESSION_COLS})
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(id) DO UPDATE SET
-                unit_id = excluded.unit_id,
+                workstream_id = excluded.workstream_id,
                 host_id = excluded.host_id,
                 title = excluded.title,
                 status = excluded.status,
@@ -408,7 +409,7 @@ impl SqliteStore {
             ),
             params![
                 s.id,
-                s.unit_id,
+                s.workstream_id,
                 s.host_id,
                 s.title,
                 s.status.as_str(),
@@ -418,6 +419,7 @@ impl SqliteStore {
                 s.worktree_path,
                 s.created_at,
                 s.updated_at,
+                s.archived_at,
             ],
         )?;
         Ok(())
@@ -434,13 +436,13 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    /// Lists sessions in one unit (oldest first), or all sessions (most
+    /// Lists sessions in one workstream (oldest first), or all sessions (most
     /// recently updated first).
-    pub fn list_sessions(&self, unit_id: Option<&str>) -> Result<Vec<Session>> {
+    pub fn list_sessions(&self, workstream_id: Option<&str>) -> Result<Vec<Session>> {
         let conn = self.conn.lock().expect("sqlite lock");
-        if let Some(uid) = unit_id {
+        if let Some(uid) = workstream_id {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {SESSION_COLS} FROM sessions WHERE unit_id = ?1 ORDER BY created_at ASC"
+                "SELECT {SESSION_COLS} FROM sessions WHERE workstream_id = ?1 ORDER BY created_at ASC"
             ))?;
             let rows = stmt.query_map(params![uid], map_session)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -458,6 +460,17 @@ impl SqliteStore {
         conn.execute(
             "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
             params![status.as_str(), now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Archives (hides) or restores a session. Upserts never touch
+    /// `archived_at`, so status updates can't silently un-archive a session.
+    pub fn set_session_archived(&self, session_id: &str, archived_at: Option<i64>) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
+            params![archived_at, session_id],
         )?;
         Ok(())
     }
@@ -551,14 +564,14 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
     })
 }
 
-fn map_unit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Unit> {
-    Ok(Unit {
+fn map_workstream(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workstream> {
+    Ok(Workstream {
         id: r.get(0)?,
         title: r.get(1)?,
         ticket_id: r.get(2)?,
         default_host_id: r.get(3)?,
         default_cwd: r.get(4)?,
-        status: UnitStatus::from_str(&r.get::<_, String>(5)?),
+        status: WorkstreamStatus::from_str(&r.get::<_, String>(5)?),
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
     })
@@ -567,7 +580,7 @@ fn map_unit(r: &rusqlite::Row<'_>) -> rusqlite::Result<Unit> {
 fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
         id: r.get(0)?,
-        unit_id: r.get(1)?,
+        workstream_id: r.get(1)?,
         host_id: r.get(2)?,
         title: r.get(3)?,
         status: SessionStatus::from_str(&r.get::<_, String>(4)?),
@@ -577,6 +590,7 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         worktree_path: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        archived_at: r.get(11)?,
     })
 }
 
@@ -585,7 +599,7 @@ fn unique_ticket_err(e: rusqlite::Error, ticket_id: Option<&str>) -> anyhow::Err
         (rusqlite::Error::SqliteFailure(f, _), Some(tid))
             if f.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
-            anyhow::anyhow!("ticket {tid} already belongs to another unit")
+            anyhow::anyhow!("ticket {tid} already belongs to another workstream")
         }
         _ => e.into(),
     }
@@ -612,7 +626,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(HOSTS_SQL)?;
         tx.execute_batch(TICKETS_SQL)?;
-        tx.execute_batch(UNITS_SQL)?;
+        tx.execute_batch(WORKSTREAMS_SQL)?;
         tx.execute_batch(SESSIONS_SQL)?;
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -640,7 +654,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "#,
         )?;
         tx.execute_batch(&format!(
-            "INSERT INTO sessions_v2 ({SESSION_COLS})
+            "INSERT INTO sessions_v2 (id, unit_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at)
              SELECT id, unit_id, host_id, title, status, {rex_sid_expr}, rex_block_id, cwd, worktree_path, created_at, updated_at
              FROM sessions;"
         ))?;
@@ -685,8 +699,41 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    // v5: "units" were renamed to "workstreams". RENAME TABLE/COLUMN also
+    // rewrites the foreign-key references in `sessions` and `workstream_links`.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            ALTER TABLE units RENAME TO workstreams;
+            ALTER TABLE unit_links RENAME TO workstream_links;
+            ALTER TABLE workstream_links RENAME COLUMN from_unit_id TO from_workstream_id;
+            ALTER TABLE workstream_links RENAME COLUMN to_unit_id TO to_workstream_id;
+            ALTER TABLE sessions RENAME COLUMN unit_id TO workstream_id;
+            DROP INDEX IF EXISTS idx_sessions_unit;
+            CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);
+            "#,
+        )?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.commit()?;
+    }
+
+    // v6: sessions can be archived (hidden from the rail) without deleting them.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 5 {
+        let has_archived = table_has_column(conn, "sessions", "archived_at")?;
+        let tx = conn.transaction()?;
+        if !has_archived {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER;")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 6;")?;
+        tx.commit()?;
+    }
+
+    // v7: custom node positions on the graph view.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 6 {
         let tx = conn.transaction()?;
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -698,6 +745,28 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pre-v5 schema, from before "units" were renamed to "workstreams".
+    const LEGACY_UNITS_SQL: &str = r#"
+    CREATE TABLE units (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        ticket_id TEXT UNIQUE REFERENCES tickets(id) ON DELETE SET NULL,
+        default_host_id TEXT NOT NULL REFERENCES hosts(id),
+        default_cwd TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE unit_links (
+        from_unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+        to_unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        PRIMARY KEY (from_unit_id, to_unit_id),
+        CHECK (from_unit_id != to_unit_id)
+    );
+    "#;
 
     fn local() -> Host {
         Host {
@@ -728,23 +797,23 @@ mod tests {
         }
     }
 
-    fn unit(id: &str, ticket_id: Option<&str>) -> Unit {
-        Unit {
+    fn workstream(id: &str, ticket_id: Option<&str>) -> Workstream {
+        Workstream {
             id: id.into(),
             title: id.into(),
             ticket_id: ticket_id.map(Into::into),
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
-            status: UnitStatus::Active,
+            status: WorkstreamStatus::Active,
             created_at: 1,
             updated_at: 1,
         }
     }
 
-    fn session(id: &str, unit_id: &str) -> Session {
+    fn session(id: &str, workstream_id: &str) -> Session {
         Session {
             id: id.into(),
-            unit_id: unit_id.into(),
+            workstream_id: workstream_id.into(),
             host_id: "local".into(),
             title: id.into(),
             status: SessionStatus::Ready,
@@ -752,6 +821,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/tmp".into(),
             worktree_path: None,
+            archived_at: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -772,89 +842,89 @@ mod tests {
     }
 
     #[test]
-    fn one_unit_per_ticket() {
+    fn one_workstream_per_ticket() {
         let store = store_with_host();
         store.upsert_ticket(&ticket("1")).unwrap();
-        store.upsert_unit(&unit("u1", Some("1"))).unwrap();
-        let err = store.upsert_unit(&unit("u2", Some("1"))).unwrap_err();
+        store.upsert_workstream(&workstream("u1", Some("1"))).unwrap();
+        let err = store.upsert_workstream(&workstream("u2", Some("1"))).unwrap_err();
         assert!(err.to_string().contains("already belongs"), "{err}");
 
-        store.upsert_unit(&unit("u2", None)).unwrap();
-        assert!(store.set_unit_ticket("u2", Some("1"), 2).is_err());
-        store.set_unit_ticket("u1", None, 2).unwrap();
-        store.set_unit_ticket("u2", Some("1"), 3).unwrap();
-        assert_eq!(store.unit_for_ticket("1").unwrap().unwrap().id, "u2");
+        store.upsert_workstream(&workstream("u2", None)).unwrap();
+        assert!(store.set_workstream_ticket("u2", Some("1"), 2).is_err());
+        store.set_workstream_ticket("u1", None, 2).unwrap();
+        store.set_workstream_ticket("u2", Some("1"), 3).unwrap();
+        assert_eq!(store.workstream_for_ticket("1").unwrap().unwrap().id, "u2");
     }
 
     #[test]
-    fn unit_links_reject_self_and_replace_reverse() {
+    fn workstream_links_reject_self_and_replace_reverse() {
         let store = store_with_host();
-        store.upsert_unit(&unit("a", None)).unwrap();
-        store.upsert_unit(&unit("b", None)).unwrap();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_workstream(&workstream("b", None)).unwrap();
         assert!(
             store
-                .upsert_unit_link(&UnitLink {
-                    from_unit_id: "a".into(),
-                    to_unit_id: "a".into(),
-                    kind: UnitLinkKind::Related,
+                .upsert_workstream_link(&WorkstreamLink {
+                    from_workstream_id: "a".into(),
+                    to_workstream_id: "a".into(),
+                    kind: WorkstreamLinkKind::Related,
                 })
                 .is_err()
         );
         store
-            .upsert_unit_link(&UnitLink {
-                from_unit_id: "a".into(),
-                to_unit_id: "b".into(),
-                kind: UnitLinkKind::Related,
+            .upsert_workstream_link(&WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "b".into(),
+                kind: WorkstreamLinkKind::Related,
             })
             .unwrap();
         store
-            .upsert_unit_link(&UnitLink {
-                from_unit_id: "b".into(),
-                to_unit_id: "a".into(),
-                kind: UnitLinkKind::Blocks,
+            .upsert_workstream_link(&WorkstreamLink {
+                from_workstream_id: "b".into(),
+                to_workstream_id: "a".into(),
+                kind: WorkstreamLinkKind::Blocks,
             })
             .unwrap();
-        let links = store.list_unit_links().unwrap();
+        let links = store.list_workstream_links().unwrap();
         assert_eq!(links.len(), 1);
-        assert_eq!(links[0].from_unit_id, "b");
-        assert_eq!(links[0].kind, UnitLinkKind::Blocks);
+        assert_eq!(links[0].from_workstream_id, "b");
+        assert_eq!(links[0].kind, WorkstreamLinkKind::Blocks);
     }
 
     #[test]
-    fn deleting_unit_cascades_sessions_and_links() {
+    fn deleting_workstream_cascades_sessions_and_links() {
         let store = store_with_host();
-        store.upsert_unit(&unit("a", None)).unwrap();
-        store.upsert_unit(&unit("b", None)).unwrap();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_workstream(&workstream("b", None)).unwrap();
         store.upsert_session(&session("s1", "a")).unwrap();
         store
-            .upsert_unit_link(&UnitLink {
-                from_unit_id: "a".into(),
-                to_unit_id: "b".into(),
-                kind: UnitLinkKind::Blocks,
+            .upsert_workstream_link(&WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "b".into(),
+                kind: WorkstreamLinkKind::Blocks,
             })
             .unwrap();
         store
             .conn
             .lock()
             .unwrap()
-            .execute("DELETE FROM units WHERE id = 'a'", [])
+            .execute("DELETE FROM workstreams WHERE id = 'a'", [])
             .unwrap();
         assert!(store.get_session("s1").unwrap().is_none());
-        assert!(store.list_unit_links().unwrap().is_empty());
+        assert!(store.list_workstream_links().unwrap().is_empty());
     }
 
     #[test]
-    fn deleting_ticket_detaches_unit() {
+    fn deleting_ticket_detaches_workstream() {
         let store = store_with_host();
         store.upsert_ticket(&ticket("1")).unwrap();
-        store.upsert_unit(&unit("u1", Some("1"))).unwrap();
+        store.upsert_workstream(&workstream("u1", Some("1"))).unwrap();
         store
             .conn
             .lock()
             .unwrap()
             .execute("DELETE FROM tickets WHERE id = '1'", [])
             .unwrap();
-        assert_eq!(store.get_unit("u1").unwrap().unwrap().ticket_id, None);
+        assert_eq!(store.get_workstream("u1").unwrap().unwrap().ticket_id, None);
     }
 
     #[test]
@@ -892,21 +962,21 @@ mod tests {
                 default_repo_root: None,
             })
             .unwrap();
-        let unit = Unit {
+        let workstream = Workstream {
             id: "u1".into(),
             ticket_id: None,
-            title: "Test Unit".into(),
-            status: UnitStatus::Active,
+            title: "Test Workstream".into(),
+            status: WorkstreamStatus::Active,
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             created_at: 1,
             updated_at: 1,
         };
-        store.upsert_unit(&unit).unwrap();
+        store.upsert_workstream(&workstream).unwrap();
         store
             .upsert_session(&Session {
                 id: "s1".into(),
-                unit_id: "u1".into(),
+                workstream_id: "u1".into(),
                 host_id: "ssh:devbox".into(),
                 title: "Remote".into(),
                 status: SessionStatus::Ready,
@@ -914,6 +984,7 @@ mod tests {
                 rex_block_id: None,
                 cwd: "/tmp".into(),
                 worktree_path: None,
+                archived_at: None,
                 created_at: 1,
                 updated_at: 1,
             })
@@ -934,7 +1005,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(HOSTS_SQL).unwrap();
         conn.execute_batch(TICKETS_SQL).unwrap();
-        conn.execute_batch(UNITS_SQL).unwrap();
+        conn.execute_batch(LEGACY_UNITS_SQL).unwrap();
         conn.execute_batch(
             r#"
             CREATE TABLE sessions (
@@ -990,7 +1061,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(HOSTS_SQL).unwrap();
         conn.execute_batch(TICKETS_SQL).unwrap();
-        conn.execute_batch(UNITS_SQL).unwrap();
+        conn.execute_batch(LEGACY_UNITS_SQL).unwrap();
         conn.execute_batch(
             r#"
             CREATE TABLE sessions (
@@ -1027,21 +1098,21 @@ mod tests {
     #[test]
     fn graph_positions_round_trip_and_clear() {
         let store = store_with_host();
-        store.upsert_unit(&unit("u1", None)).unwrap();
-        store.upsert_session(&session("s1", "u1")).unwrap();
+        store.upsert_workstream(&workstream("w1", None)).unwrap();
+        store.upsert_session(&session("s1", "w1")).unwrap();
 
         assert!(store.load_graph_positions().unwrap().is_empty());
 
-        store.set_hub_position("u1", [123.5, -45.25]).unwrap();
+        store.set_hub_position("w1", [123.5, -45.25]).unwrap();
         store.set_satellite_offset("s1", [80.0, 90.0]).unwrap();
         let loaded = store.load_graph_positions().unwrap();
-        assert_eq!(loaded.hubs.get("u1"), Some(&[123.5, -45.25]));
+        assert_eq!(loaded.hubs.get("w1"), Some(&[123.5, -45.25]));
         assert_eq!(loaded.satellites.get("s1"), Some(&[80.0, 90.0]));
 
         // Updating overwrites cleanly.
-        store.set_hub_position("u1", [200.0, 300.0]).unwrap();
+        store.set_hub_position("w1", [200.0, 300.0]).unwrap();
         assert_eq!(
-            store.load_graph_positions().unwrap().hubs.get("u1"),
+            store.load_graph_positions().unwrap().hubs.get("w1"),
             Some(&[200.0, 300.0])
         );
 
@@ -1049,26 +1120,114 @@ mod tests {
         store.delete_session("s1").unwrap();
         let after_del = store.load_graph_positions().unwrap();
         assert!(after_del.satellites.is_empty());
-        assert_eq!(after_del.hubs.get("u1"), Some(&[200.0, 300.0]));
+        assert_eq!(after_del.hubs.get("w1"), Some(&[200.0, 300.0]));
 
         store.clear_graph_positions().unwrap();
         assert!(store.load_graph_positions().unwrap().is_empty());
     }
 
     #[test]
-    fn migrates_v4_to_v5_adds_graph_positions() {
+    fn migrates_v6_to_v7_adds_graph_positions() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(HOSTS_SQL).unwrap();
         conn.execute_batch(TICKETS_SQL).unwrap();
-        conn.execute_batch(UNITS_SQL).unwrap();
+        conn.execute_batch(WORKSTREAMS_SQL).unwrap();
         conn.execute_batch(SESSIONS_SQL).unwrap();
-        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
 
         let store = SqliteStore::from_connection(conn).unwrap();
-        store.set_hub_position("u1", [10.0, 20.0]).unwrap();
+        store.set_hub_position("w1", [10.0, 20.0]).unwrap();
         assert_eq!(
-            store.load_graph_positions().unwrap().hubs.get("u1"),
+            store.load_graph_positions().unwrap().hubs.get("w1"),
             Some(&[10.0, 20.0])
         );
+    }
+
+    #[test]
+    fn migrates_v4_units_to_workstreams() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(TICKETS_SQL).unwrap();
+        conn.execute_batch(LEGACY_UNITS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+                host_id TEXT NOT NULL REFERENCES hosts(id),
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rex_session_id TEXT,
+                rex_block_id TEXT,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX idx_sessions_unit ON sessions(unit_id);
+            INSERT INTO hosts VALUES ('local', 'Local', 'local', NULL, 1, '/tmp');
+            INSERT INTO tickets (id, provider, external_key, title, status, updated_at)
+                VALUES ('t1', 'linear', 'ENG-1', 'Ticket', 'Todo', 1);
+            INSERT INTO units VALUES ('a', 'A', 't1', 'local', '/tmp', 'active', 1, 1);
+            INSERT INTO units VALUES ('b', 'B', NULL, 'local', '/tmp', 'active', 1, 1);
+            INSERT INTO unit_links VALUES ('a', 'b', 'blocks');
+            INSERT INTO sessions VALUES ('s1', 'a', 'local', 'S', 'ready', NULL, NULL, '/tmp', NULL, 1, 2);
+            PRAGMA user_version = 4;
+            "#,
+        )
+        .unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+            let fk_errors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fk_errors, 0);
+        }
+        assert_eq!(store.workstream_for_ticket("t1").unwrap().unwrap().id, "a");
+        let s1 = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s1.workstream_id, "a");
+        assert_eq!(s1.archived_at, None, "v6 adds archived_at, defaulting to visible");
+        let links = store.list_workstream_links().unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].from_workstream_id, "a");
+        assert_eq!(links[0].kind, WorkstreamLinkKind::Blocks);
+
+        // Foreign keys follow the rename: deleting a workstream cascades.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM workstreams WHERE id = 'a'", [])
+            .unwrap();
+        assert!(store.get_session("s1").unwrap().is_none());
+        assert!(store.list_workstream_links().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archiving_session_persists_and_survives_upserts() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_session(&session("s1", "a")).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, None);
+
+        store.set_session_archived("s1", Some(42)).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, Some(42));
+
+        // Status updates and upserts from the session manager don't un-archive.
+        store.update_session_status("s1", SessionStatus::Finished, 50).unwrap();
+        store
+            .upsert_session(&Session { title: "renamed".into(), ..session("s1", "a") })
+            .unwrap();
+        let s = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(s.title, "renamed");
+        assert_eq!(s.archived_at, Some(42));
+        assert_eq!(store.list_sessions(Some("a")).unwrap()[0].archived_at, Some(42));
+
+        store.set_session_archived("s1", None).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, None);
     }
 }

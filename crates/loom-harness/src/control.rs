@@ -10,11 +10,11 @@ use chrono::Utc;
 use loom_core::control::{
     ControlRequest, ControlResponse, SessionCreateParams, SessionIdParams, SessionLaunchParams,
     SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionView,
-    SessionWaitEntry, SessionWaitParams, SessionWaitResult, UnitCreateParams, UnitDetail,
-    UnitGetParams, UnitListParams, UnitView, WhoamiParams, WhoamiResult, default_wait_statuses,
+    SessionWaitEntry, SessionWaitParams, SessionWaitResult, WorkstreamCreateParams, WorkstreamDetail,
+    WorkstreamGetParams, WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult, default_wait_statuses,
 };
 use loom_core::hosts::local_host;
-use loom_core::models::{Host, Session, SessionStatus, Unit, UnitStatus};
+use loom_core::models::{Host, Session, SessionStatus, Workstream, WorkstreamStatus};
 use loom_core::worktree::create_session_worktree;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -175,19 +175,19 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
             let hosts = state.manager.store().list_hosts()?;
             Ok(serde_json::to_value(hosts)?)
         }
-        "unit.list" => {
-            let p: UnitListParams = parse_params(params)?;
-            let res = handle_unit_list(state, p)?;
+        "workstream.list" => {
+            let p: WorkstreamListParams = parse_params(params)?;
+            let res = handle_workstream_list(state, p)?;
             Ok(serde_json::to_value(res)?)
         }
-        "unit.get" => {
-            let p: UnitGetParams = parse_params(params)?;
-            let res = handle_unit_get(state, p)?;
+        "workstream.get" => {
+            let p: WorkstreamGetParams = parse_params(params)?;
+            let res = handle_workstream_get(state, p)?;
             Ok(serde_json::to_value(res)?)
         }
-        "unit.create" => {
-            let p: UnitCreateParams = parse_params(params)?;
-            let res = handle_unit_create(state, p)?;
+        "workstream.create" => {
+            let p: WorkstreamCreateParams = parse_params(params)?;
+            let res = handle_workstream_create(state, p)?;
             Ok(serde_json::to_value(res)?)
         }
         "session.list" => {
@@ -243,7 +243,7 @@ fn session_view(state: &ServerState, s: &Session) -> SessionView {
     let live = state.manager.terminal(&s.id);
     SessionView {
         id: s.id.clone(),
-        unit_id: s.unit_id.clone(),
+        workstream_id: s.workstream_id.clone(),
         host_id: s.host_id.clone(),
         title: s.title.clone(),
         status: s.status,
@@ -256,9 +256,9 @@ fn session_view(state: &ServerState, s: &Session) -> SessionView {
     }
 }
 
-fn unit_view(state: &ServerState, u: &Unit) -> Result<UnitView> {
+fn workstream_view(state: &ServerState, u: &Workstream) -> Result<WorkstreamView> {
     let count = state.manager.store().list_sessions(Some(&u.id))?.len();
-    Ok(UnitView {
+    Ok(WorkstreamView {
         id: u.id.clone(),
         title: u.title.clone(),
         ticket_id: u.ticket_id.clone(),
@@ -271,12 +271,12 @@ fn unit_view(state: &ServerState, u: &Unit) -> Result<UnitView> {
     })
 }
 
-fn require_unit(state: &ServerState, unit_id: &str) -> Result<Unit> {
+fn require_workstream(state: &ServerState, workstream_id: &str) -> Result<Workstream> {
     state
         .manager
         .store()
-        .get_unit(unit_id)?
-        .with_context(|| format!("unit not found: {unit_id}"))
+        .get_workstream(workstream_id)?
+        .with_context(|| format!("workstream not found: {workstream_id}"))
 }
 
 fn require_session(state: &ServerState, session_id: &str) -> Result<Session> {
@@ -297,14 +297,14 @@ fn resolve_host(state: &ServerState, host_id: &str) -> Result<Host> {
 }
 
 fn handle_whoami(state: &ServerState, p: WhoamiParams) -> Result<WhoamiResult> {
-    let (session, unit) = match p.session_id.as_deref().filter(|s| !s.is_empty()) {
+    let (session, workstream) = match p.session_id.as_deref().filter(|s| !s.is_empty()) {
         Some(sid) => {
             if let Some(s) = state.manager.store().get_session(sid)? {
                 let u = state
                     .manager
                     .store()
-                    .get_unit(&s.unit_id)?
-                    .map(|u| unit_view(state, &u))
+                    .get_workstream(&s.workstream_id)?
+                    .map(|u| workstream_view(state, &u))
                     .transpose()?;
                 (Some(session_view(state, &s)), u)
             } else {
@@ -316,17 +316,17 @@ fn handle_whoami(state: &ServerState, p: WhoamiParams) -> Result<WhoamiResult> {
     Ok(WhoamiResult {
         socket: state.path.to_string_lossy().into_owned(),
         session,
-        unit,
+        workstream,
     })
 }
 
-fn handle_unit_list(state: &ServerState, p: UnitListParams) -> Result<Vec<UnitView>> {
-    let units = state.manager.store().list_units(p.include_archived)?;
-    units.iter().map(|u| unit_view(state, u)).collect()
+fn handle_workstream_list(state: &ServerState, p: WorkstreamListParams) -> Result<Vec<WorkstreamView>> {
+    let workstreams = state.manager.store().list_workstreams(p.include_archived)?;
+    workstreams.iter().map(|u| workstream_view(state, u)).collect()
 }
 
-fn handle_unit_get(state: &ServerState, p: UnitGetParams) -> Result<UnitDetail> {
-    let u = require_unit(state, &p.unit_id)?;
+fn handle_workstream_get(state: &ServerState, p: WorkstreamGetParams) -> Result<WorkstreamDetail> {
+    let u = require_workstream(state, &p.workstream_id)?;
     let sessions = state
         .manager
         .store()
@@ -334,46 +334,46 @@ fn handle_unit_get(state: &ServerState, p: UnitGetParams) -> Result<UnitDetail> 
         .iter()
         .map(|s| session_view(state, s))
         .collect();
-    Ok(UnitDetail {
-        unit: unit_view(state, &u)?,
+    Ok(WorkstreamDetail {
+        workstream: workstream_view(state, &u)?,
         sessions,
     })
 }
 
-fn handle_unit_create(state: &ServerState, p: UnitCreateParams) -> Result<UnitView> {
+fn handle_workstream_create(state: &ServerState, p: WorkstreamCreateParams) -> Result<WorkstreamView> {
     let title = p.title.trim().to_string();
     if title.is_empty() {
-        bail!("unit title cannot be empty");
+        bail!("workstream title cannot be empty");
     }
     let cwd = p.cwd.trim().to_string();
     if cwd.is_empty() {
-        bail!("unit cwd cannot be empty");
+        bail!("workstream cwd cannot be empty");
     }
     let host_id = p.host_id.unwrap_or_else(|| "local".into());
     let _host = resolve_host(state, &host_id)?;
 
     let now = Utc::now().timestamp();
-    let unit = Unit {
+    let workstream = Workstream {
         id: format!("u-{}", uuid::Uuid::new_v4()),
         title,
         ticket_id: None,
         default_host_id: host_id,
         default_cwd: cwd,
-        status: UnitStatus::Active,
+        status: WorkstreamStatus::Active,
         created_at: now,
         updated_at: now,
     };
-    state.manager.store().upsert_unit(&unit)?;
+    state.manager.store().upsert_workstream(&workstream)?;
     (state.on_change)();
-    unit_view(state, &unit)
+    workstream_view(state, &workstream)
 }
 
 fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<SessionView>> {
     let store = state.manager.store();
-    let active_units: Option<HashSet<String>> = if p.unit_id.is_none() && !p.include_archived {
+    let active_workstreams: Option<HashSet<String>> = if p.workstream_id.is_none() && !p.include_archived {
         Some(
             store
-                .list_units(false)?
+                .list_workstreams(false)?
                 .into_iter()
                 .map(|u| u.id)
                 .collect(),
@@ -382,13 +382,13 @@ fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<
         None
     };
 
-    let sessions = store.list_sessions(p.unit_id.as_deref())?;
+    let sessions = store.list_sessions(p.workstream_id.as_deref())?;
     Ok(sessions
         .into_iter()
         .filter(|s| {
-            active_units
+            active_workstreams
                 .as_ref()
-                .is_none_or(|ids| ids.contains(&s.unit_id))
+                .is_none_or(|ids| ids.contains(&s.workstream_id))
         })
         .filter(|s| p.status.is_none_or(|want| s.status == want))
         .map(|s| session_view(state, &s))
@@ -396,22 +396,22 @@ fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<
 }
 
 async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> Result<SessionView> {
-    let unit = require_unit(state, &p.unit_id)?;
+    let workstream = require_workstream(state, &p.workstream_id)?;
     let host_id = p
         .host_id
         .filter(|h| !h.trim().is_empty())
-        .unwrap_or_else(|| unit.default_host_id.clone());
+        .unwrap_or_else(|| workstream.default_host_id.clone());
     let host = resolve_host(state, &host_id)?;
     let cwd = p
         .cwd
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| unit.default_cwd.clone());
+        .unwrap_or_else(|| workstream.default_cwd.clone());
     if cwd.is_empty() {
         bail!("session cwd cannot be empty");
     }
 
-    let existing_count = state.manager.store().list_sessions(Some(&unit.id))?.len();
+    let existing_count = state.manager.store().list_sessions(Some(&workstream.id))?.len();
     let title = p
         .title
         .map(|t| t.trim().to_string())
@@ -422,10 +422,10 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
     let worktree_path = if p.use_worktree {
         let host_c = host.clone();
         let cwd_c = cwd.clone();
-        let unit_c = unit.clone();
+        let workstream_c = workstream.clone();
         let sid_c = sid.clone();
         let wt = tokio::task::spawn_blocking(move || {
-            create_session_worktree(&host_c, &cwd_c, &unit_c, &sid_c)
+            create_session_worktree(&host_c, &cwd_c, &workstream_c, &sid_c)
         })
         .await
         .context("worktree task panicked")??;
@@ -437,7 +437,7 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
     let now = Utc::now().timestamp();
     let sess = Session {
         id: sid.clone(),
-        unit_id: unit.id.clone(),
+        workstream_id: workstream.id.clone(),
         host_id: host.id.clone(),
         title,
         status: SessionStatus::Ready,
@@ -445,13 +445,14 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
         rex_block_id: None,
         cwd,
         worktree_path,
+        archived_at: None,
         created_at: now,
         updated_at: now,
     };
     state.manager.store().upsert_session(&sess)?;
-    let _ = state.manager.store().upsert_unit(&Unit {
+    let _ = state.manager.store().upsert_workstream(&Workstream {
         updated_at: now,
-        ..unit
+        ..workstream
     });
 
     if p.launch {

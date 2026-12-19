@@ -1,4 +1,4 @@
-use loom_core::control::{ENV_CONTROL_SOCK, ENV_SESSION_ID, ENV_UNIT_ID};
+use loom_core::control::{ENV_CONTROL_SOCK, ENV_SESSION_ID, ENV_WORKSTREAM_ID};
 use loom_core::models::Session;
 use std::path::Path;
 
@@ -25,7 +25,7 @@ pub fn shell_spec_with(
 ) -> ShellSpec {
     let mut env = vec![
         (ENV_SESSION_ID.into(), session.id.clone()),
-        (ENV_UNIT_ID.into(), session.unit_id.clone()),
+        (ENV_WORKSTREAM_ID.into(), session.workstream_id.clone()),
     ];
     if let Some(sock) = control_sock {
         env.push((ENV_CONTROL_SOCK.into(), sock.to_string_lossy().into_owned()));
@@ -93,7 +93,7 @@ mod tests {
     fn session() -> Session {
         Session {
             id: "s-1".into(),
-            unit_id: "u".into(),
+            workstream_id: "u".into(),
             host_id: "local".into(),
             title: "t".into(),
             status: SessionStatus::Ready,
@@ -101,6 +101,7 @@ mod tests {
             rex_block_id: None,
             cwd: "/repo".into(),
             worktree_path: Some("/repo/.wt/s-1".into()),
+            archived_at: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -115,7 +116,7 @@ mod tests {
             spec.env,
             vec![
                 ("LOOM_SESSION_ID".into(), "s-1".into()),
-                ("LOOM_UNIT_ID".into(), "u".into()),
+                ("LOOM_WORKSTREAM_ID".into(), "u".into()),
             ]
         );
     }
@@ -132,7 +133,7 @@ mod tests {
             spec.env,
             vec![
                 ("LOOM_SESSION_ID".into(), "s-1".into()),
-                ("LOOM_UNIT_ID".into(), "u".into()),
+                ("LOOM_WORKSTREAM_ID".into(), "u".into()),
                 (
                     "LOOM_CONTROL_SOCK".into(),
                     "/run/user/1000/loom/control.sock".into()
@@ -146,7 +147,7 @@ mod tests {
         let spec = shell_spec(&session());
         assert_eq!(
             shell_line(&spec),
-            r"cd /repo/.wt/s-1 && exec env LOOM_SESSION_ID=s-1 LOOM_UNIT_ID=u ${SHELL:-/bin/sh} -l"
+            r"cd /repo/.wt/s-1 && exec env LOOM_SESSION_ID=s-1 LOOM_WORKSTREAM_ID=u ${SHELL:-/bin/sh} -l"
         );
     }
 

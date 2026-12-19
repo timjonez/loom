@@ -1,4 +1,4 @@
-use crate::app::{LoomApp, Tab, TicketUnitFilter};
+use crate::app::{LoomApp, Tab, TicketWorkstreamFilter};
 use crate::theme::Palette;
 use crate::views::board::provider_badge;
 use crate::widgets::{
@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 use chrono::DateTime;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
-use loom_core::models::{Ticket, TicketProvider, UnitStatus};
+use loom_core::models::{Ticket, TicketProvider, WorkstreamStatus};
 use loom_tracker::sync::TicketDetails;
 use std::collections::BTreeSet;
 
@@ -79,7 +79,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             app.tracker_assignee_filter.clone(),
                             app.tracker_label_filter.clone(),
                             app.tracker_open_only,
-                            app.tracker_unit_filter,
+                            app.tracker_workstream_filter,
                         );
 
                         // Collect distinct facet values from currently synced tickets
@@ -195,30 +195,30 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 p,
                             );
 
-                            // Unit link filter
-                            let unit_label = match app.tracker_unit_filter {
-                                TicketUnitFilter::All => "All",
-                                TicketUnitFilter::HasUnit => "Has unit",
-                                TicketUnitFilter::NoUnit => "No unit",
+                            // Workstream link filter
+                            let workstream_label = match app.tracker_workstream_filter {
+                                TicketWorkstreamFilter::All => "All",
+                                TicketWorkstreamFilter::HasWorkstream => "Has workstream",
+                                TicketWorkstreamFilter::NoWorkstream => "No workstream",
                             };
-                            egui::ComboBox::from_id_salt("tracker_unit_filter")
-                                .selected_text(format!("Unit: {unit_label}"))
+                            egui::ComboBox::from_id_salt("tracker_workstream_filter")
+                                .selected_text(format!("Workstream: {workstream_label}"))
                                 .width(120.0)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
-                                        &mut app.tracker_unit_filter,
-                                        TicketUnitFilter::All,
+                                        &mut app.tracker_workstream_filter,
+                                        TicketWorkstreamFilter::All,
                                         "All",
                                     );
                                     ui.selectable_value(
-                                        &mut app.tracker_unit_filter,
-                                        TicketUnitFilter::HasUnit,
-                                        "Has unit",
+                                        &mut app.tracker_workstream_filter,
+                                        TicketWorkstreamFilter::HasWorkstream,
+                                        "Has workstream",
                                     );
                                     ui.selectable_value(
-                                        &mut app.tracker_unit_filter,
-                                        TicketUnitFilter::NoUnit,
-                                        "No unit",
+                                        &mut app.tracker_workstream_filter,
+                                        TicketWorkstreamFilter::NoWorkstream,
+                                        "No workstream",
                                     );
                                 });
 
@@ -229,7 +229,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 || app.tracker_assignee_filter.is_some()
                                 || app.tracker_label_filter.is_some()
                                 || app.tracker_open_only
-                                || app.tracker_unit_filter != TicketUnitFilter::All;
+                                || app.tracker_workstream_filter != TicketWorkstreamFilter::All;
 
                             if has_active_filters
                                 && secondary_button(ui, "Clear filters", p).clicked()
@@ -241,7 +241,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 app.tracker_assignee_filter = None;
                                 app.tracker_label_filter = None;
                                 app.tracker_open_only = false;
-                                app.tracker_unit_filter = TicketUnitFilter::All;
+                                app.tracker_workstream_filter = TicketWorkstreamFilter::All;
                             }
                         });
 
@@ -254,7 +254,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             app.tracker_assignee_filter.clone(),
                             app.tracker_label_filter.clone(),
                             app.tracker_open_only,
-                            app.tracker_unit_filter,
+                            app.tracker_workstream_filter,
                         );
                         if cur_sig != prev_sig {
                             app.tracker_visible_limit = 100;
@@ -311,15 +311,15 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         return false;
                                     }
                                 }
-                                match app.tracker_unit_filter {
-                                    TicketUnitFilter::All => {}
-                                    TicketUnitFilter::HasUnit => {
-                                        if app.unit_for_ticket(&t.id).is_none() {
+                                match app.tracker_workstream_filter {
+                                    TicketWorkstreamFilter::All => {}
+                                    TicketWorkstreamFilter::HasWorkstream => {
+                                        if app.workstream_for_ticket(&t.id).is_none() {
                                             return false;
                                         }
                                     }
-                                    TicketUnitFilter::NoUnit => {
-                                        if app.unit_for_ticket(&t.id).is_some() {
+                                    TicketWorkstreamFilter::NoWorkstream => {
+                                        if app.workstream_for_ticket(&t.id).is_some() {
                                             return false;
                                         }
                                     }
@@ -373,13 +373,13 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         }
 
                         for t in matched.iter().take(visible_count) {
-                            let unit = app.unit_for_ticket(&t.id);
+                            let workstream = app.workstream_for_ticket(&t.id);
                             let is_selected =
                                 app.selected_ticket_id.as_deref() == Some(t.id.as_str());
 
                             let border_color = if is_selected {
                                 p.accent
-                            } else if unit.is_some() {
+                            } else if workstream.is_some() {
                                 p.border_active
                             } else {
                                 p.border
@@ -447,12 +447,12 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         });
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| match unit {
+                                            |ui| match workstream {
                                                 Some(u) => {
-                                                    let lbl = if u.status == UnitStatus::Archived {
-                                                        "Open Unit (archived)"
+                                                    let lbl = if u.status == WorkstreamStatus::Archived {
+                                                        "Open Workstream (archived)"
                                                     } else {
-                                                        "Open Unit"
+                                                        "Open Workstream"
                                                     };
                                                     let r = secondary_button(ui, lbl, p);
                                                     btn_rect = r.rect;
@@ -461,7 +461,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                                     }
                                                 }
                                                 None => {
-                                                    let r = primary_button(ui, "Start Unit", p);
+                                                    let r = primary_button(ui, "Start Workstream", p);
                                                     btn_rect = r.rect;
                                                     if r.clicked() {
                                                         action =
@@ -518,8 +518,8 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
     match action {
         Some(RowAction::Select(tid)) => app.select_ticket(tid, false),
-        Some(RowAction::Start(tid)) => app.open_new_unit(Some(tid)),
-        Some(RowAction::Open(uid)) => app.open_unit(&uid, None),
+        Some(RowAction::Start(tid)) => app.open_new_workstream(Some(tid)),
+        Some(RowAction::Open(uid)) => app.open_workstream(&uid, None),
         None => {}
     }
 }
@@ -533,13 +533,13 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
         return;
     };
 
-    let has_sub_modal = app.has_sub_modal() || app.open_unit_id.is_some();
+    let has_sub_modal = app.has_sub_modal() || app.open_workstream_id.is_some();
     if !has_sub_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.selected_ticket_id = None;
         return;
     }
 
-    let unit = app.unit_for_ticket(&ticket.id).cloned();
+    let workstream = app.workstream_for_ticket(&ticket.id).cloned();
     let details = app.ticket_details_cache.get(&ticket.id).cloned();
     let is_loading = app.ticket_details_loading.as_deref() == Some(ticket.id.as_str());
     let error_msg = app
@@ -595,7 +595,7 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
                             ui,
                             p,
                             &ticket,
-                            unit.as_ref().map(|u| (u.id.as_str(), u.status)),
+                            workstream.as_ref().map(|u| (u.id.as_str(), u.status)),
                             details.as_ref(),
                             is_loading,
                             error_msg.as_deref(),
@@ -611,11 +611,11 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
         Some(DetailAction::Refresh(tid)) => app.select_ticket(tid, true),
         Some(DetailAction::Start(tid)) => {
             app.selected_ticket_id = None;
-            app.open_new_unit(Some(tid));
+            app.open_new_workstream(Some(tid));
         }
         Some(DetailAction::Open(uid)) => {
             app.selected_ticket_id = None;
-            app.open_unit(&uid, None);
+            app.open_workstream(&uid, None);
         }
         Some(DetailAction::OpenUrl(url)) => {
             ctx.open_url(egui::OpenUrl::new_tab(url));
@@ -628,7 +628,7 @@ fn render_ticket_detail(
     ui: &mut egui::Ui,
     p: &Palette,
     ticket: &Ticket,
-    unit: Option<(&str, UnitStatus)>,
+    workstream: Option<(&str, WorkstreamStatus)>,
     details: Option<&TicketDetails>,
     is_loading: bool,
     error_msg: Option<&str>,
@@ -674,19 +674,19 @@ fn render_ticket_detail(
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        match unit {
+        match workstream {
             Some((uid, status)) => {
-                let lbl = if status == UnitStatus::Archived {
-                    "Open Unit (archived)"
+                let lbl = if status == WorkstreamStatus::Archived {
+                    "Open Workstream (archived)"
                 } else {
-                    "Open Unit"
+                    "Open Workstream"
                 };
                 if secondary_button(ui, lbl, p).clicked() {
                     act = Some(DetailAction::Open(uid.to_string()));
                 }
             }
             None => {
-                if primary_button(ui, "Start Unit", p).clicked() {
+                if primary_button(ui, "Start Workstream", p).clicked() {
                     act = Some(DetailAction::Start(ticket.id.clone()));
                 }
             }
