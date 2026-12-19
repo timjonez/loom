@@ -1,3 +1,4 @@
+use alacritty_terminal::grid::Dimensions;
 use loom_term::{TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes};
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +45,41 @@ fn renders_fed_output_and_forwards_typing_and_size() {
     let sizes = io.sizes.lock().unwrap();
     assert!(!sizes.is_empty(), "the view resizes the terminal to fit");
     assert!(sizes.iter().all(|&(c, r)| c > 10 && r > 5), "{sizes:?}");
+}
+
+#[test]
+fn view_refits_after_feeder_resizes_to_a_remote_size() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    wheel_frame(&ctx, &mut backend, false, Vec::new());
+    let fitted = *io.sizes.lock().unwrap().last().expect("view sized the terminal");
+
+    // A Rex repaint reports the size the remote had before our resize landed.
+    feeder.resize(fitted.0 - 7, fitted.1 - 5);
+    wheel_frame(&ctx, &mut backend, false, Vec::new());
+
+    let grid = &backend.last_content().grid;
+    assert_eq!((grid.columns() as u16, grid.screen_lines() as u16), fitted);
+    assert_eq!(*io.sizes.lock().unwrap().last().unwrap(), fitted);
+}
+
+#[test]
+fn shift_enter_is_distinct_from_enter() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let enter = |modifiers| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    wheel_frame(&ctx, &mut backend, true, Vec::new());
+    wheel_frame(&ctx, &mut backend, true, vec![enter(egui::Modifiers::SHIFT)]);
+    wheel_frame(&ctx, &mut backend, true, vec![enter(egui::Modifiers::NONE)]);
+    assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1b\r\r");
 }
 
 #[test]
