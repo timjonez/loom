@@ -30,6 +30,31 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 - [Rex](https://www.superlogical.com/rex/docs/linux/installation) on this machine and on any SSH host that should keep sessions running. Loom starts the Rex server if it isn't running, and reaches remote servers over Loom's shared ssh connection.
 - The harness CLIs you use, on each host's `PATH`.
 
+## Install
+Prebuilt `x86_64`/`amd64` packages for **Arch Linux** and **Debian / Ubuntu** are published to GitHub Releases on `v*` tags by [`.github/workflows/packages.yml`](.github/workflows/packages.yml):
+- **`loom`**: the `loom` CLI (`/usr/bin/loom`)
+- **`loom-desktop`**: the Loom desktop GUI (`/usr/bin/loom-desktop`, app icons, and desktop launcher entry)
+
+### Arch Linux
+```bash
+# Install both CLI and desktop GUI from a release
+sudo pacman -U loom-<version>-1-x86_64.pkg.tar.zst loom-desktop-<version>-1-x86_64.pkg.tar.zst
+
+# Or build from source using the attached PKGBUILD
+makepkg -si
+```
+
+### Debian / Ubuntu
+Built against Debian 12 (Bookworm, glibc 2.36) for Debian 12+ and Ubuntu 24.04+.
+
+```bash
+# Install both CLI and desktop GUI from a release
+sudo apt install ./loom_<version>_amd64.deb ./loom-desktop_<version>_amd64.deb
+
+# Or build locally on Debian / Ubuntu
+packaging/debian/build.sh
+```
+
 ## Run
 ```bash
 cargo run -p loom-ui
