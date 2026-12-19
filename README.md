@@ -21,7 +21,7 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 - **Graph**: Pan/zoom canvas with each active workstream as a hub and its sessions arranged around it. `related` links are dashed and `blocks` links are solid arrows. Drag one workstream onto another to link them.
 - **Terminals**: Each session runs the harness's own TUI (`claude`, `opencode`, `agy`) in an embedded terminal. Sessions run inside [Rex](https://www.superlogical.com/rex/) sessions, locally or on SSH hosts, so they keep running when Loom closes and Loom reattaches on startup. Status (working, idle, needs you) comes from the Program Status Protocol (OSC 7501), which all three harnesses report themselves. Hosts without Rex fall back to a plain PTY (`ssh -t` for remote hosts) that ends when Loom closes. Finished sessions can post a summary to Linear/Huly. Press **Fullscreen** in a session's header (or **F11**) to make its terminal fill the whole window; press it or F11 again to go back.
 - **Archive**: Stops running sessions, optionally posts a workstream summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
-- **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open workstream.
+- **Tracker**: Issue sync through tracker plugins. Linear (GraphQL) and self-hosted Huly are built in. One plugin is active at a time, and its settings live under `plugins.<id>` in `~/.config/loom/trackers.json`. Older flat settings files are migrated when loaded. Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open workstream. See [Tracker plugins](#tracker-plugins).
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
 - **Themes**: Built-in **Dark** and **Light** themes plus first-class **Omarchy** theme support (automatically detects and live-reloads the active Omarchy desktop theme across both the UI and embedded terminals, or lets you pin any installed Omarchy theme in **Settings → Appearance**; persisted in `~/.config/loom/theme.json`).
 - **Orchestration (`loom` CLI)**: Loom listens on a local Unix control socket (`$XDG_RUNTIME_DIR/loom/control.sock`, exported to local sessions as `$LOOM_CONTROL_SOCK` alongside `$LOOM_SESSION_ID` and `$LOOM_WORKSTREAM_ID`). Any session or script can use the `loom` CLI (`cargo build -p loom-cli`) to create/list/stop/delete workstreams and sessions, send prompts or keys, read terminal output, and block on status transitions (`loom session wait`).
@@ -34,6 +34,12 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 ```bash
 cargo run -p loom-ui
 ```
+
+## Tracker plugins
+`loom-tracker` defines the plugin API, and each tracker lives in its own crate (`loom-tracker-linear`, `loom-tracker-huly`). To add one:
+1. Create a crate that implements `TrackerPlugin`: a stable `id`, a display `name`, the `config_fields` that Settings renders, and `connect`, which builds a `TrackerClient` from the saved config. Optionally implement `legacy_config` to migrate old settings.
+2. Implement `TrackerClient` (`fetch_tickets`, `post_comment`, and optionally `fetch_ticket_details`). Set `Ticket::provider` to the plugin's id.
+3. Register the plugin in `crates/loom-ui/src/trackers.rs`.
 
 ## Test
 ```bash

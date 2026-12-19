@@ -33,41 +33,12 @@ pub struct Host {
     pub default_repo_root: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketProvider {
-    Linear,
-    Huly,
-}
-
-impl TicketProvider {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TicketProvider::Linear => "linear",
-            TicketProvider::Huly => "huly",
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            TicketProvider::Linear => "Linear",
-            TicketProvider::Huly => "Huly",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "huly" => TicketProvider::Huly,
-            _ => TicketProvider::Linear,
-        }
-    }
-}
-
 /// A read-only issue synced from an external tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
-    pub provider: TicketProvider,
+    /// Id of the tracker plugin that synced this ticket, e.g. `linear`.
+    pub provider: String,
     pub external_id: Option<String>,
     pub external_key: String,
     pub title: String,

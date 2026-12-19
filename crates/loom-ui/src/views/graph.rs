@@ -1,5 +1,6 @@
 use crate::app::{GraphNodeDrag, GraphSelection, LoomApp};
 use crate::theme::{Palette, status_color};
+use crate::trackers;
 use crate::widgets::{
     centered_column, danger_button, empty_state_card, pill_badge, primary_button,
     secondary_button, status_pill,
@@ -9,7 +10,7 @@ use eframe::egui::{
     RichText, Sense, Shape, Stroke, Vec2,
 };
 use loom_core::layout::{self, GraphLayout, HUB_H, HUB_W, SAT_H, SAT_W};
-use loom_core::models::{Session, SessionStatus, TicketProvider, Workstream, WorkstreamLinkKind};
+use loom_core::models::{Session, SessionStatus, Workstream, WorkstreamLinkKind};
 use std::collections::HashMap;
 
 const MIN_ZOOM: f32 = 0.25;
@@ -569,13 +570,10 @@ fn paint_hub(
         Some(t) => (
             format!(
                 "{} {}",
-                match t.provider {
-                    TicketProvider::Linear => "LINEAR",
-                    TicketProvider::Huly => "HULY",
-                },
+                trackers::registry().name(&t.provider).to_uppercase(),
                 t.external_key
             ),
-            if t.provider == TicketProvider::Linear { p.working } else { p.accent },
+            trackers::provider_colors(&t.provider, p).0,
         ),
         None => ("ONE-OFF".to_string(), p.ready),
     };

@@ -1,94 +1,51 @@
-use crate::huly::{HulyClient, HulyConfig};
-use crate::linear::LinearClient;
+use crate::plugin::{PluginConfig, TicketDetails, TrackerClient, TrackerPlugin};
+use crate::registry::TrackerRegistry;
 use anyhow::Result;
-use loom_core::models::{Ticket, TicketProvider};
+use loom_core::models::Ticket;
 use loom_core::store::SqliteStore;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Default)]
-pub struct TicketComment {
-    pub author: String,
-    pub body: String,
-    pub created_at: Option<i64>,
-}
+/// `active_provider` value that turns ticket syncing off.
+pub const DISABLED_PROVIDER: &str = "none";
 
-#[derive(Debug, Clone, Default)]
-pub struct TicketDetails {
-    pub ticket_id: String,
-    pub description: String,
-    pub priority: Option<String>,
-    pub assignee: Option<String>,
-    pub labels: Vec<String>,
-    pub due_date: Option<i64>,
-    pub comments: Vec<TicketComment>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackerChoice {
-    None,
-    Linear,
-    Huly,
-}
-
-impl TrackerChoice {
-    pub fn as_provider(self) -> Option<TicketProvider> {
-        match self {
-            TrackerChoice::None => None,
-            TrackerChoice::Linear => Some(TicketProvider::Linear),
-            TrackerChoice::Huly => Some(TicketProvider::Huly),
-        }
-    }
-
-    pub fn from_provider(p: Option<TicketProvider>) -> Self {
-        match p {
-            None => TrackerChoice::None,
-            Some(TicketProvider::Linear) => TrackerChoice::Linear,
-            Some(TicketProvider::Huly) => TrackerChoice::Huly,
-        }
-    }
-}
+static EMPTY_CONFIG: PluginConfig = BTreeMap::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackerSettings {
-    /// Active ticketing platform. Only one platform is active at a time.
-    /// `None` here means legacy config without this field (auto-inferred).
+    /// Id of the active tracker plugin; only one is active at a time.
+    /// [`DISABLED_PROVIDER`] turns syncing off, and a missing value means the
+    /// first configured plugin is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_provider: Option<TrackerChoice>,
-    pub linear_api_key: Option<String>,
-    pub huly_url: Option<String>,
-    pub huly_workspace: Option<String>,
-    pub huly_token: Option<String>,
+    pub active_provider: Option<String>,
+    /// Per-plugin settings, keyed by plugin id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, PluginConfig>,
     /// Background sync interval. Defaults to 10 minutes; 0 disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_interval_minutes: Option<u64>,
 }
 
 impl TrackerSettings {
-    /// Resolves the single active provider, falling back to inferring from
-    /// populated credentials for legacy `trackers.json` files.
-    pub fn resolved_provider(&self) -> Option<TicketProvider> {
-        if let Some(choice) = self.active_provider {
-            return choice.as_provider();
+    pub fn config(&self, plugin_id: &str) -> &PluginConfig {
+        self.plugins.get(plugin_id).unwrap_or(&EMPTY_CONFIG)
+    }
+
+    pub fn resolved_provider<'r>(
+        &self,
+        registry: &'r TrackerRegistry,
+    ) -> Option<&'r Arc<dyn TrackerPlugin>> {
+        match self.active_provider.as_deref() {
+            Some("") | Some(DISABLED_PROVIDER) => None,
+            Some(id) => registry.get(id),
+            None => registry
+                .plugins()
+                .iter()
+                .find(|p| p.is_configured(self.config(p.id()))),
         }
-        let has_huly = self.huly_url.as_deref().is_some_and(|s| !s.is_empty())
-            && self
-                .huly_workspace
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-            && self.huly_token.as_deref().is_some_and(|s| !s.is_empty());
-        if has_huly {
-            return Some(TicketProvider::Huly);
-        }
-        if self
-            .linear_api_key
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Some(TicketProvider::Linear);
-        }
-        None
     }
 
     pub fn sync_interval(&self) -> Option<std::time::Duration> {
@@ -98,11 +55,29 @@ impl TrackerSettings {
         }
     }
 
-    pub fn load(path: impl AsRef<Path>) -> Self {
+    pub fn load(path: impl AsRef<Path>, registry: &TrackerRegistry) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| Self::parse(&s, registry))
             .unwrap_or_default()
+    }
+
+    /// Parses `trackers.json`, folding settings from pre-plugin files into
+    /// [`Self::plugins`] via [`TrackerPlugin::legacy_config`].
+    pub fn parse(raw: &str, registry: &TrackerRegistry) -> Option<Self> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let mut settings: Self = serde_json::from_value(value.clone()).ok()?;
+        if let Value::Object(legacy) = &value {
+            for plugin in registry.plugins() {
+                if settings.plugins.contains_key(plugin.id()) {
+                    continue;
+                }
+                if let Some(config) = plugin.legacy_config(legacy) {
+                    settings.plugins.insert(plugin.id().to_string(), config);
+                }
+            }
+        }
+        Some(settings)
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -121,61 +96,54 @@ impl TrackerSettings {
     }
 }
 
-enum ActiveClient {
-    Linear(LinearClient),
-    Huly(HulyClient),
+struct ActiveTracker {
+    plugin: Arc<dyn TrackerPlugin>,
+    client: Box<dyn TrackerClient>,
 }
 
 pub struct TrackerSyncService {
     store: SqliteStore,
-    client: Option<ActiveClient>,
+    active: Option<ActiveTracker>,
 }
 
 impl TrackerSyncService {
-    pub fn from_settings(store: SqliteStore, cfg: &TrackerSettings) -> Self {
-        let client = match cfg.resolved_provider() {
-            Some(TicketProvider::Linear) => cfg
-                .linear_api_key
-                .as_ref()
-                .filter(|k| !k.is_empty())
-                .map(|k| ActiveClient::Linear(LinearClient::new(k.clone()))),
-            Some(TicketProvider::Huly) => {
-                match (&cfg.huly_url, &cfg.huly_workspace, &cfg.huly_token) {
-                    (Some(u), Some(w), Some(t))
-                        if !u.is_empty() && !w.is_empty() && !t.is_empty() =>
-                    {
-                        Some(ActiveClient::Huly(HulyClient::new(HulyConfig {
-                            base_url: u.clone(),
-                            workspace: w.clone(),
-                            token: t.clone(),
-                        })))
-                    }
-                    _ => None,
-                }
-            }
-            None => None,
-        };
-        Self { store, client }
+    pub fn from_settings(
+        store: SqliteStore,
+        registry: &TrackerRegistry,
+        cfg: &TrackerSettings,
+    ) -> Self {
+        let active = cfg.resolved_provider(registry).and_then(|plugin| {
+            plugin
+                .connect(cfg.config(plugin.id()))
+                .map(|client| ActiveTracker {
+                    plugin: plugin.clone(),
+                    client,
+                })
+        });
+        Self { store, active }
     }
 
     pub fn is_configured(&self) -> bool {
-        self.client.is_some()
+        self.active.is_some()
     }
 
-    pub fn provider(&self) -> Option<TicketProvider> {
-        match &self.client {
-            Some(ActiveClient::Linear(_)) => Some(TicketProvider::Linear),
-            Some(ActiveClient::Huly(_)) => Some(TicketProvider::Huly),
-            None => None,
-        }
+    pub fn provider(&self) -> Option<&Arc<dyn TrackerPlugin>> {
+        self.active.as_ref().map(|a| &a.plugin)
+    }
+
+    /// The active client, if `ticket` came from the active plugin.
+    fn client_for(&self, ticket: &Ticket) -> Option<&dyn TrackerClient> {
+        self.active
+            .as_ref()
+            .filter(|a| a.plugin.id() == ticket.provider)
+            .map(|a| a.client.as_ref())
     }
 
     /// Fetches from the active tracker, then writes all tickets in one
     /// transaction so the store lock is never held across network I/O.
     pub async fn sync_all(&self) -> Result<usize> {
-        let tickets = match &self.client {
-            Some(ActiveClient::Linear(linear)) => linear.fetch_active_issues().await?,
-            Some(ActiveClient::Huly(huly)) => huly.fetch_issues().await?,
+        let tickets = match &self.active {
+            Some(active) => active.client.fetch_tickets().await?,
             None => Vec::new(),
         };
         self.store.upsert_tickets(&tickets)?;
@@ -183,18 +151,9 @@ impl TrackerSyncService {
     }
 
     pub async fn fetch_ticket_details(&self, ticket: &Ticket) -> Result<TicketDetails> {
-        let details = match (&self.client, ticket.provider) {
-            (Some(ActiveClient::Huly(huly)), TicketProvider::Huly) => {
-                huly.fetch_issue_details(ticket).await?
-            }
-            _ => TicketDetails {
-                ticket_id: ticket.id.clone(),
-                description: ticket.description.clone(),
-                priority: ticket.priority.clone(),
-                assignee: ticket.assignee.clone(),
-                labels: ticket.labels.clone(),
-                ..Default::default()
-            },
+        let details = match self.client_for(ticket) {
+            Some(client) => client.fetch_ticket_details(ticket).await?,
+            None => TicketDetails::from_ticket(ticket),
         };
         if !details.description.is_empty() && details.description != ticket.description {
             let mut updated = ticket.clone();
@@ -205,51 +164,118 @@ impl TrackerSyncService {
     }
 
     pub async fn post_comment(&self, ticket: &Ticket, body: &str) -> Result<()> {
-        let Some(ext_id) = ticket.external_id.as_deref() else {
-            return Ok(());
-        };
-        match (&self.client, ticket.provider) {
-            (Some(ActiveClient::Linear(linear)), TicketProvider::Linear) => {
-                linear.post_comment(ext_id, body).await?;
-            }
-            (Some(ActiveClient::Huly(huly)), TicketProvider::Huly) => {
-                huly.post_comment(ext_id, body).await?;
-            }
-            _ => {}
+        match self.client_for(ticket) {
+            Some(client) => client.post_comment(ticket, body).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::{ConfigField, config_from_legacy};
+    use async_trait::async_trait;
+    use serde_json::Map;
+
+    struct FakeClient;
+
+    #[async_trait]
+    impl TrackerClient for FakeClient {
+        async fn fetch_tickets(&self) -> Result<Vec<Ticket>> {
+            Ok(Vec::new())
+        }
+        async fn post_comment(&self, _: &Ticket, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FakePlugin(&'static str);
+
+    impl TrackerPlugin for FakePlugin {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn config_fields(&self) -> &'static [ConfigField] {
+            &[ConfigField {
+                key: "token",
+                label: "Token",
+                placeholder: "",
+                secret: true,
+                required: true,
+            }]
+        }
+        fn connect(&self, config: &PluginConfig) -> Option<Box<dyn TrackerClient>> {
+            self.is_configured(config)
+                .then(|| Box::new(FakeClient) as Box<dyn TrackerClient>)
+        }
+        fn legacy_config(&self, legacy: &Map<String, Value>) -> Option<PluginConfig> {
+            let key = format!("{}_token", self.0);
+            config_from_legacy(legacy, &[(key.as_str(), "token")])
+        }
+    }
+
+    fn registry() -> TrackerRegistry {
+        TrackerRegistry::new()
+            .with(FakePlugin("alpha"))
+            .with(FakePlugin("beta"))
+    }
 
     #[test]
-    fn resolves_single_active_provider_and_infers_legacy() {
-        let legacy_huly = TrackerSettings {
-            active_provider: None,
-            linear_api_key: Some("lin_123".into()),
-            huly_url: Some("https://huly.example.com".into()),
-            huly_workspace: Some("ksm".into()),
-            huly_token: Some("tok".into()),
-            sync_interval_minutes: None,
-        };
-        assert_eq!(legacy_huly.resolved_provider(), Some(TicketProvider::Huly));
+    fn resolves_single_active_provider() {
+        let reg = registry();
+        let inferred = TrackerSettings::parse(r#"{ "beta_token": "tok" }"#, &reg).unwrap();
+        assert_eq!(
+            inferred.config("beta").get("token").map(String::as_str),
+            Some("tok")
+        );
+        assert_eq!(
+            inferred.resolved_provider(&reg).map(|p| p.id()),
+            Some("beta")
+        );
 
-        let explicit_linear = TrackerSettings {
-            active_provider: Some(TrackerChoice::Linear),
-            ..legacy_huly.clone()
+        let explicit = TrackerSettings {
+            active_provider: Some("alpha".into()),
+            ..inferred.clone()
         };
         assert_eq!(
-            explicit_linear.resolved_provider(),
-            Some(TicketProvider::Linear)
+            explicit.resolved_provider(&reg).map(|p| p.id()),
+            Some("alpha")
+        );
+        assert!(
+            !TrackerSyncService::from_settings(
+                SqliteStore::open_in_memory().unwrap(),
+                &reg,
+                &explicit
+            )
+            .is_configured()
         );
 
         let disabled = TrackerSettings {
-            active_provider: Some(TrackerChoice::None),
-            ..legacy_huly
+            active_provider: Some(DISABLED_PROVIDER.into()),
+            ..inferred
         };
-        assert_eq!(disabled.resolved_provider(), None);
+        assert!(disabled.resolved_provider(&reg).is_none());
+    }
+
+    #[test]
+    fn plugin_settings_take_precedence_over_legacy_keys() {
+        let reg = registry();
+        let raw = r#"{
+            "active_provider": "alpha",
+            "alpha_token": "old",
+            "plugins": { "alpha": { "token": "new" } }
+        }"#;
+        let settings = TrackerSettings::parse(raw, &reg).unwrap();
+        assert_eq!(
+            settings.config("alpha").get("token").map(String::as_str),
+            Some("new")
+        );
+
+        let round_trip = serde_json::to_value(&settings).unwrap();
+        assert!(round_trip.get("alpha_token").is_none());
     }
 }

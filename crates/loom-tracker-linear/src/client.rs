@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use loom_core::models::{Ticket, TicketProvider};
+use loom_core::models::Ticket;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -75,7 +75,7 @@ impl LinearClient {
                     .map(|(prefix, _)| prefix.to_string());
                 Ticket {
                     id: format!("linear:{}", n.id),
-                    provider: TicketProvider::Linear,
+                    provider: crate::LinearPlugin::ID.into(),
                     external_id: Some(n.id),
                     external_key: n.identifier,
                     title: n.title,

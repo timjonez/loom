@@ -1,12 +1,13 @@
 use crate::app::{BoardFilter, LoomApp};
 use crate::theme::{Palette, status_color, status_soft_bg};
+use crate::trackers;
 use crate::views::chats;
 use crate::widgets::{
     centered_column, empty_state_card, pill_badge, primary_button, search_bar, secondary_button,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{
-    Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLinkKind, WorkstreamStatus,
+    Session, SessionStatus, Ticket, Workstream, WorkstreamLinkKind, WorkstreamStatus,
 };
 
 const CARD_MIN_W: f32 = 300.0;
@@ -157,8 +158,9 @@ fn render_filters(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         filter_chip(ui, &mut app.board_filter, BoardFilter::All, "All", p);
         let tracker_chip_label = app
             .active_tracker
-            .as_provider()
-            .map(|p| p.label())
+            .as_deref()
+            .and_then(|id| trackers::registry().get(id))
+            .map(|p| p.name())
             .unwrap_or("Ticketed");
         filter_chip(
             ui,
@@ -220,9 +222,11 @@ fn filter_chip(
 }
 
 pub fn provider_badge(ui: &mut egui::Ui, ticket: Option<&Ticket>, p: &Palette) {
-    match ticket.map(|t| t.provider) {
-        Some(TicketProvider::Linear) => pill_badge(ui, "Linear", p.working, p.working_soft),
-        Some(TicketProvider::Huly) => pill_badge(ui, "Huly", p.accent, p.accent_soft),
+    match ticket {
+        Some(t) => {
+            let (fg, bg) = trackers::provider_colors(&t.provider, p);
+            pill_badge(ui, trackers::registry().name(&t.provider), fg, bg)
+        }
         None => pill_badge(ui, "One-off", p.ready, p.ready_soft),
     }
 }

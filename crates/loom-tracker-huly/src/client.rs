@@ -1,7 +1,7 @@
-use crate::sync::{TicketComment, TicketDetails};
+use loom_tracker::{TicketComment, TicketDetails};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
-use loom_core::models::{Ticket, TicketProvider};
+use loom_core::models::Ticket;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -524,7 +524,7 @@ impl HulyClient {
                 let labels = issue_labels.get(&item.id).cloned().unwrap_or_default();
                 Ticket {
                     id: format!("huly:{}", item.id),
-                    provider: TicketProvider::Huly,
+                    provider: crate::HulyPlugin::ID.into(),
                     external_id: Some(item.id),
                     external_key: key,
                     title: item.title,
