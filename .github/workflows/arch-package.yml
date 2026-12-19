@@ -1,0 +1,206 @@
+name: Arch Linux Package
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-package-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build Arch Packages (x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine package version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ -z "$cargo_ver" ]]; then
+            echo "::error::Failed to read workspace version from Cargo.toml"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            pkgver="${GITHUB_REF_NAME#v}"
+            if [[ ! "$pkgver" =~ ^[0-9A-Za-z._+]+$ ]]; then
+              echo "::error::Tag version '$pkgver' contains characters invalid for Arch pkgver (hyphens are not allowed)"
+              exit 1
+            fi
+            if [[ "$pkgver" != "$cargo_ver" ]]; then
+              echo "::warning::Tag version ($pkgver) differs from Cargo.toml workspace version ($cargo_ver)"
+            fi
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            pkgver="$cargo_ver"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
+          echo "Resolved pkgver=$pkgver"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cargo-home/registry
+          key: arch-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            arch-cargo-registry-
+
+      - name: Prepare Arch build context
+        shell: bash
+        env:
+          PKGVER: ${{ steps.version.outputs.pkgver }}
+          IS_RELEASE: ${{ steps.version.outputs.is_release }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          build_dir="${RUNNER_TEMP}/arch-build"
+          out_dir="${RUNNER_TEMP}/arch-out"
+          cargo_home="${RUNNER_TEMP}/cargo-home"
+
+          rm -rf "$build_dir" "$out_dir"
+          mkdir -p "$build_dir" "$out_dir" "$cargo_home"
+
+          cp packaging/arch/PKGBUILD "$build_dir/PKGBUILD"
+          sed -i "s|^pkgver=.*|pkgver=${PKGVER}|" "$build_dir/PKGBUILD"
+          sed -i "s|^url=.*|url='https://github.com/${GITHUB_REPOSITORY}'|" "$build_dir/PKGBUILD"
+
+          tarball="$build_dir/loom-${PKGVER}.tar.gz"
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            tag_url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${PKGVER}.tar.gz"
+            if curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$tag_url" -o "$tarball"; then
+              tarball_sha256=$(sha256sum "$tarball" | awk '{print $1}')
+              sed -i "s|^sha256sums=.*|sha256sums=('${tarball_sha256}')|" "$build_dir/PKGBUILD"
+              echo "Downloaded release tarball (sha256=${tarball_sha256})"
+            else
+              echo "::warning::Could not download $tag_url; falling back to git archive"
+              git archive --format=tar.gz --prefix="loom-${PKGVER}/" HEAD -o "$tarball"
+            fi
+          else
+            git archive --format=tar.gz --prefix="loom-${PKGVER}/" HEAD -o "$tarball"
+          fi
+
+      - name: Build and check packages in Arch Linux container
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_uid=$(id -u)
+          host_gid=$(id -g)
+          docker run --rm \
+            -e HOST_UID="$host_uid" \
+            -e HOST_GID="$host_gid" \
+            -v "${RUNNER_TEMP}/arch-build:/build" \
+            -v "${RUNNER_TEMP}/arch-out:/out" \
+            -v "${RUNNER_TEMP}/cargo-home:/cargo-home" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Syu --noconfirm --needed rust namcap
+
+              useradd -m -s /bin/bash builder
+              chown -R builder:builder /build /cargo-home
+
+              su - builder -c "
+                set -euo pipefail
+                cd /build
+                export CARGO_HOME=/cargo-home
+                makepkg --noconfirm
+              "
+
+              echo "=== Built packages ==="
+              ls -lh /build/*.pkg.tar.zst
+
+              echo "=== namcap PKGBUILD ==="
+              namcap /build/PKGBUILD || true
+
+              echo "=== namcap packages ==="
+              for pkg in /build/*.pkg.tar.zst; do
+                echo "--- $pkg ---"
+                namcap "$pkg" || true
+              done
+
+              cp /build/*.pkg.tar.zst /out/
+              cp /build/PKGBUILD /out/PKGBUILD
+              chown -R "${HOST_UID}:${HOST_GID}" /out /cargo-home
+            '
+
+          (
+            cd "${RUNNER_TEMP}/arch-out"
+            sha256sum *.pkg.tar.zst PKGBUILD > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-packages-${{ steps.version.outputs.pkgver }}
+          path: |
+            ${{ runner.temp }}/arch-out/*.pkg.tar.zst
+            ${{ runner.temp }}/arch-out/PKGBUILD
+            ${{ runner.temp }}/arch-out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.is_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PKGVER: ${{ steps.version.outputs.pkgver }}
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/arch-out"
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+
+          cat > "$notes_file" <<EOF
+          ### Arch Linux Installation
+
+          Download the packages from this release and install with \`pacman\`:
+
+          \`\`\`bash
+          # Install both the CLI (loom) and desktop GUI (loom-desktop)
+          sudo pacman -U loom-${PKGVER}-1-x86_64.pkg.tar.zst loom-desktop-${PKGVER}-1-x86_64.pkg.tar.zst
+
+          # Or install only the CLI
+          sudo pacman -U loom-${PKGVER}-1-x86_64.pkg.tar.zst
+          \`\`\`
+
+          To build from source instead, download the attached \`PKGBUILD\` and run \`makepkg -si\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$out_dir"/*.pkg.tar.zst \
+              "$out_dir/PKGBUILD" \
+              "$out_dir/SHA256SUMS" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$out_dir"/*.pkg.tar.zst \
+              "$out_dir/PKGBUILD" \
+              "$out_dir/SHA256SUMS" \
+              --title "Loom ${TAG}" \
+              --notes-file "$notes_file" \
+              --generate-notes
+          fi

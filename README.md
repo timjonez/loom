@@ -30,6 +30,19 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 - [Rex](https://www.superlogical.com/rex/docs/linux/installation) on this machine and on any SSH host that should keep sessions running. Loom starts the Rex server if it isn't running, and reaches remote servers over Loom's shared ssh connection.
 - The harness CLIs you use, on each host's `PATH`.
 
+## Install (Arch Linux)
+Prebuilt `x86_64` split packages are published to GitHub Releases on `v*` tags by [`.github/workflows/arch-package.yml`](.github/workflows/arch-package.yml):
+- **`loom`**: the `loom` CLI (`/usr/bin/loom`)
+- **`loom-desktop`**: the Loom desktop GUI (`/usr/bin/loom-desktop` + desktop launcher entry)
+
+```bash
+# Install both CLI and desktop GUI from a release
+sudo pacman -U loom-<version>-1-x86_64.pkg.tar.zst loom-desktop-<version>-1-x86_64.pkg.tar.zst
+
+# Or build from source using the attached PKGBUILD
+makepkg -si
+```
+
 ## Run
 ```bash
 cargo run -p loom-ui

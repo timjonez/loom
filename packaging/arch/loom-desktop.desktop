@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Loom
+GenericName=Agent Session Organizer
+Comment=Native Linux GUI for organizing AI agent sessions around Linear and Huly tickets
+Exec=loom-desktop
+Icon=loom-desktop
+Terminal=false
+Categories=Development;
+Keywords=ai;agent;terminal;ssh;claude;opencode;linear;huly;
+StartupWMClass=Loom
