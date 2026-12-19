@@ -1,12 +1,12 @@
-use crate::app::{GraphSelection, LoomApp};
+use crate::app::{GraphNodeDrag, GraphSelection, LoomApp};
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
     centered_column, danger_button, empty_state_card, pill_badge, primary_button,
     secondary_button, status_pill,
 };
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, PointerButton, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Vec2,
 };
 use loom_core::layout::{self, GraphLayout, HUB_H, HUB_W, SAT_H, SAT_W};
 use loom_core::models::{Session, SessionStatus, TicketProvider, Workstream, WorkstreamLinkKind};
@@ -49,8 +49,14 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     }
 
     let sessions = app.active_sessions();
-    let g = layout::layout(&workstreams, &sessions, &app.workstream_links);
-    let workstream_by_id: HashMap<&str, &Workstream> = workstreams.iter().map(|u| (u.id.as_str(), u)).collect();
+    let g = layout::layout_with_positions(
+        &workstreams,
+        &sessions,
+        &app.workstream_links,
+        &app.graph_positions,
+    );
+    let workstream_by_id: HashMap<&str, &Workstream> =
+        workstreams.iter().map(|u| (u.id.as_str(), u)).collect();
     let sess_by_id: HashMap<&str, &Session> =
         sessions.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -59,7 +65,10 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         fit_graph_to_rect(app, &g, avail_rect);
         app.graph_fitted = true;
     }
-    if response.dragged() {
+    if (response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle))
+        && app.graph_node_drag.is_none()
+        && app.graph_link_drag.is_none()
+    {
         app.graph_pan += response.drag_delta();
     }
     let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
@@ -85,6 +94,11 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
     paint_dot_grid(&painter, avail_rect, app.graph_pan, zoom, p);
 
+    let hub_world_centers: HashMap<&str, [f32; 2]> = g
+        .hubs
+        .iter()
+        .map(|h| (h.workstream_id.as_str(), h.center))
+        .collect();
     let hub_centers: HashMap<&str, Pos2> = g
         .hubs
         .iter()
@@ -127,25 +141,69 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         }
     }
 
-    // Satellites (sessions).
+    // Satellites (sessions). Draggable to arrange around their hub.
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    let primary_down = ui.input(|i| i.pointer.primary_down());
     for sat in &g.satellites {
         let Some(sess) = sess_by_id.get(sat.session_id.as_str()) else {
             continue;
         };
         let rect = Rect::from_center_size(to_screen(sat.center), sat_half * 2.0);
-        if !avail_rect.intersects(rect) {
+        let dragging_this = app.graph_node_drag == Some(GraphNodeDrag::Session(sess.id.clone()));
+        if !avail_rect.intersects(rect) && !dragging_this {
             continue;
         }
-        let resp = ui.interact(rect, egui::Id::new(("graph_sat", &sess.id)), Sense::click());
+        let resp = ui.interact(
+            rect,
+            egui::Id::new(("graph_sat", &sess.id)),
+            Sense::click_and_drag(),
+        );
+        if resp.drag_started_by(PointerButton::Primary) {
+            app.graph_node_drag = Some(GraphNodeDrag::Session(sess.id.clone()));
+        }
+        let dragging_this = app.graph_node_drag == Some(GraphNodeDrag::Session(sess.id.clone()));
+        if dragging_this && resp.dragged_by(PointerButton::Primary) {
+            let delta = resp.drag_delta() / zoom;
+            if delta != Vec2::ZERO
+                && let Some(&hc_world) = hub_world_centers.get(sess.workstream_id.as_str())
+            {
+                let entry = app
+                    .graph_positions
+                    .satellites
+                    .entry(sess.id.clone())
+                    .or_insert([sat.center[0] - hc_world[0], sat.center[1] - hc_world[1]]);
+                entry[0] += delta.x;
+                entry[1] += delta.y;
+                ui.ctx().request_repaint();
+            }
+        }
+        if dragging_this && (resp.drag_stopped() || !primary_down) {
+            app.save_satellite_offset(&sess.id);
+            app.graph_node_drag = None;
+        }
+        if dragging_this {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if resp.hovered() && app.graph_link_drag.is_none() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
         if resp.clicked() {
             actions.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         }
         resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
         let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
-        paint_satellite(&painter, rect, sess, selected, resp.hovered(), zoom, p);
+        paint_satellite(
+            &painter,
+            rect,
+            sess,
+            selected || dragging_this,
+            resp.hovered(),
+            zoom,
+            p,
+        );
     }
 
-    // Hubs (workstreams). Dragging from one hub to another starts a link.
+    // Hubs (workstreams). Dragging moves the workstream (and its sessions);
+    // Shift+drag links to another workstream.
     let mut hub_rects: Vec<(String, Rect)> = Vec::with_capacity(g.hubs.len());
     for hub in &g.hubs {
         let Some(workstream) = workstream_by_id.get(hub.workstream_id.as_str()) else {
@@ -153,7 +211,9 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         };
         let rect = Rect::from_center_size(to_screen(hub.center), hub_half * 2.0);
         hub_rects.push((workstream.id.clone(), rect));
-        if !avail_rect.intersects(rect) {
+        let dragging_this =
+            app.graph_node_drag == Some(GraphNodeDrag::Workstream(workstream.id.clone()));
+        if !avail_rect.intersects(rect) && !dragging_this {
             continue;
         }
         let resp = ui.interact(
@@ -161,15 +221,68 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             egui::Id::new(("graph_hub", &workstream.id)),
             Sense::click_and_drag(),
         );
-        if resp.drag_started() {
-            app.graph_link_drag = Some(workstream.id.clone());
+        if resp.drag_started_by(PointerButton::Primary) {
+            if shift_held {
+                app.graph_link_drag = Some(workstream.id.clone());
+            } else {
+                app.graph_node_drag = Some(GraphNodeDrag::Workstream(workstream.id.clone()));
+            }
+        }
+        let dragging_this =
+            app.graph_node_drag == Some(GraphNodeDrag::Workstream(workstream.id.clone()));
+        if dragging_this && resp.dragged_by(PointerButton::Primary) {
+            let delta = resp.drag_delta() / zoom;
+            if delta != Vec2::ZERO {
+                let entry = app
+                    .graph_positions
+                    .hubs
+                    .entry(workstream.id.clone())
+                    .or_insert(hub.center);
+                entry[0] += delta.x;
+                entry[1] += delta.y;
+                ui.ctx().request_repaint();
+            }
+        }
+        if dragging_this && (resp.drag_stopped() || !primary_down) {
+            app.save_hub_position(&workstream.id);
+            app.graph_node_drag = None;
+        }
+        if app.graph_link_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        } else if dragging_this {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(if shift_held {
+                CursorIcon::Crosshair
+            } else {
+                CursorIcon::Grab
+            });
         }
         if resp.clicked() {
             actions.open_workstream = Some((workstream.id.clone(), None));
         }
         resp.context_menu(|ui| workstream_menu(ui, workstream, &mut actions));
         let selected = app.graph_selection == GraphSelection::Workstream(workstream.id.clone());
-        paint_hub(app, &painter, rect, workstream, &sessions, selected, resp.hovered(), zoom, p);
+        paint_hub(
+            app,
+            &painter,
+            rect,
+            workstream,
+            &sessions,
+            selected || dragging_this,
+            resp.hovered(),
+            zoom,
+            p,
+        );
+    }
+
+    if !primary_down
+        && let Some(drag) = app.graph_node_drag.take()
+    {
+        match drag {
+            GraphNodeDrag::Workstream(wid) => app.save_hub_position(&wid),
+            GraphNodeDrag::Session(sid) => app.save_satellite_offset(&sid),
+        }
     }
 
     if let Some(from) = app.graph_link_drag.clone() {
@@ -520,9 +633,10 @@ fn paint_hub(
 }
 
 fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphLayout, p: &Palette) {
+    let hud_w = 600.0_f32.min((avail_rect.width() - 32.0).max(200.0));
     let hud_rect = Rect::from_min_size(
         Pos2::new(avail_rect.left() + 16.0, avail_rect.bottom() - 48.0),
-        Vec2::new(520.0, 34.0),
+        Vec2::new(hud_w, 34.0),
     );
     let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(hud_rect));
     egui::Frame::NONE
@@ -534,6 +648,14 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
             ui.horizontal(|ui| {
                 if ui.small_button("Fit").on_hover_text("Fit graph to viewport").clicked() {
                     fit_graph_to_rect(app, g, avail_rect);
+                }
+                if !app.graph_positions.is_empty()
+                    && ui
+                        .small_button("Reset")
+                        .on_hover_text("Reset custom node positions to auto-layout")
+                        .clicked()
+                {
+                    app.reset_graph_positions();
                 }
                 ui.separator();
                 if ui.small_button("-").clicked() {
@@ -549,7 +671,7 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Drag one workstream onto another to link")
+                    RichText::new("Drag to arrange · Shift+drag workstream to link")
                         .size(11.0)
                         .color(p.text_muted),
                 );

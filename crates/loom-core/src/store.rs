@@ -1,3 +1,4 @@
+use crate::layout::GraphPositions;
 use crate::models::{
     Host, HostKind, Session, SessionStatus, Ticket, TicketProvider, Workstream, WorkstreamLink, WorkstreamLinkKind,
     WorkstreamStatus,
@@ -7,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -75,6 +76,16 @@ CREATE TABLE sessions (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX idx_sessions_workstream ON sessions(workstream_id);
+"#;
+
+const GRAPH_POSITIONS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS graph_positions (
+    kind TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    PRIMARY KEY (kind, node_id)
+);
 "#;
 
 const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
@@ -467,6 +478,68 @@ impl SqliteStore {
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        conn.execute(
+            "DELETE FROM graph_positions WHERE kind = 'session' AND node_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- graph positions ----
+
+    pub fn load_graph_positions(&self) -> Result<GraphPositions> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare("SELECT kind, node_id, x, y FROM graph_positions")?;
+        let mut out = GraphPositions::default();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)? as f32,
+                r.get::<_, f64>(3)? as f32,
+            ))
+        })?;
+        for row in rows {
+            let (kind, node_id, x, y) = row?;
+            match kind.as_str() {
+                "unit" => {
+                    out.hubs.insert(node_id, [x, y]);
+                }
+                "session" => {
+                    out.satellites.insert(node_id, [x, y]);
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_hub_position(&self, unit_id: &str, pos: [f32; 2]) -> Result<()> {
+        self.upsert_graph_position("unit", unit_id, pos)
+    }
+
+    pub fn set_satellite_offset(&self, session_id: &str, offset: [f32; 2]) -> Result<()> {
+        self.upsert_graph_position("session", session_id, offset)
+    }
+
+    fn upsert_graph_position(&self, kind: &str, node_id: &str, pos: [f32; 2]) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            r#"
+            INSERT INTO graph_positions (kind, node_id, x, y)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(kind, node_id) DO UPDATE SET
+                x = excluded.x,
+                y = excluded.y
+            "#,
+            params![kind, node_id, pos[0] as f64, pos[1] as f64],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_graph_positions(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute("DELETE FROM graph_positions", [])?;
         Ok(())
     }
 }
@@ -555,6 +628,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(TICKETS_SQL)?;
         tx.execute_batch(WORKSTREAMS_SQL)?;
         tx.execute_batch(SESSIONS_SQL)?;
+        tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     } else if version == 1 {
@@ -653,6 +727,15 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_archived {
             tx.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER;")?;
         }
+        tx.execute_batch("PRAGMA user_version = 6;")?;
+        tx.commit()?;
+    }
+
+    // v7: custom node positions on the graph view.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 6 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -1010,6 +1093,54 @@ mod tests {
         let s = store.get_session("s1").unwrap().unwrap();
         assert_eq!(s.rex_session_id.as_deref(), Some("rex-s1"));
         assert_eq!(s.rex_block_id.as_deref(), Some("rex-b1"));
+    }
+
+    #[test]
+    fn graph_positions_round_trip_and_clear() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("w1", None)).unwrap();
+        store.upsert_session(&session("s1", "w1")).unwrap();
+
+        assert!(store.load_graph_positions().unwrap().is_empty());
+
+        store.set_hub_position("w1", [123.5, -45.25]).unwrap();
+        store.set_satellite_offset("s1", [80.0, 90.0]).unwrap();
+        let loaded = store.load_graph_positions().unwrap();
+        assert_eq!(loaded.hubs.get("w1"), Some(&[123.5, -45.25]));
+        assert_eq!(loaded.satellites.get("s1"), Some(&[80.0, 90.0]));
+
+        // Updating overwrites cleanly.
+        store.set_hub_position("w1", [200.0, 300.0]).unwrap();
+        assert_eq!(
+            store.load_graph_positions().unwrap().hubs.get("w1"),
+            Some(&[200.0, 300.0])
+        );
+
+        // Deleting a session cleans up its saved satellite offset.
+        store.delete_session("s1").unwrap();
+        let after_del = store.load_graph_positions().unwrap();
+        assert!(after_del.satellites.is_empty());
+        assert_eq!(after_del.hubs.get("w1"), Some(&[200.0, 300.0]));
+
+        store.clear_graph_positions().unwrap();
+        assert!(store.load_graph_positions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v6_to_v7_adds_graph_positions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(TICKETS_SQL).unwrap();
+        conn.execute_batch(WORKSTREAMS_SQL).unwrap();
+        conn.execute_batch(SESSIONS_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+        store.set_hub_position("w1", [10.0, 20.0]).unwrap();
+        assert_eq!(
+            store.load_graph_positions().unwrap().hubs.get("w1"),
+            Some(&[10.0, 20.0])
+        );
     }
 
     #[test]
