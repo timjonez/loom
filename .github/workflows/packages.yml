@@ -127,7 +127,7 @@ jobs:
             -v "${RUNNER_TEMP}/cargo-home:/cargo-home" \
             archlinux:base-devel \
             bash -euo pipefail -c '
-              pacman -Syu --noconfirm --needed rust namcap
+              pacman -Syu --noconfirm --needed rust git namcap
 
               useradd -m -s /bin/bash builder
               chown -R builder:builder /build /cargo-home

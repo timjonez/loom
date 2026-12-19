@@ -78,6 +78,21 @@ append_dep() {
 loom_depends="${loom_shlibs}"
 desktop_depends="$(append_dep "$desktop_shlibs" "hicolor-icon-theme, libgl1 | libegl1, libxkbcommon0")"
 
+write_changelog() {
+  local pkg_name="$1"
+  local doc_dir="$2"
+  local rfc_date
+  rfc_date="$(date -R)"
+  mkdir -p "$doc_dir"
+  cat <<EOF | gzip -n -9 > "$doc_dir/changelog.gz"
+${pkg_name} (${pkgver}) unstable; urgency=medium
+
+  * Release ${pkgver}.
+
+ -- ${maintainer}  ${rfc_date}
+EOF
+}
+
 build_deb() {
   local pkg_name="$1"
   local pkg_root="$work_dir/pkg-${pkg_name}"
@@ -99,6 +114,7 @@ build_deb() {
 loom_root="$work_dir/pkg-loom"
 install -Dm755 "$loom_bin" "$loom_root/usr/bin/loom"
 install -Dm644 packaging/debian/copyright "$loom_root/usr/share/doc/loom/copyright"
+write_changelog loom "$loom_root/usr/share/doc/loom"
 
 loom_size="$(du -sk "$loom_root" | awk '{print $1}')"
 mkdir -p "$loom_root/DEBIAN"
@@ -128,6 +144,7 @@ install -Dm644 assets/logo/loom-icon.svg "$desktop_root/usr/share/icons/hicolor/
 install -Dm644 assets/logo/loom-icon-256.png "$desktop_root/usr/share/icons/hicolor/256x256/apps/loom-desktop.png"
 install -Dm644 assets/logo/loom-icon.png "$desktop_root/usr/share/icons/hicolor/512x512/apps/loom-desktop.png"
 install -Dm644 packaging/debian/copyright "$desktop_root/usr/share/doc/loom-desktop/copyright"
+write_changelog loom-desktop "$desktop_root/usr/share/doc/loom-desktop"
 
 desktop_size="$(du -sk "$desktop_root" | awk '{print $1}')"
 mkdir -p "$desktop_root/DEBIAN"

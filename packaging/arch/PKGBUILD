@@ -8,6 +8,7 @@ arch=('x86_64')
 url='https://github.com/timjonez/loom'
 license=('MIT')
 makedepends=('cargo')
+checkdepends=('git')
 options=('!lto' '!debug')
 source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
