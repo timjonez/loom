@@ -1,4 +1,8 @@
-use crate::theme::{configure_theme, palette};
+use crate::omarchy::{
+    OmarchyStamp, OmarchyThemeInfo, current_omarchy_stamp, list_installed_omarchy_themes,
+    load_active_omarchy_theme,
+};
+use crate::theme::{Palette, ResolvedTheme, ThemeMode, ThemeSettings, configure_theme};
 use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
@@ -21,7 +25,7 @@ use loom_tracker::sync::{TicketDetails, TrackerChoice, TrackerSettings, TrackerS
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,8 +240,16 @@ pub struct LoomApp {
     pub ticket_details_cache: HashMap<String, TicketDetails>,
     pub ticket_details_loading: Option<String>,
     pub ticket_details_error: Option<(String, String)>,
+    pub theme_cfg_path: Option<PathBuf>,
+    pub theme_settings: ThemeSettings,
+    pub theme: ResolvedTheme,
+    pub omarchy_themes: Vec<OmarchyThemeInfo>,
+    /// Cached `(display_name, is_light)` of the live system Omarchy theme, if detected.
+    pub system_omarchy_theme: Option<(String, bool)>,
+    omarchy_stamp: Option<OmarchyStamp>,
+    omarchy_last_poll: Instant,
     control_server: Option<ControlServerHandle>,
-    theme_configured: bool,
+    theme_dirty: bool,
     #[cfg(test)]
     skip_launch: bool,
 }
@@ -253,6 +265,8 @@ impl LoomApp {
             }
         };
         let mut app = Self::with_store(store, ctx.clone());
+        app.theme_cfg_path = Some(dirs_theme_cfg_path());
+        app.load_theme_settings();
         app.start_control_server(ctx);
         app.start_background_sync();
         app.reattach_running_sessions();
@@ -367,13 +381,129 @@ impl LoomApp {
             ticket_details_cache: HashMap::new(),
             ticket_details_loading: None,
             ticket_details_error: None,
+            theme_cfg_path: None,
+            theme_settings: ThemeSettings::default(),
+            theme: ResolvedTheme::dark(),
+            omarchy_themes: Vec::new(),
+            system_omarchy_theme: None,
+            omarchy_stamp: None,
+            omarchy_last_poll: Instant::now(),
             control_server: None,
-            theme_configured: false,
+            theme_dirty: true,
             #[cfg(test)]
             skip_launch: false,
         };
         app.reload();
         app
+    }
+
+    // ---- theming ----
+
+    pub fn palette(&self) -> Palette {
+        self.theme.palette.clone()
+    }
+
+    pub fn terminal_theme(&self) -> loom_term::TerminalTheme {
+        self.theme.terminal.clone()
+    }
+
+    pub fn omarchy_available(&self) -> bool {
+        self.system_omarchy_theme.is_some() || !self.omarchy_themes.is_empty()
+    }
+
+    pub fn active_theme_mode(&self) -> ThemeMode {
+        self.theme_settings
+            .resolved_mode(self.system_omarchy_theme.is_some())
+    }
+
+    fn refresh_system_omarchy_cache(&mut self) {
+        self.omarchy_stamp = current_omarchy_stamp();
+        self.system_omarchy_theme =
+            load_active_omarchy_theme().map(|t| (t.display_name, t.colors.is_light));
+    }
+
+    /// Loads saved theme settings from disk (if configured), discovers installed
+    /// Omarchy themes, and resolves the initial palette.
+    pub fn load_theme_settings(&mut self) {
+        if let Some(path) = &self.theme_cfg_path {
+            self.theme_settings = ThemeSettings::load(path);
+        }
+        self.omarchy_themes = list_installed_omarchy_themes();
+        self.refresh_system_omarchy_cache();
+        self.omarchy_last_poll = Instant::now();
+        self.theme = ResolvedTheme::resolve(&self.theme_settings);
+        self.theme_dirty = true;
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_settings.mode = Some(mode);
+        if mode == ThemeMode::Omarchy && self.omarchy_themes.is_empty() {
+            self.omarchy_themes = list_installed_omarchy_themes();
+        }
+        self.apply_and_save_theme();
+    }
+
+    pub fn set_omarchy_theme_override(&mut self, slug: Option<String>) {
+        self.theme_settings.mode = Some(ThemeMode::Omarchy);
+        self.theme_settings.omarchy_theme = slug;
+        self.apply_and_save_theme();
+    }
+
+    /// Cycles through Omarchy (when available) -> Dark -> Light for quick switching.
+    pub fn cycle_theme_mode(&mut self) {
+        let next = match self.active_theme_mode() {
+            ThemeMode::Omarchy => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => {
+                if self.omarchy_available() {
+                    ThemeMode::Omarchy
+                } else {
+                    ThemeMode::Dark
+                }
+            }
+        };
+        self.set_theme_mode(next);
+    }
+
+    pub fn refresh_omarchy_theme(&mut self) {
+        self.omarchy_themes = list_installed_omarchy_themes();
+        self.refresh_system_omarchy_cache();
+        self.omarchy_last_poll = Instant::now();
+        self.theme = ResolvedTheme::resolve(&self.theme_settings);
+        self.theme_dirty = true;
+    }
+
+    fn apply_and_save_theme(&mut self) {
+        self.refresh_system_omarchy_cache();
+        self.omarchy_last_poll = Instant::now();
+        self.theme = ResolvedTheme::resolve(&self.theme_settings);
+        self.theme_dirty = true;
+        if let Some(path) = &self.theme_cfg_path
+            && let Err(e) = self.theme_settings.save(path)
+        {
+            tracing::warn!("failed to save theme settings to {}: {e:#}", path.display());
+            self.status_banner = Some(format!("Failed to save theme settings: {e:#}"));
+        }
+    }
+
+    /// Polls for live Omarchy desktop theme changes (~1 Hz) when following the
+    /// system Omarchy theme.
+    fn poll_omarchy_theme(&mut self) {
+        if self.active_theme_mode() != ThemeMode::Omarchy
+            || self.theme_settings.omarchy_theme.is_some()
+        {
+            return;
+        }
+        if self.omarchy_last_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.omarchy_last_poll = Instant::now();
+        let stamp = current_omarchy_stamp();
+        if stamp != self.omarchy_stamp {
+            self.refresh_system_omarchy_cache();
+            self.theme = ResolvedTheme::resolve(&self.theme_settings);
+            self.theme_dirty = true;
+        }
     }
 
     // ---- lookups ----
@@ -1544,9 +1674,10 @@ impl eframe::App for LoomApp {
 impl LoomApp {
     /// Renders one frame of the whole window.
     pub fn render(&mut self, ctx: &egui::Context) {
-        if !self.theme_configured {
-            configure_theme(ctx);
-            self.theme_configured = true;
+        self.poll_omarchy_theme();
+        if self.theme_dirty {
+            configure_theme(ctx, &self.theme.palette);
+            self.theme_dirty = false;
         }
         self.poll_events();
 
@@ -1563,7 +1694,7 @@ impl LoomApp {
             self.toggle_session_fullscreen();
         }
 
-        let p = palette();
+        let p = self.palette();
         if render_fullscreen_session(self, ctx, &p) {
             modals::render_modals(self, ctx, &p);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1658,6 +1789,12 @@ fn dirs_db_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/loom.db"))
 }
 
+fn dirs_theme_cfg_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/loom/theme.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/loom-theme.json"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1686,11 +1823,12 @@ mod tests {
 
     fn render_all(app: &mut LoomApp) {
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        let p = app.palette();
+        configure_theme(&ctx, &p);
         for tab in [Tab::Board, Tab::Inbox, Tab::Graph, Tab::Tracker, Tab::Settings] {
             app.tab = tab;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                let p = palette();
+                let p = app.palette();
                 egui::SidePanel::left("s")
                     .exact_width(248.0)
                     .show(ctx, |ui| sidebar::render_sidebar(app, ui, &p));
@@ -1794,7 +1932,7 @@ mod tests {
         assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        configure_theme(&ctx, &app.palette());
         let escape_input = || {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -1811,7 +1949,7 @@ mod tests {
         app.open_add_session(&uid);
         assert!(app.has_sub_modal());
         let _ = ctx.run(escape_input(), |ctx| {
-            let p = palette();
+            let p = app.palette();
             egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
             modals::render_modals(&mut app, ctx, &p);
         });
@@ -1820,7 +1958,7 @@ mod tests {
         // Once sub-modal closes, Escape dismisses the workstream modal.
         app.add_session.open = false;
         let _ = ctx.run(escape_input(), |ctx| {
-            let p = palette();
+            let p = app.palette();
             egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
             modals::render_modals(&mut app, ctx, &p);
         });
@@ -1832,7 +1970,7 @@ mod tests {
     fn session_fullscreen_toggles_and_falls_back() {
         let mut app = app_with_data();
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        configure_theme(&ctx, &app.palette());
         let key_input = |key: egui::Key| {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -1922,7 +2060,7 @@ mod tests {
 
         let assert_stable_width = |app: &mut LoomApp, title: &str, max_expected: f32, screen_w: f32| {
             let ctx = egui::Context::default();
-            configure_theme(&ctx);
+            configure_theme(&ctx, &app.palette());
             let mut input = egui::RawInput::default();
             input.screen_rect = Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -1934,7 +2072,7 @@ mod tests {
                 let mut frame_input = input.clone();
                 frame_input.time = Some(frame as f64 * 0.016);
                 let _ = ctx.run(frame_input, |ctx| {
-                    let p = palette();
+                    let p = app.palette();
                     modals::render_modals(app, ctx, &p);
                 });
                 if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::new(title))) {
@@ -1981,7 +2119,7 @@ mod tests {
         app.tab = Tab::Graph;
 
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        configure_theme(&ctx, &app.palette());
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
         let mut time = 0.0_f64;
 
@@ -1994,7 +2132,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let p = palette();
+                let p = app.palette();
                 egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
             });
         };
@@ -2148,7 +2286,7 @@ mod tests {
         app.select_session(&s0);
 
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        configure_theme(&ctx, &app.palette());
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
 
         // Render the full unit modal for a couple frames to ensure no panics or layout errors.
@@ -2159,7 +2297,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let p = palette();
+                let p = app.palette();
                 modals::render_modals(app, ctx, &p);
             });
         };
@@ -2171,7 +2309,7 @@ mod tests {
         // - clicking the card body returns Select(s1)
         // - clicking the close button returns Close(s1) without changing selection
         let list_ctx = egui::Context::default();
-        configure_theme(&list_ctx);
+        configure_theme(&list_ctx, &app.palette());
         let list_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0));
         let run_list = |events: Vec<egui::Event>, time: f64| {
             let input = egui::RawInput {
@@ -2183,7 +2321,7 @@ mod tests {
             let mut act = None;
             let mut rects = Vec::new();
             let _ = list_ctx.run(input, |ctx| {
-                let p = palette();
+                let p = app.palette();
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
@@ -2383,7 +2521,7 @@ mod tests {
         assert_eq!((visible.len(), archived.len()), (1, 1));
 
         let ctx = egui::Context::default();
-        configure_theme(&ctx);
+        configure_theme(&ctx, &app.palette());
         // The restore glyph must exist in the configured fonts, or it renders as a box.
         let _ = ctx.run(egui::RawInput::default(), |_| {});
         assert!(
@@ -2402,7 +2540,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let p = palette();
+                    let p = app.palette();
                     egui::CentralPanel::default().show(ctx, |ui| {
                         // Render cards directly so their button rects are observable.
                         for sess in visible.iter().chain(archived.iter()) {
@@ -2441,7 +2579,7 @@ mod tests {
         );
 
         // The "Archived (N)" toggle is a clickable row.
-        let p = palette();
+        let p = app.palette();
         let toggle = |events: Vec<egui::Event>, t: f64| {
             let mut out = (false, egui::Rect::NOTHING);
             let _ = ctx.run(
@@ -2488,5 +2626,73 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn switching_between_dark_light_and_omarchy_themes_updates_visuals_and_persists() {
+        let mut app = app_with_data();
+        let dir = std::env::temp_dir().join(format!("loom-app-theme-{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join("theme.json");
+        app.theme_cfg_path = Some(cfg_path.clone());
+
+        let ctx = egui::Context::default();
+        let render_frame = |app: &mut LoomApp| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+        };
+
+        // Dark mode
+        app.set_theme_mode(ThemeMode::Dark);
+        render_frame(&mut app);
+        assert!(!app.palette().is_light);
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(ThemeSettings::load(&cfg_path).mode, Some(ThemeMode::Dark));
+
+        // Light mode
+        app.set_theme_mode(ThemeMode::Light);
+        render_frame(&mut app);
+        assert!(app.palette().is_light);
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(ThemeSettings::load(&cfg_path).mode, Some(ThemeMode::Light));
+        render_all(&mut app);
+
+        // Omarchy theme loaded from a synthetic current/ directory (both light and dark)
+        let omarchy_dir = dir.join("omarchy-current");
+        let theme_dir = omarchy_dir.join("theme");
+        std::fs::create_dir_all(&theme_dir).unwrap();
+        std::fs::write(omarchy_dir.join("theme.name"), "catppuccin-latte\n").unwrap();
+        std::fs::write(
+            theme_dir.join("colors.toml"),
+            r##"
+mode = "light"
+accent = "#1e66f5"
+background = "#eff1f5"
+dark_background = "#e3e4e8"
+foreground = "#4c4f69"
+red = "#d20f39"
+green = "#40a02b"
+yellow = "#df8e1d"
+orange = "#d84e2b"
+blue = "#1e66f5"
+cyan = "#179299"
+magenta = "#ea76cb"
+"##,
+        )
+        .unwrap();
+
+        let loaded = crate::omarchy::load_omarchy_theme_from_current_dir(&omarchy_dir)
+            .expect("loaded synthetic omarchy theme");
+        app.theme = ResolvedTheme::from_omarchy(&loaded);
+        app.theme_dirty = true;
+        render_frame(&mut app);
+        assert!(app.palette().is_light);
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(app.theme.display_name, "Catppuccin Latte");
+        assert_eq!(
+            app.palette().term_bg,
+            egui::Color32::from_rgb(0xef, 0xf1, 0xf5)
+        );
+        render_all(&mut app);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

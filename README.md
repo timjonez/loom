@@ -17,6 +17,7 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 - **Archive**: Stops running sessions, optionally posts a workstream summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
 - **Tracker**: Linear GraphQL & self-hosted Huly issue sync (`~/.config/loom/trackers.json`). Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open workstream.
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
+- **Themes**: Built-in **Dark** and **Light** themes plus first-class **Omarchy** theme support (automatically detects and live-reloads the active Omarchy desktop theme across both the UI and embedded terminals, or lets you pin any installed Omarchy theme in **Settings → Appearance**; persisted in `~/.config/loom/theme.json`).
 - **Orchestration (`loom` CLI)**: Loom listens on a local Unix control socket (`$XDG_RUNTIME_DIR/loom/control.sock`, exported to local sessions as `$LOOM_CONTROL_SOCK` alongside `$LOOM_SESSION_ID` and `$LOOM_WORKSTREAM_ID`). Any session or script can use the `loom` CLI (`cargo build -p loom-cli`) to create/list/stop/delete workstreams and sessions, send prompts or keys, read terminal output, and block on status transitions (`loom session wait`).
 
 ## Requirements

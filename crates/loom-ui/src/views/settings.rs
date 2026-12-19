@@ -1,5 +1,5 @@
 use crate::app::LoomApp;
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeMode};
 use crate::widgets::{
     centered_column, danger_button, pill_badge, primary_button, secondary_button, text_input,
 };
@@ -27,7 +27,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     );
                     ui.label(
                         RichText::new(
-                            "Manage SSH hosts, Rex servers, and issue tracker credentials in one place.",
+                            "Manage appearance, SSH hosts, Rex servers, and issue tracker credentials in one place.",
                         )
                         .size(12.5)
                         .color(p.text_muted),
@@ -35,7 +35,12 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                     ui.add_space(18.0);
 
-                    // ── Section 1: Hosts & SSH Connections ─────────────────────────
+                    // ── Section 1: Appearance ──────────────────────────────────────
+                    render_appearance_section(app, ui, p);
+
+                    ui.add_space(16.0);
+
+                    // ── Section 2: Hosts & SSH Connections ─────────────────────────
                     egui::Frame::NONE
                         .fill(p.surface)
                         .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -240,7 +245,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                     ui.add_space(16.0);
 
-                    // ── Section 2: Issue Tracker ───────────────────────────────────
+                    // ── Section 3: Issue Tracker ───────────────────────────────────
                     egui::Frame::NONE
                         .fill(p.surface)
                         .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -434,5 +439,218 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     }
     if let Some(hid) = confirm_remove_host {
         app.remove_ssh_host(&hid);
+    }
+}
+
+fn render_appearance_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
+    let active_mode = app.active_theme_mode();
+    let mut picked_mode: Option<ThemeMode> = None;
+    let mut picked_omarchy_override: Option<Option<String>> = None;
+    let mut refresh_omarchy = false;
+
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Appearance")
+                            .size(15.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Switch between Dark, Light, or your Omarchy desktop theme (~/.config/loom/theme.json).",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let polarity = if p.is_light { "Light" } else { "Dark" };
+                    pill_badge(
+                        ui,
+                        &format!("{} · {polarity}", app.theme.display_name),
+                        p.accent,
+                        p.accent_soft,
+                    );
+                });
+            });
+
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Theme")
+                        .size(12.5)
+                        .color(p.text_secondary),
+                );
+                ui.add_space(8.0);
+                for mode in [ThemeMode::Omarchy, ThemeMode::Dark, ThemeMode::Light] {
+                    let active = active_mode == mode;
+                    let btn = egui::Button::new(
+                        RichText::new(mode.label())
+                            .size(12.0)
+                            .color(if active { p.text } else { p.text_muted }),
+                    )
+                    .fill(if active { p.elevated } else { p.card })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if active { p.accent } else { p.border_subtle },
+                    ))
+                    .corner_radius(CornerRadius::same(12));
+                    if ui.add(btn).clicked() {
+                        picked_mode = Some(mode);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Live swatch preview of the active palette
+            egui::Frame::NONE
+                .fill(p.card)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let swatches = [
+                            ("Canvas", p.bg),
+                            ("Surface", p.surface),
+                            ("Card", p.card),
+                            ("Accent", p.accent),
+                            ("Working", p.working),
+                            ("Finished", p.finished),
+                            ("Needs You", p.needs_you),
+                            ("Failed", p.failed),
+                            ("Idle", p.idle),
+                        ];
+                        for (name, color) in swatches {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 6.0, color);
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                6.0,
+                                Stroke::new(1.0_f32, p.border),
+                            );
+                            resp.on_hover_text(name);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Active palette: {} (UI + embedded terminals)",
+                                app.theme.display_name
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+
+            if active_mode == ThemeMode::Omarchy {
+                ui.add_space(12.0);
+                let system_theme = app.system_omarchy_theme.as_ref();
+                let follow_label = match system_theme {
+                    Some((name, is_light)) => format!(
+                        "Follow System ({name} · {})",
+                        if *is_light { "light" } else { "dark" }
+                    ),
+                    None => "Follow System (no Omarchy theme detected)".to_string(),
+                };
+                let current_override = app.theme_settings.omarchy_theme.clone();
+                let selected_label = match current_override.as_deref() {
+                    None => follow_label.clone(),
+                    Some(slug) => app
+                        .omarchy_themes
+                        .iter()
+                        .find(|t| t.slug == slug)
+                        .map(|t| {
+                            format!(
+                                "{} ({})",
+                                t.display_name,
+                                if t.is_light { "light" } else { "dark" }
+                            )
+                        })
+                        .unwrap_or_else(|| slug.to_string()),
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Omarchy Theme")
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    egui::ComboBox::from_id_salt("omarchy_theme_picker")
+                        .selected_text(selected_label)
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    if ui
+                                        .selectable_label(current_override.is_none(), &follow_label)
+                                        .clicked()
+                                    {
+                                        picked_omarchy_override = Some(None);
+                                    }
+                                    if !app.omarchy_themes.is_empty() {
+                                        ui.separator();
+                                        for info in &app.omarchy_themes {
+                                            let is_sel =
+                                                current_override.as_deref() == Some(info.slug.as_str());
+                                            let row_label = format!(
+                                                "{} ({})",
+                                                info.display_name,
+                                                if info.is_light { "light" } else { "dark" }
+                                            );
+                                            if ui.selectable_label(is_sel, row_label).clicked() {
+                                                picked_omarchy_override =
+                                                    Some(Some(info.slug.clone()));
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    if secondary_button(ui, "Refresh", p)
+                        .on_hover_text("Re-read Omarchy themes from disk")
+                        .clicked()
+                    {
+                        refresh_omarchy = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+                let note = match (&current_override, system_theme) {
+                    (None, Some(_)) => {
+                        "Automatically updates when you switch your Omarchy desktop theme."
+                    }
+                    (None, None) => {
+                        "No active Omarchy theme found — falling back to Loom Dark until one is detected."
+                    }
+                    (Some(_), _) => {
+                        "Pinned to a specific Omarchy theme. Choose Follow System above to track desktop theme changes automatically."
+                    }
+                };
+                ui.label(RichText::new(note).size(11.5).color(p.text_muted));
+            }
+        });
+
+    if let Some(mode) = picked_mode {
+        app.set_theme_mode(mode);
+    }
+    if let Some(override_slug) = picked_omarchy_override {
+        app.set_omarchy_theme_override(override_slug);
+    }
+    if refresh_omarchy {
+        app.refresh_omarchy_theme();
     }
 }

@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod omarchy;
 mod theme;
 mod views;
 mod widgets;

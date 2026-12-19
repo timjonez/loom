@@ -1,5 +1,5 @@
 use crate::app::{LoomApp, Tab};
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeMode};
 use crate::widgets::primary_button;
 use eframe::egui::{self, CornerRadius, Margin, Pos2, RichText, Stroke};
 use loom_core::models::SessionStatus;
@@ -127,32 +127,72 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                 }
             });
 
-        // ── Bottom Pinned Settings ─────────────────────────────────────
+        // ── Bottom Pinned Settings + Quick Theme Switcher ──────────────
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            let settings_active = app.tab == Tab::Settings;
-            let btn = egui::Button::new(
-                RichText::new("Settings")
-                    .size(12.5)
-                    .strong()
-                    .color(if settings_active {
-                        p.text
+            let mut cycle_theme = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let toggle_w = 34.0;
+                let settings_w = (ui.available_width() - toggle_w - 6.0).max(80.0);
+
+                let settings_active = app.tab == Tab::Settings;
+                let btn = egui::Button::new(
+                    RichText::new("Settings")
+                        .size(12.5)
+                        .strong()
+                        .color(if settings_active {
+                            p.text
+                        } else {
+                            p.text_secondary
+                        }),
+                )
+                .fill(if settings_active { p.elevated } else { p.card })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if settings_active {
+                        p.accent
                     } else {
-                        p.text_secondary
-                    }),
-            )
-            .fill(if settings_active { p.elevated } else { p.card })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if settings_active {
+                        p.border_subtle
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(egui::vec2(settings_w, 34.0));
+                if ui.add(btn).clicked() {
+                    app.tab = Tab::Settings;
+                }
+
+                let mode = app.active_theme_mode();
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(toggle_w, 34.0), egui::Sense::click());
+                let fill = if resp.hovered() { p.card_hover } else { p.card };
+                let border = if resp.hovered() {
                     p.accent
                 } else {
                     p.border_subtle
-                },
-            ))
-            .corner_radius(CornerRadius::same(8))
-            .min_size(egui::vec2(ui.available_width(), 34.0));
-            if ui.add(btn).clicked() {
-                app.tab = Tab::Settings;
+                };
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(8),
+                    fill,
+                    Stroke::new(1.0_f32, border),
+                    egui::StrokeKind::Inside,
+                );
+                paint_theme_mode_icon(ui.painter(), rect, mode, fill, p);
+                let hint = format!(
+                    "Theme: {} ({})\nClick to switch theme",
+                    mode.label(),
+                    app.theme.display_name
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    cycle_theme = true;
+                }
+            });
+            if cycle_theme {
+                app.cycle_theme_mode();
             }
         });
     });
@@ -213,6 +253,50 @@ fn nav_row(
     if resp.clicked() {
         app.tab = tab;
         app.close_workstream();
+    }
+}
+
+fn paint_theme_mode_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    mode: ThemeMode,
+    bg_fill: egui::Color32,
+    p: &Palette,
+) {
+    let c = rect.center();
+    match mode {
+        ThemeMode::Light => {
+            // Crisp sun icon
+            let col = p.needs_you;
+            painter.circle_filled(c, 3.6, col);
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment([c + dir * 5.4, c + dir * 7.6], Stroke::new(1.3_f32, col));
+            }
+        }
+        ThemeMode::Dark => {
+            // Crisp crescent moon icon
+            let col = p.text_secondary;
+            painter.circle_filled(c, 6.2, col);
+            painter.circle_filled(c + egui::vec2(2.8, -2.0), 5.2, bg_fill);
+        }
+        ThemeMode::Omarchy => {
+            // Crisp Omarchy diamond mark with inner core
+            let r = 6.8;
+            let pts = vec![
+                Pos2::new(c.x, c.y - r),
+                Pos2::new(c.x + r, c.y),
+                Pos2::new(c.x, c.y + r),
+                Pos2::new(c.x - r, c.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                p.accent_soft,
+                Stroke::new(1.5_f32, p.accent),
+            ));
+            painter.circle_filled(c, 2.2, p.accent);
+        }
     }
 }
 

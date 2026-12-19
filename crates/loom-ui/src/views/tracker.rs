@@ -6,7 +6,7 @@ use crate::widgets::{
     secondary_button,
 };
 use chrono::DateTime;
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Sense, Stroke};
 use loom_core::models::{Ticket, TicketProvider, WorkstreamStatus};
 use loom_tracker::sync::TicketDetails;
 use std::collections::BTreeSet;
@@ -564,8 +564,7 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
         .interactable(!has_sub_modal)
         .show(ctx, |ui| {
             let backdrop_resp = ui.allocate_rect(screen, Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(165));
+            ui.painter().rect_filled(screen, 0.0, p.scrim);
 
             if !has_sub_modal
                 && backdrop_resp.clicked()
@@ -585,7 +584,7 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
                         offset: [0, 12],
                         blur: 32,
                         spread: 0,
-                        color: Color32::from_black_alpha(120),
+                        color: p.shadow,
                     })
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
