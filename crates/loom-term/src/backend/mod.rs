@@ -519,9 +519,13 @@ impl TerminalBackend {
         layout_size: Size,
         font_size: Size,
     ) {
+        // The feeder can resize the emulator to a remote terminal's size, so
+        // the grid is checked too, not just the layout.
         if layout_size == self.size.layout_size
             && font_size.width as u16 == self.size.cell_width
             && font_size.height as u16 == self.size.cell_height
+            && terminal.columns() == self.size.columns()
+            && terminal.screen_lines() == self.size.screen_lines()
         {
             return;
         }
