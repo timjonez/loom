@@ -31,9 +31,9 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         // ── Brand & Primary Action ─────────────────────────────────────
         ui.horizontal(|ui| {
             let (icon_rect, _) =
-                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
             paint_loom_mark(ui.painter(), icon_rect, p);
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.label(RichText::new("Loom").size(16.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary_button(ui, "+ Workstream", p)
@@ -301,13 +301,63 @@ fn paint_theme_mode_icon(
 }
 
 fn paint_loom_mark(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    // 45° interwoven Loom crest matching assets/logo/loom-mark.svg.
+    // Uses true gap-splitting around each strand's single under-crossing so it
+    // renders cleanly over any background across Dark, Light, and Omarchy themes.
     let c = rect.center();
-    let top = Pos2::new(c.x, rect.top() + 3.5);
-    let left = Pos2::new(rect.left() + 3.5, rect.bottom() - 3.5);
-    let right = Pos2::new(rect.right() - 3.5, rect.bottom() - 3.5);
-    painter.line_segment([top, left], Stroke::new(1.5_f32, p.text_muted));
-    painter.line_segment([top, right], Stroke::new(1.5_f32, p.text_muted));
-    painter.circle_filled(top, 3.0, p.accent);
-    painter.circle_filled(left, 2.5, p.ready);
-    painter.circle_filled(right, 2.5, p.working);
+    let s = rect.width().min(rect.height()) / 22.0;
+
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    // Local SVG axes rotated +45°:
+    //   x_dir: down-right (\), along weft strands
+    //   y_dir: down-left  (/), along warp strands
+    let x_dir = egui::vec2(inv_sqrt2, inv_sqrt2);
+    let y_dir = egui::vec2(-inv_sqrt2, inv_sqrt2);
+    let pt = |lx: f32, ly: f32| c + x_dir * (lx * s) + y_dir * (ly * s);
+
+    // Proportions mirror assets/logo/loom-mark.svg (bar_w=53, len=286, offset=45.5, cut=10.5)
+    let off = 2.65_f32;
+    let half_len = 8.15_f32;
+    let w = 2.85_f32 * s;
+    let r = w * 0.5;
+    let gap = 2.25_f32; // half-width of the cutout where a strand ducks under another
+
+    let paint_bar = |p0: Pos2, p1: Pos2, round_p0: bool, round_p1: bool, color: egui::Color32| {
+        let dir = (p1 - p0).normalized();
+        let perp = egui::vec2(-dir.y, dir.x) * r;
+        let a = if round_p0 { p0 + dir * r } else { p0 };
+        let b = if round_p1 { p1 - dir * r } else { p1 };
+        if (b - a).dot(dir) > 0.0 {
+            painter.add(egui::Shape::convex_polygon(
+                vec![a + perp, b + perp, b - perp, a - perp],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        if round_p0 {
+            painter.circle_filled(a, r, color);
+        }
+        if round_p1 {
+            painter.circle_filled(b, r, color);
+        }
+    };
+
+    let warp_col = p.text;
+    let weft_col = p.accent;
+
+    // Warp 1 (upper-left /): OVER H1 (-off), UNDER H2 (+off)
+    paint_bar(pt(-off, -half_len), pt(-off, off - gap), true, false, warp_col);
+    paint_bar(pt(-off, off + gap), pt(-off, half_len), false, true, warp_col);
+
+    // Warp 2 (lower-right /): UNDER H1 (-off), OVER H2 (+off)
+    paint_bar(pt(off, -half_len), pt(off, -off - gap), true, false, warp_col);
+    paint_bar(pt(off, -off + gap), pt(off, half_len), false, true, warp_col);
+
+    // Weft 1 (upper-right \): UNDER V1 (-off), OVER V2 (+off)
+    paint_bar(pt(-half_len, -off), pt(-off - gap, -off), true, false, weft_col);
+    paint_bar(pt(-off + gap, -off), pt(half_len, -off), false, true, weft_col);
+
+    // Weft 2 (lower-left \): OVER V1 (-off), UNDER V2 (+off)
+    paint_bar(pt(-half_len, off), pt(off - gap, off), true, false, weft_col);
+    paint_bar(pt(off + gap, off), pt(half_len, off), false, true, weft_col);
 }

@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="s1_md" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="52%" stop-color="#d8dfec"/>
+      <stop offset="100%" stop-color="#949fb5"/>
+    </linearGradient>
+    <linearGradient id="s2_md" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#eef2fa"/>
+      <stop offset="52%" stop-color="#c5cedf"/>
+      <stop offset="100%" stop-color="#838fa6"/>
+    </linearGradient>
+    <linearGradient id="e1_md" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffae66"/>
+      <stop offset="50%" stop-color="#f57e2e"/>
+      <stop offset="100%" stop-color="#cc4d0e"/>
+    </linearGradient>
+    <linearGradient id="e2_md" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff9e4f"/>
+      <stop offset="50%" stop-color="#ea6e1f"/>
+      <stop offset="100%" stop-color="#ba420a"/>
+    </linearGradient>
+    <linearGradient id="shV_md" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#000000" stop-opacity="0.56"/>
+      <stop offset="72%" stop-color="#000000" stop-opacity="0.56"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="shH_md" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#000000" stop-opacity="0.56"/>
+      <stop offset="72%" stop-color="#000000" stop-opacity="0.56"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="mV1_md" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="168.0" y="264.5" width="85.0" height="74.0" fill="black"/>
+    </mask>
+    <mask id="mV2_md" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="259.0" y="173.5" width="85.0" height="74.0" fill="black"/>
+    </mask>
+    <mask id="mH1_md" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="173.5" y="168.0" width="74.0" height="85.0" fill="black"/>
+    </mask>
+    <mask id="mH2_md" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect width="512" height="512" fill="white"/>
+      <rect x="264.5" y="259.0" width="74.0" height="85.0" fill="black"/>
+    </mask>
+    <clipPath id="clipV1_md"><rect x="184.0" y="113.0" width="53.0" height="286.0" rx="17.0"/></clipPath>
+    <clipPath id="clipV2_md"><rect x="275.0" y="113.0" width="53.0" height="286.0" rx="17.0"/></clipPath>
+    <clipPath id="clipH1_md"><rect x="113.0" y="184.0" width="286.0" height="53.0" rx="17.0"/></clipPath>
+    <clipPath id="clipH2_md"><rect x="113.0" y="275.0" width="286.0" height="53.0" rx="17.0"/></clipPath>
+  </defs>
+  <g>
+    <g transform="translate(256.00 256.00) scale(1.2400) rotate(45) translate(-256 -256)">
+      <g mask="url(#mV1_md)">
+        <g clip-path="url(#clipV1_md)">
+          <rect x="184.0" y="113.0" width="53.0" height="286.0" fill="url(#s1_md)"/>
+          <rect x="184.0" y="247.5" width="53.0" height="108.0" fill="url(#shV_md)"/>
+          <rect x="185.5" y="114.5" width="50.0" height="283.0" rx="16.0" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mV2_md)">
+        <g clip-path="url(#clipV2_md)">
+          <rect x="275.0" y="113.0" width="53.0" height="286.0" fill="url(#s2_md)"/>
+          <rect x="275.0" y="156.5" width="53.0" height="108.0" fill="url(#shV_md)"/>
+          <rect x="276.5" y="114.5" width="50.0" height="283.0" rx="16.0" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mH1_md)">
+        <g clip-path="url(#clipH1_md)">
+          <rect x="113.0" y="184.0" width="286.0" height="53.0" fill="url(#e1_md)"/>
+          <rect x="156.5" y="184.0" width="108.0" height="53.0" fill="url(#shH_md)"/>
+          <rect x="114.5" y="185.5" width="283.0" height="50.0" rx="16.0" fill="none" stroke="#ffe1c2" stroke-opacity="0.42" stroke-width="2"/>
+        </g>
+      </g>
+      <g mask="url(#mH2_md)">
+        <g clip-path="url(#clipH2_md)">
+          <rect x="113.0" y="275.0" width="286.0" height="53.0" fill="url(#e2_md)"/>
+          <rect x="247.5" y="275.0" width="108.0" height="53.0" fill="url(#shH_md)"/>
+          <rect x="114.5" y="276.5" width="283.0" height="50.0" rx="16.0" fill="none" stroke="#ffe1c2" stroke-opacity="0.42" stroke-width="2"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

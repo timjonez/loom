@@ -1,4 +1,10 @@
-# Loom
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/loom-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/loom-wordmark-light.svg" />
+    <img alt="Loom" src="assets/logo/loom-wordmark-dark.svg" height="56" />
+  </picture>
+</p>
 
 Native Linux GUI for organizing **Claude Code**, **OpenCode**, and **Antigravity (`agy`)** agent sessions around **Linear** and **self-hosted Huly** tickets, with first-class **SSH** and **Rex** support.
 
