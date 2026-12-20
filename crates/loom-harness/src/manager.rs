@@ -41,6 +41,10 @@ struct RexLink {
 pub struct LiveTerminal {
     pub backend: Mutex<TerminalBackend>,
     attached: AtomicBool,
+    /// Set by `stop` / `end_previous_run` before killing the terminal so late
+    /// asynchronous exit/detach callbacks from the killed run do not clobber
+    /// the session's `Finished` (or newly launched) status.
+    stopped: AtomicBool,
     rex: Option<RexLink>,
     pty: Mutex<Option<PtyChild>>,
     program: Mutex<ProgramState>,
@@ -72,6 +76,7 @@ impl LiveTerminal {
     }
 
     fn kill_pty(&self) {
+        self.stopped.store(true, Ordering::Release);
         if let Some(child) = self.pty.lock().expect("pty slot").as_ref() {
             child.kill();
         }
@@ -396,11 +401,23 @@ impl SessionManager {
                         }
                         continue;
                     }
-                    RexEvent::Status(s) => HarnessEvent::StatusChanged(s),
-                    RexEvent::Exited(code) => HarnessEvent::Exited(code),
+                    RexEvent::Status(s) => {
+                        if live.stopped.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        HarnessEvent::StatusChanged(s)
+                    }
+                    RexEvent::Exited(code) => {
+                        if live.stopped.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        HarnessEvent::Exited(code)
+                    }
                     RexEvent::Closed(reason) => {
                         live.attached.store(false, Ordering::Relaxed);
-                        bus.emit(&sid, HarnessEvent::Detached(reason));
+                        if !live.stopped.load(Ordering::Acquire) {
+                            bus.emit(&sid, HarnessEvent::Detached(reason));
+                        }
                         break;
                     }
                 };
@@ -456,7 +473,9 @@ impl SessionManager {
             for ev in osc.feed(bytes) {
                 match ev {
                     Osc7501Event::Status(s) => {
-                        bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
+                        if !osc_live.stopped.load(Ordering::Acquire) {
+                            bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
+                        }
                     }
                     Osc7501Event::App(app) => {
                         if osc_live.update_program(|p| p.app = app) {
@@ -480,7 +499,9 @@ impl SessionManager {
         let exit_live = live.clone();
         let on_exit = move |code: i32| {
             exit_live.attached.store(false, Ordering::Relaxed);
-            bus.emit(&exit_sid, HarnessEvent::Exited(code));
+            if !exit_live.stopped.load(Ordering::Acquire) {
+                bus.emit(&exit_sid, HarnessEvent::Exited(code));
+            }
         };
 
         let (io, child) = spawn_pty(&pty_cmd, on_output, on_exit)?;
@@ -506,6 +527,7 @@ impl SessionManager {
             Arc::new(LiveTerminal {
                 backend: Mutex::new(backend),
                 attached: AtomicBool::new(true),
+                stopped: AtomicBool::new(false),
                 rex,
                 pty: Mutex::new(None),
                 program: Mutex::new(ProgramState::default()),
@@ -823,6 +845,59 @@ mod tests {
             mgr.terminal(&sess.id).and_then(|t| t.program()).as_deref(),
             Some("agy"),
             "the PTY path tracks the harness's reported app"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_pty_stays_finished_after_child_exit() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let host = local_host();
+        store.upsert_host(&host).unwrap();
+        store
+            .upsert_workstream(&Workstream {
+                id: "u".into(),
+                title: "u".into(),
+                ticket_id: None,
+                default_host_id: "local".into(),
+                default_cwd: "/tmp".into(),
+                status: WorkstreamStatus::Active,
+                muted: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let sess = Session {
+            id: "s-stop".into(),
+            workstream_id: "u".into(),
+            host_id: "local".into(),
+            title: "s-stop".into(),
+            status: SessionStatus::Ready,
+            rex_session_id: None,
+            rex_block_id: None,
+            cwd: "/tmp".into(),
+            worktree_path: None,
+            archived_at: None,
+            muted: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        store.upsert_session(&sess).unwrap();
+
+        let (mgr, _rx, _sent) = recording_manager(store.clone());
+        let spec = ShellSpec {
+            argv: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: "/tmp".into(),
+            env: Vec::new(),
+        };
+        mgr.emit(&sess.id, HarnessEvent::Launched);
+        mgr.start_pty(&sess.id, &host, &spec).unwrap();
+
+        mgr.stop(&sess, &host).await;
+        // Give the PTY waiter thread time to reap the killed child.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            store.get_session(&sess.id).unwrap().unwrap().status,
+            SessionStatus::Finished
         );
     }
 }
