@@ -401,7 +401,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
 
     let mut close = false;
 
-    egui::Area::new(egui::Id::new("workstream_detail_overlay"))
+    let overlay_resp = egui::Area::new(egui::Id::new("workstream_detail_overlay"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .constrain(false)
@@ -440,6 +440,14 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
                     });
             });
         });
+
+    if !has_sub_modal {
+        let layer_id = overlay_resp.response.layer_id;
+        ctx.move_to_top(layer_id);
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(layer_id) {
+            ctx.request_repaint();
+        }
+    }
 
     if !has_sub_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
