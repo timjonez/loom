@@ -21,3 +21,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 loom-term = { path = "../loom-term" }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }

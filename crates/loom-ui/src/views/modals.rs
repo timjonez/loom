@@ -1,9 +1,9 @@
-use crate::app::{LinkChoice, LoomApp};
+use crate::app::{DirPickTarget, LinkChoice, LoomApp};
 use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_workstream_detail_modal};
 use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{
-    danger_button, pill_badge, primary_button, search_bar, secondary_button, text_input,
+    danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_input,
 };
 use eframe::egui::{self, RichText, Stroke};
 use loom_core::models::{Host, Ticket, WorkstreamStatus};
@@ -106,6 +106,7 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
     let mut open = true;
     let mut create = false;
     let mut open_existing: Option<String> = None;
+    let mut browse = false;
     let hosts = app.hosts.clone();
 
     show_modal(ctx, "New Workstream of Work", 520.0, &mut open, |ui| {
@@ -210,7 +211,10 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
                 ui.end_row();
 
                 field_label(ui, "Default directory", p);
-                text_input(ui, &mut app.new_workstream.cwd, "/path/to/repo", field_w, false, p);
+                let local = app.is_local_host(&app.new_workstream.host_id);
+                if directory_input(ui, &mut app.new_workstream.cwd, field_w, local, p) {
+                    browse = true;
+                }
                 ui.end_row();
             });
 
@@ -227,6 +231,9 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         });
     });
 
+    if browse {
+        app.browse_directory(DirPickTarget::NewWorkstream, &app.new_workstream.cwd, ctx);
+    }
     if !open {
         app.new_workstream.open = false;
     }
@@ -250,6 +257,8 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     let mut open = true;
     let mut create = false;
     let mut new_host: Option<String> = None;
+    let mut browse = false;
+    let local = app.is_local_host(&app.add_session.host_id);
 
     show_modal(ctx, "Add Session", 460.0, &mut open, |ui| {
             ui.label(RichText::new(app.workstream_label(&workstream)).size(12.5).color(p.text_muted));
@@ -276,7 +285,9 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     ui.end_row();
 
                     field_label(ui, "Directory", p);
-                    text_input(ui, &mut form.cwd, "/path/to/repo", field_w, false, p);
+                    if directory_input(ui, &mut form.cwd, field_w, local, p) {
+                        browse = true;
+                    }
                     ui.end_row();
                 });
             ui.add_space(6.0);
@@ -299,6 +310,9 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
 
     if let Some(h) = new_host {
         app.set_add_session_host(h);
+    }
+    if browse {
+        app.browse_directory(DirPickTarget::AddSession, &app.add_session.cwd, ctx);
     }
     app.probe_worktree_default();
     if !open {

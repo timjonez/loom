@@ -51,6 +51,17 @@ pub enum UiEvent {
         ticket_id: String,
         result: Result<TicketDetails, String>,
     },
+    DirectoryPicked {
+        target: DirPickTarget,
+        path: String,
+    },
+}
+
+/// Which form a native folder-picker result should be written into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirPickTarget {
+    NewWorkstream,
+    AddSession,
 }
 
 #[derive(Debug, Clone)]
@@ -621,6 +632,46 @@ impl LoomApp {
             .flatten()
     }
 
+    pub fn is_local_host(&self, host_id: &str) -> bool {
+        self.host(host_id).map(|h| h.kind) == Some(HostKind::Local)
+    }
+
+    /// Opens the native folder picker off the UI thread, starting at
+    /// `start_dir` when it exists. The choice arrives as `DirectoryPicked`.
+    pub fn browse_directory(&self, target: DirPickTarget, start_dir: &str, ctx: &egui::Context) {
+        let tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let start = Path::new(start_dir.trim()).to_path_buf();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose directory");
+            if start.is_dir() {
+                dialog = dialog.set_directory(&start);
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                let path = dir.to_string_lossy().into_owned();
+                let _ = tx.blocking_send(UiEvent::DirectoryPicked { target, path });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Writes a picked directory into its form, ignoring it if the form was
+    /// closed or switched to a remote host while the dialog was open.
+    pub fn apply_picked_directory(&mut self, target: DirPickTarget, path: String) {
+        match target {
+            DirPickTarget::NewWorkstream => {
+                if self.new_workstream.open && self.is_local_host(&self.new_workstream.host_id) {
+                    self.new_workstream.cwd = path;
+                }
+            }
+            DirPickTarget::AddSession => {
+                if self.add_session.open && self.is_local_host(&self.add_session.host_id) {
+                    self.add_session.cwd = path;
+                }
+            }
+        }
+    }
+
     // ---- event loop ----
 
     pub fn poll_events(&mut self) {
@@ -662,6 +713,7 @@ impl LoomApp {
                         }
                     }
                 }
+                UiEvent::DirectoryPicked { target, path } => self.apply_picked_directory(target, path),
             }
             dirty = true;
         }
@@ -1871,6 +1923,47 @@ mod tests {
 
         app.remove_ssh_host("ssh:devbox");
         assert_eq!(app.hosts.len(), 1);
+    }
+
+    #[test]
+    fn picked_directory_fills_open_local_forms_only() {
+        let mut app = app_with_data();
+        app.new_host_name = "devbox".into();
+        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_ssh_host();
+        assert!(app.is_local_host("local"));
+        assert!(!app.is_local_host("ssh:devbox"));
+
+        // Closed form: result is dropped.
+        app.apply_picked_directory(DirPickTarget::NewWorkstream, "/srv/a".into());
+        assert_ne!(app.new_workstream.cwd, "/srv/a");
+
+        // Open local form: result is applied, delivered through the event loop.
+        app.open_new_workstream(None);
+        app.new_workstream.host_id = "local".into();
+        app.ui_tx
+            .try_send(UiEvent::DirectoryPicked {
+                target: DirPickTarget::NewWorkstream,
+                path: "/srv/a".into(),
+            })
+            .unwrap();
+        app.poll_events();
+        assert_eq!(app.new_workstream.cwd, "/srv/a");
+
+        // Switched to a remote host while the dialog was open: ignored.
+        app.new_workstream.host_id = "ssh:devbox".into();
+        app.apply_picked_directory(DirPickTarget::NewWorkstream, "/srv/b".into());
+        assert_eq!(app.new_workstream.cwd, "/srv/a");
+
+        // Add-session form targets its own cwd.
+        app.add_session.open = true;
+        app.add_session.host_id = "local".into();
+        app.apply_picked_directory(DirPickTarget::AddSession, "/srv/c".into());
+        assert_eq!(app.add_session.cwd, "/srv/c");
+        assert_eq!(app.new_workstream.cwd, "/srv/a");
+
+        // Both modals still render with the Browse button (local and remote).
+        render_all(&mut app);
     }
 
     #[test]
