@@ -1,5 +1,6 @@
 use crate::app::{LoomApp, Tab};
 use crate::theme::{Palette, ThemeMode};
+use crate::views::history::paint_history_icon;
 use crate::widgets::primary_button;
 use eframe::egui::{self, CornerRadius, Margin, Pos2, RichText, Stroke};
 use loom_core::models::SessionStatus;
@@ -63,6 +64,8 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         );
         ui.add_space(4.0);
         nav_row(ui, app, Tab::Tracker, "Tracker", None, false, p);
+        ui.add_space(4.0);
+        history_nav_row(ui, app, p);
 
         ui.add_space(16.0);
         ui.label(
@@ -253,6 +256,47 @@ fn nav_row(
     if resp.clicked() {
         app.tab = tab;
         app.close_workstream();
+    }
+}
+
+fn history_nav_row(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
+    let active = app.session_history.open;
+    let resp = egui::Frame::NONE
+        .fill(if active { p.elevated } else { p.card })
+        .stroke(Stroke::new(
+            if active { 1.4 } else { 1.0_f32 },
+            if active { p.accent } else { p.border_subtle },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                paint_history_icon(
+                    ui.painter(),
+                    icon_rect,
+                    if active { p.accent } else { p.text_secondary },
+                );
+                ui.label(
+                    RichText::new("History")
+                        .size(12.5)
+                        .strong()
+                        .color(if active { p.text } else { p.text_secondary }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Ctrl+H").size(10.5).color(p.text_muted));
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Search and reopen past Claude Code, OpenCode, and Antigravity sessions (Ctrl+H)");
+    if resp.clicked() {
+        app.open_session_history();
     }
 }
 
