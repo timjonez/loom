@@ -22,6 +22,14 @@ pub enum SessionListAction {
     ToggleMute(String),
 }
 
+/// What restoring an archived session will do, for hover text.
+pub(crate) fn restore_hint(sess: &Session) -> String {
+    match &sess.agent_session {
+        Some(a) => format!("Restore and resume its {} session", a.agent.display_name()),
+        None => "Restore and open a terminal".into(),
+    }
+}
+
 /// Session cards for a workstream's left rail: visible sessions first, then a
 /// collapsible "Archived" section. Returns any action the user triggered.
 pub fn render_session_list(
@@ -114,8 +122,9 @@ pub(crate) fn render_session_card(
         let host = app.host_label(&sess.host_id);
         let program = app.session_program(sess).filter(|_| !is_archived);
         let mut btn_clicked = false;
+        let restore = restore_hint(sess);
         let (btn_label, btn_hint, hover_fg, hover_bg) = if is_archived {
-            ("↺", "Restore session", p.accent, p.accent_soft)
+            ("↺", restore.as_str(), p.accent, p.accent_soft)
         } else if sess.status.is_running() {
             ("×", "Archive session (stops it)", p.text, p.card_hover)
         } else {
@@ -344,7 +353,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         }
                         if sess.is_archived() {
                             if primary_button(ui, "Restore", p)
-                                .on_hover_text("Move back into the sessions list")
+                                .on_hover_text(restore_hint(sess))
                                 .clicked()
                             {
                                 app.restore_session(&sess.id);

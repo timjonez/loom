@@ -5,6 +5,7 @@ use crate::program::ProgramState;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use loom_core::agent::{AgentSession, probe_agent_session};
 use loom_core::hosts::{ssh_master_opts, ssh_target};
 use loom_core::models::{Host, HostKind, Session, SessionStatus};
 use loom_core::store::SqliteStore;
@@ -13,10 +14,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 /// Erases the screen, scrollback and modes before a repaint.
 const FULL_RESET: &[u8] = b"\x1bc";
+
+/// Least time between two background agent-session probes of one terminal.
+const AGENT_PROBE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// How long stopping a session waits to record its agent session first.
+const AGENT_PROBE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub enum HarnessEvent {
@@ -48,6 +55,10 @@ pub struct LiveTerminal {
     rex: Option<RexLink>,
     pty: Mutex<Option<PtyChild>>,
     program: Mutex<ProgramState>,
+    /// A coding agent has reported itself (OSC 7501 `app`) in this terminal.
+    agent_seen: AtomicBool,
+    agent_probe_in_flight: AtomicBool,
+    agent_probe_last: Mutex<Option<Instant>>,
 }
 
 impl LiveTerminal {
@@ -93,6 +104,47 @@ struct EventBus {
 }
 
 impl EventBus {
+    /// Records which agent session runs in `sid`'s terminal. Keeps the last
+    /// known one when no agent is running (it exited, or hasn't started).
+    fn capture_agent(&self, sid: &str, host: &Host) {
+        match probe_agent_session(host, sid) {
+            Ok(probe) => {
+                if let Some(binding) = probe.binding_update()
+                    && let Err(e) = self.store.set_session_agent(sid, binding.as_ref())
+                {
+                    tracing::warn!("record agent session for {sid}: {e:#}");
+                }
+            }
+            Err(e) => tracing::debug!("probe agent session for {sid}: {e:#}"),
+        }
+    }
+
+    /// Runs [`Self::capture_agent`] off-thread when a coding agent reports
+    /// in, at most one probe at a time and not more often than
+    /// [`AGENT_PROBE_MIN_INTERVAL`].
+    fn request_agent_capture(self: &Arc<Self>, sid: &str, host: &Host, live: &Arc<LiveTerminal>) {
+        if live.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut last = live.agent_probe_last.lock().expect("probe lock");
+            if last.is_some_and(|t| t.elapsed() < AGENT_PROBE_MIN_INTERVAL)
+                || live.agent_probe_in_flight.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let bus = self.clone();
+        let sid = sid.to_string();
+        let host = host.clone();
+        let live = live.clone();
+        std::thread::spawn(move || {
+            bus.capture_agent(&sid, &host);
+            live.agent_probe_in_flight.store(false, Ordering::Release);
+        });
+    }
+
     fn emit(&self, sid: &str, ev: HarnessEvent) {
         self.apply_event(sid, &ev);
         let _ = self.broadcast_tx.send((sid.to_string(), ev.clone()));
@@ -286,6 +338,11 @@ impl SessionManager {
         argv: Vec<String>,
     ) -> Result<()> {
         let sid = session.id.clone();
+        if let Some(agent) = AgentSession::from_argv(&argv)
+            && let Err(e) = self.bus.store.set_session_agent(&sid, Some(&agent))
+        {
+            tracing::warn!("record agent session for {sid}: {e:#}");
+        }
         if let Err(e) = self.try_launch(session, host, argv).await {
             self.emit(&sid, HarnessEvent::LaunchFailed(format!("{e:#}")));
             return Err(e);
@@ -310,7 +367,7 @@ impl SessionManager {
                     .context("create Rex session")?;
                 self.emit(&sid, HarnessEvent::RexAssigned(target.clone()));
                 self.emit(&sid, HarnessEvent::Launched);
-                self.attach_rex(&sid, sock, target).await
+                self.attach_rex(&sid, host, sock, target).await
             }
             Err(LinkError::NotInstalled) => {
                 tracing::info!("rex isn't installed on {}; the session won't survive Loom closing", host.name);
@@ -351,7 +408,7 @@ impl SessionManager {
             if !rex::session_exists(&sock, rex_sid).await? {
                 return Ok(false);
             }
-            self.attach_rex(&sid, sock, target).await?;
+            self.attach_rex(&sid, host, sock, target).await?;
             Ok::<_, anyhow::Error>(true)
         }
         .await;
@@ -362,7 +419,7 @@ impl SessionManager {
         }
     }
 
-    async fn attach_rex(&self, sid: &str, sock: PathBuf, target: RexTarget) -> Result<()> {
+    async fn attach_rex(&self, sid: &str, host: &Host, sock: PathBuf, target: RexTarget) -> Result<()> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let attachment = rex::attach(sock.clone(), target.clone(), tx).await?;
         let (live, mut feeder) = self.new_terminal(attachment.io, false, Some(RexLink { sock, target }));
@@ -374,6 +431,7 @@ impl SessionManager {
 
         let bus = self.bus.clone();
         let sid = sid.to_string();
+        let host = host.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let out = match ev {
@@ -390,8 +448,13 @@ impl SessionManager {
                         continue;
                     }
                     RexEvent::App(app) => {
+                        let reported = app.is_some();
                         if live.update_program(|p| p.app = app) {
                             bus.ctx.request_repaint();
+                        }
+                        if reported {
+                            live.agent_seen.store(true, Ordering::Release);
+                            bus.request_agent_capture(&sid, &host, &live);
                         }
                         continue;
                     }
@@ -404,6 +467,9 @@ impl SessionManager {
                     RexEvent::Status(s) => {
                         if live.stopped.load(Ordering::Acquire) {
                             continue;
+                        }
+                        if s == SessionStatus::Idle && live.agent_seen.load(Ordering::Acquire) {
+                            bus.request_agent_capture(&sid, &host, &live);
                         }
                         HarnessEvent::StatusChanged(s)
                     }
@@ -466,6 +532,7 @@ impl SessionManager {
         let out_sid = sid.to_string();
         let osc_io = lazy_io;
         let osc_live = live.clone();
+        let osc_host = host.clone();
         let mut osc = Osc7501StreamParser::default();
         let on_output = move |bytes: &[u8]| {
             // Answer OSC 7501 queries before feeding the emulator so our reply
@@ -474,12 +541,20 @@ impl SessionManager {
                 match ev {
                     Osc7501Event::Status(s) => {
                         if !osc_live.stopped.load(Ordering::Acquire) {
+                            if s == SessionStatus::Idle && osc_live.agent_seen.load(Ordering::Acquire) {
+                                bus.request_agent_capture(&out_sid, &osc_host, &osc_live);
+                            }
                             bus.emit(&out_sid, HarnessEvent::StatusChanged(s));
                         }
                     }
                     Osc7501Event::App(app) => {
+                        let reported = app.is_some();
                         if osc_live.update_program(|p| p.app = app) {
                             bus.ctx.request_repaint();
+                        }
+                        if reported {
+                            osc_live.agent_seen.store(true, Ordering::Release);
+                            bus.request_agent_capture(&out_sid, &osc_host, &osc_live);
                         }
                     }
                     Osc7501Event::PromptStart => {
@@ -531,13 +606,28 @@ impl SessionManager {
                 rex,
                 pty: Mutex::new(None),
                 program: Mutex::new(ProgramState::default()),
+                agent_seen: AtomicBool::new(false),
+                agent_probe_in_flight: AtomicBool::new(false),
+                agent_probe_last: Mutex::new(None),
             }),
             feeder,
         )
     }
 
-    /// Ends the harness and its Rex session.
+    /// Ends the harness and its Rex session, first recording which agent
+    /// session it had open so it can be resumed later.
     pub async fn stop(&self, session: &Session, host: &Host) {
+        if let Some(live) = self.terminal(&session.id)
+            && live.is_attached()
+            && live.agent_seen.load(Ordering::Acquire)
+        {
+            let bus = self.bus.clone();
+            let (sid, host) = (session.id.clone(), host.clone());
+            let probe = tokio::task::spawn_blocking(move || bus.capture_agent(&sid, &host));
+            if tokio::time::timeout(AGENT_PROBE_STOP_TIMEOUT, probe).await.is_err() {
+                tracing::warn!("timed out recording the agent session of {}", session.id);
+            }
+        }
         self.bus.notifier.note_stopped(&session.id);
         let live = self.bus.live.lock().expect("live lock").remove(&session.id);
         if let Some(l) = &live {
@@ -658,6 +748,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 worktree_path: None,
                 archived_at: None,
+                agent_session: None,
                 muted: false,
                 created_at: 0,
                 updated_at: 0,
@@ -721,6 +812,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 worktree_path: None,
                 archived_at: None,
+                agent_session: None,
                 muted: false,
                 created_at: 0,
                 updated_at: 0,
@@ -787,6 +879,7 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at: 0,
             updated_at: 0,
@@ -877,6 +970,7 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at: 0,
             updated_at: 0,
@@ -899,5 +993,102 @@ mod tests {
             store.get_session(&sess.id).unwrap().unwrap().status,
             SessionStatus::Finished
         );
+    }
+
+    /// A fake agent (a symlink to `sh` named like the harness) reports itself
+    /// over OSC 7501; the manager probes its process and records, or clears,
+    /// the session's agent binding.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn records_agent_session_when_an_agent_reports_in() {
+        use loom_core::history::HistoryAgent;
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let host = local_host();
+        store.upsert_host(&host).unwrap();
+        store
+            .upsert_workstream(&Workstream {
+                id: "u".into(),
+                title: "u".into(),
+                ticket_id: None,
+                default_host_id: "local".into(),
+                default_cwd: "/tmp".into(),
+                status: WorkstreamStatus::Active,
+                muted: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let bin = std::env::temp_dir().join(format!("loom-agent-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("claude")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("opencode")).unwrap();
+
+        let (mgr, _rx, _sent) = recording_manager(store.clone());
+        let run_agent = async |sid: &str, program: &str, app: &str, extra: &[&str]| {
+            let sess = Session {
+                id: sid.into(),
+                workstream_id: "u".into(),
+                host_id: "local".into(),
+                title: sid.into(),
+                status: SessionStatus::Ready,
+                rex_session_id: None,
+                rex_block_id: None,
+                cwd: "/tmp".into(),
+                worktree_path: None,
+                archived_at: None,
+                agent_session: None,
+                muted: false,
+                created_at: 0,
+                updated_at: 0,
+            };
+            store.upsert_session(&sess).unwrap();
+            let mut argv = vec![
+                bin.join(program).to_string_lossy().into_owned(),
+                "-c".into(),
+                format!(r"printf '\033]7501;state=idle:app={app}\007'; sleep 30; :"),
+            ];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            let spec = ShellSpec {
+                argv,
+                cwd: "/tmp".into(),
+                env: vec![("LOOM_SESSION_ID".into(), sid.into())],
+            };
+            mgr.emit(sid, HarnessEvent::Launched);
+            mgr.start_pty(sid, &host, &spec).unwrap();
+            sess
+        };
+        let binding = |sid: &str| store.get_session(sid).unwrap().unwrap().agent_session;
+        let wait_for = async |sid: &str, want: Option<AgentSession>| {
+            for _ in 0..50 {
+                if binding(sid) == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{sid}: binding {:?}, wanted {want:?}", binding(sid));
+        };
+
+        // `sh -c script --resume <id>` leaves `--resume <id>` in the agent's argv.
+        let claude = run_agent("s-claude", "claude", "claude-code", &["--resume", "claude-xyz"]).await;
+        let want = AgentSession { agent: HistoryAgent::Claude, id: "claude-xyz".into() };
+        wait_for("s-claude", Some(want.clone())).await;
+        // Stopping keeps it, so the archived session can be resumed.
+        mgr.stop(&claude, &host).await;
+        assert_eq!(binding("s-claude"), Some(want));
+
+        // A different agent whose session can't be identified replaces a stale binding.
+        store
+            .upsert_session(&Session { id: "s-oc".into(), ..claude.clone() })
+            .unwrap();
+        let stale = AgentSession { agent: HistoryAgent::Claude, id: "old".into() };
+        store.set_session_agent("s-oc", Some(&stale)).unwrap();
+        // Upserts (like the one run_agent does) leave the binding alone.
+        let oc = run_agent("s-oc", "opencode", "opencode", &[]).await;
+        wait_for("s-oc", None).await;
+        mgr.stop(&oc, &host).await;
+
+        let _ = std::fs::remove_dir_all(&bin);
     }
 }

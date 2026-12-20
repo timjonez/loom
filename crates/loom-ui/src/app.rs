@@ -1462,6 +1462,7 @@ impl LoomApp {
             cwd: effective_cwd,
             worktree_path: None,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at: now,
             updated_at: now,
@@ -1856,6 +1857,7 @@ impl LoomApp {
             cwd,
             worktree_path,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at: now,
             updated_at: now,
@@ -2144,13 +2146,27 @@ impl LoomApp {
         self.reload();
     }
 
-    /// Brings an archived session back into its workstream rail.
+    /// Brings an archived session back into its workstream rail and reopens
+    /// it: the coding-agent session recorded for it is resumed, otherwise a
+    /// blank terminal starts.
     pub fn restore_session(&mut self, sid: &str) {
         if let Err(e) = self.store.set_session_archived(sid, None) {
             self.status_banner = Some(format!("Could not restore session: {e:#}"));
             return;
         }
         self.reload();
+        // The store, not the UI's cached copy: the binding is written in the background.
+        let Some(sess) = self.store.get_session(sid).ok().flatten() else {
+            return;
+        };
+        if self.open_workstream_id.as_deref() == Some(sess.workstream_id.as_str()) {
+            self.select_session(sid);
+        }
+        if sess.status.is_running() || self.manager.terminal(sid).is_some() {
+            return;
+        }
+        let argv = sess.agent_session.as_ref().map(|a| a.resume_argv()).unwrap_or_default();
+        self.launch_session_with_command(sess, argv);
     }
 
     // ---- tracker ----
@@ -3653,6 +3669,53 @@ mod tests {
         assert!(!app.session(&b).unwrap().is_archived());
         assert_eq!(app.visible_workstream_sessions(&wid).len(), 1);
         assert!(app.active_sessions().iter().any(|s| s.id == b));
+    }
+
+    #[test]
+    fn restoring_resumes_the_recorded_agent_session_or_opens_a_terminal() {
+        use loom_core::agent::AgentSession;
+
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().unwrap();
+        for title in ["Agent", "Shell"] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let ids: Vec<String> = app.workstream_sessions(&wid).into_iter().map(|s| s.id).collect();
+        let (agent_sid, shell_sid) = (ids[0].clone(), ids[1].clone());
+
+        // Recorded in the background (by the session manager) after the UI
+        // last reloaded: restore must still see it.
+        let agent = AgentSession { agent: HistoryAgent::OpenCode, id: "ses_abc".into() };
+        app.archive_session(&agent_sid);
+        app.store.set_session_agent(&agent_sid, Some(&agent)).unwrap();
+        app.last_launched_argv = None;
+        app.restore_session(&agent_sid);
+        assert!(!app.session(&agent_sid).unwrap().is_archived());
+        assert_eq!(app.selected_session_id.as_deref(), Some(agent_sid.as_str()));
+        assert_eq!(
+            app.last_launched_argv.as_deref(),
+            Some(["opencode", "--session", "ses_abc"].map(String::from).as_slice())
+        );
+
+        // No recorded agent session: a blank terminal, no guessing.
+        app.archive_session(&shell_sid);
+        app.last_launched_argv = None;
+        app.restore_session(&shell_sid);
+        assert_eq!(app.last_launched_argv.as_deref(), Some(&[][..]));
+
+        let shell = app.session(&shell_sid).unwrap().clone();
+        assert_eq!(crate::views::chats::restore_hint(&shell), "Restore and open a terminal");
+        assert_eq!(
+            crate::views::chats::restore_hint(&app.session(&agent_sid).unwrap().clone()),
+            "Restore and resume its OpenCode session"
+        );
     }
 
     #[test]
