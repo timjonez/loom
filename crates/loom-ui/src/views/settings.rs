@@ -27,7 +27,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     );
                     ui.label(
                         RichText::new(
-                            "Manage appearance, SSH hosts, Rex servers, and issue tracker credentials in one place.",
+                            "Manage appearance, notifications, SSH hosts, Rex servers, and issue tracker credentials in one place.",
                         )
                         .size(12.5)
                         .color(p.text_muted),
@@ -37,6 +37,10 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                     // ── Section 1: Appearance ──────────────────────────────────────
                     render_appearance_section(app, ui, p);
+
+                    ui.add_space(16.0);
+
+                    render_notifications_section(app, ui, p);
 
                     ui.add_space(16.0);
 
@@ -387,6 +391,60 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     }
     if let Some(hid) = confirm_remove_host {
         app.remove_ssh_host(&hid);
+    }
+}
+
+fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Notifications").size(15.0).strong().color(p.text));
+            ui.label(
+                RichText::new(
+                    "Desktop notifications when a session changes state. Click one to open its session (~/.config/loom/notifications.json).",
+                )
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.add_space(12.0);
+
+            let s = &mut app.notification_settings;
+            changed |= ui.checkbox(&mut s.enabled, "Show desktop notifications").changed();
+            ui.add_enabled_ui(s.enabled, |ui| {
+                ui.indent("notification_kinds", |ui| {
+                    changed |= ui
+                        .checkbox(&mut s.needs_you, "A session needs you (a permission prompt or error)")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut s.idle, "A session is ready for its next prompt")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut s.ended, "A session's terminal exits on its own")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut s.skip_visible,
+                            "Skip the session I'm looking at while Loom has focus",
+                        )
+                        .changed();
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "To silence one session or workstream, use Mute in the session header or Mute Notifications on a workstream card.",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        });
+    if changed {
+        app.save_notification_settings();
     }
 }
 

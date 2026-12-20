@@ -1,4 +1,5 @@
 use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
+use crate::notify::{Notifier, NotifyKind, NotifyTarget};
 use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
 use crate::program::ProgramState;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
@@ -83,6 +84,7 @@ struct EventBus {
     live: Arc<Mutex<HashMap<String, Arc<LiveTerminal>>>>,
     event_tx: mpsc::UnboundedSender<(String, HarnessEvent)>,
     broadcast_tx: broadcast::Sender<(String, HarnessEvent)>,
+    notifier: Notifier,
 }
 
 impl EventBus {
@@ -133,10 +135,28 @@ impl EventBus {
         }
         s.updated_at = now;
         let _ = self.store.upsert_session(&s);
-        if s.status != before
-            && matches!(s.status, SessionStatus::NeedsYou | SessionStatus::Idle)
-        {
-            send_desktop_notification(&s.title, s.status);
+        if matches!(event, HarnessEvent::Launched) {
+            self.notifier.note_launched(session_id);
+        }
+        if s.status == before {
+            return;
+        }
+        let kind = match event {
+            HarnessEvent::StatusChanged(_) => NotifyKind::for_transition(s.status, false),
+            HarnessEvent::Exited(_) => NotifyKind::for_transition(s.status, true),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let workstream = self.store.get_workstream(&s.workstream_id).ok().flatten();
+            self.notifier.notify(
+                kind,
+                NotifyTarget {
+                    session_id: &s.id,
+                    session_title: &s.title,
+                    workstream_title: workstream.as_ref().map_or("", |w| w.title.as_str()),
+                    muted: s.muted || workstream.as_ref().is_some_and(|w| w.muted),
+                },
+            );
         }
     }
 }
@@ -145,12 +165,26 @@ pub struct SessionManager {
     bus: Arc<EventBus>,
     control_sock: Mutex<Option<PathBuf>>,
     next_term_id: AtomicU64,
+    notification_clicks: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
 
 impl SessionManager {
+    /// A manager that shows desktop notifications.
     pub fn new(
         store: SqliteStore,
         ctx: egui::Context,
+    ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
+        let (click_tx, click_rx) = mpsc::unbounded_channel();
+        let notifier = Notifier::desktop(ctx.clone(), click_tx);
+        let (mgr, event_rx) = Self::with_notifier(store, ctx, notifier);
+        *mgr.notification_clicks.lock().expect("clicks lock") = Some(click_rx);
+        (mgr, event_rx)
+    }
+
+    pub fn with_notifier(
+        store: SqliteStore,
+        ctx: egui::Context,
+        notifier: Notifier,
     ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (broadcast_tx, _) = broadcast::channel(256);
@@ -161,12 +195,14 @@ impl SessionManager {
             live,
             event_tx,
             broadcast_tx,
+            notifier,
         });
         (
             Self {
                 bus,
                 control_sock: Mutex::new(None),
                 next_term_id: AtomicU64::new(1),
+                notification_clicks: Mutex::new(None),
             },
             event_rx,
         )
@@ -174,6 +210,15 @@ impl SessionManager {
 
     pub fn store(&self) -> &SqliteStore {
         &self.bus.store
+    }
+
+    pub fn notifier(&self) -> &Notifier {
+        &self.bus.notifier
+    }
+
+    /// Session ids of clicked notifications. Only the first call gets them.
+    pub fn take_notification_clicks(&self) -> Option<mpsc::UnboundedReceiver<String>> {
+        self.notification_clicks.lock().expect("clicks lock").take()
     }
 
     pub fn set_control_socket(&self, path: Option<PathBuf>) {
@@ -471,6 +516,7 @@ impl SessionManager {
 
     /// Ends the harness and its Rex session.
     pub async fn stop(&self, session: &Session, host: &Host) {
+        self.bus.notifier.note_stopped(&session.id);
         let live = self.bus.live.lock().expect("live lock").remove(&session.id);
         if let Some(l) = &live {
             l.kill_pty();
@@ -538,22 +584,91 @@ impl TermIo for LazyIo {
     }
 }
 
-fn send_desktop_notification(title: &str, status: SessionStatus) {
-    let summary = match status {
-        SessionStatus::NeedsYou => format!("Loom · Needs you: {title}"),
-        SessionStatus::Idle => format!("Loom · Ready for you: {title}"),
-        _ => return,
-    };
-    let _ = std::process::Command::new("notify-send")
-        .args(["-a", "Loom", &summary])
-        .spawn();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify::DesktopNotification;
     use loom_core::hosts::local_host;
     use loom_core::models::{Workstream, WorkstreamStatus};
+
+    type Sent = Arc<Mutex<Vec<DesktopNotification>>>;
+
+    fn recording_manager(
+        store: SqliteStore,
+    ) -> (SessionManager, mpsc::UnboundedReceiver<(String, HarnessEvent)>, Sent) {
+        let sent: Sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+        let notifier = Notifier::new(Box::new(move |n| sink.lock().unwrap().push(n)));
+        let (mgr, rx) = SessionManager::with_notifier(store, egui::Context::default(), notifier);
+        (mgr, rx, sent)
+    }
+
+    fn kinds(sent: &Sent) -> Vec<NotifyKind> {
+        sent.lock().unwrap().iter().map(|n| n.kind).collect()
+    }
+
+    #[test]
+    fn notifies_on_transitions_but_not_when_muted_or_stopped() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.upsert_host(&local_host()).unwrap();
+        store
+            .upsert_workstream(&Workstream {
+                id: "u".into(),
+                title: "Fix CI".into(),
+                ticket_id: None,
+                default_host_id: "local".into(),
+                default_cwd: "/tmp".into(),
+                status: WorkstreamStatus::Active,
+                muted: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        store
+            .upsert_session(&Session {
+                id: "s".into(),
+                workstream_id: "u".into(),
+                host_id: "local".into(),
+                title: "Tests".into(),
+                status: SessionStatus::Ready,
+                rex_session_id: None,
+                rex_block_id: None,
+                cwd: "/tmp".into(),
+                worktree_path: None,
+                archived_at: None,
+                muted: false,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+        let (mgr, _rx, sent) = recording_manager(store.clone());
+        let ev = |e: HarnessEvent| mgr.apply_event("s", &e);
+
+        ev(HarnessEvent::Launched);
+        ev(HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
+        ev(HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
+        ev(HarnessEvent::StatusChanged(SessionStatus::Working));
+        ev(HarnessEvent::StatusChanged(SessionStatus::Idle));
+        assert_eq!(kinds(&sent), vec![NotifyKind::NeedsYou, NotifyKind::Idle], "repeats don't renotify");
+        assert_eq!(sent.lock().unwrap()[0].body, "Fix CI");
+
+        store.set_session_muted("s", true).unwrap();
+        ev(HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
+        store.set_session_muted("s", false).unwrap();
+        store.set_workstream_muted("u", true).unwrap();
+        ev(HarnessEvent::StatusChanged(SessionStatus::Idle));
+        store.set_workstream_muted("u", false).unwrap();
+        assert_eq!(kinds(&sent).len(), 2, "muted session or workstream stays quiet");
+
+        mgr.notifier().note_stopped("s");
+        ev(HarnessEvent::Exited(0));
+        ev(HarnessEvent::Exited(143));
+        assert_eq!(kinds(&sent).len(), 2, "a user stop isn't news");
+
+        ev(HarnessEvent::Launched);
+        ev(HarnessEvent::Exited(1));
+        assert_eq!(kinds(&sent).last(), Some(&NotifyKind::Failed));
+    }
 
     #[test]
     fn status_follows_runs_and_ignores_reports_after_exit() {
@@ -567,6 +682,7 @@ mod tests {
                 default_host_id: "local".into(),
                 default_cwd: "/tmp".into(),
                 status: WorkstreamStatus::Active,
+                muted: false,
                 created_at: 0,
                 updated_at: 0,
             })
@@ -583,11 +699,12 @@ mod tests {
                 cwd: "/tmp".into(),
                 worktree_path: None,
                 archived_at: None,
+                muted: false,
                 created_at: 0,
                 updated_at: 0,
             })
             .unwrap();
-        let (mgr, _rx) = SessionManager::new(store.clone(), egui::Context::default());
+        let (mgr, _rx, _sent) = recording_manager(store.clone());
         let status = || store.get_session("s").unwrap().unwrap().status;
 
         mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::Working));
@@ -632,6 +749,7 @@ mod tests {
                 default_host_id: "local".into(),
                 default_cwd: "/tmp".into(),
                 status: WorkstreamStatus::Active,
+                muted: false,
                 created_at: 0,
                 updated_at: 0,
             })
@@ -647,12 +765,13 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            muted: false,
             created_at: 0,
             updated_at: 0,
         };
         store.upsert_session(&sess).unwrap();
 
-        let (mgr, mut rx) = SessionManager::new(store.clone(), egui::Context::default());
+        let (mgr, mut rx, _sent) = recording_manager(store.clone());
         mgr.emit(&sess.id, HarnessEvent::Launched);
 
         // Mirrors how harnesses like `agy` probe OSC 7501 support in a PTY:

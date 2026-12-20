@@ -1,11 +1,13 @@
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
     SessionCreateParams, SessionIdParams, SessionListParams, SessionReadParams, SessionReadResult,
-    SessionSendParams, SessionView, SessionWaitParams, SessionWaitResult, WorkstreamCreateParams,
-    WorkstreamDetail, WorkstreamGetParams, WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult,
+    SessionSendParams, SessionUpdateParams, SessionView, SessionWaitParams, SessionWaitResult,
+    WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamDetail,
+    WorkstreamGetParams, WorkstreamLinkParams, WorkstreamListParams, WorkstreamTicketParams,
+    WorkstreamUnlinkParams, WorkstreamUpdateParams, WorkstreamView, WhoamiParams, WhoamiResult,
 };
 use loom_core::hosts::local_host;
-use loom_core::models::SessionStatus;
+use loom_core::models::{SessionStatus, WorkstreamLinkKind, WorkstreamStatus};
 use loom_core::store::SqliteStore;
 use loom_harness::control::start_control_server;
 use loom_harness::manager::{HarnessEvent, SessionManager};
@@ -151,6 +153,183 @@ async fn control_server_workstream_session_crud_and_whoami() {
     drop(handle);
     assert!(!sock.exists(), "socket file should be removed on drop");
     assert!(mgr.control_socket().is_none());
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn unlaunched(workstream_id: &str, title: &str, use_worktree: bool) -> SessionCreateParams {
+    SessionCreateParams {
+        workstream_id: workstream_id.into(),
+        title: Some(title.into()),
+        host_id: None,
+        cwd: None,
+        use_worktree,
+        command: Vec::new(),
+        launch: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_server_edits_links_archives_and_deletes_workstreams() {
+    let mgr = setup_manager();
+    let store = mgr.store().clone();
+    store
+        .upsert_ticket(&loom_core::models::Ticket {
+            id: "linear:1".into(),
+            provider: "linear".into(),
+            external_id: Some("1".into()),
+            external_key: "ENG-1".into(),
+            title: "Ticket".into(),
+            description: String::new(),
+            status: "Todo".into(),
+            project: None,
+            priority: None,
+            assignee: None,
+            labels: Vec::new(),
+            url: None,
+            updated_at: 1,
+        })
+        .unwrap();
+    let repo = std::env::temp_dir().join(format!("loom-ctl-repo-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let repo_s = repo.to_string_lossy().into_owned();
+
+    let sock = temp_socket_path("manage");
+    let _handle = start_control_server(sock.clone(), mgr.clone(), Arc::new(|| {})).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock).unwrap();
+        let create = |client: &mut ControlClient, title: &str| -> WorkstreamView {
+            client
+                .call(
+                    "workstream.create",
+                    &WorkstreamCreateParams { title: title.into(), host_id: None, cwd: repo_s.clone() },
+                )
+                .unwrap()
+        };
+        let a = create(&mut client, "A");
+        let b = create(&mut client, "B");
+
+        // Update only what's given; mute rides along.
+        let a2: WorkstreamView = client
+            .call(
+                "workstream.update",
+                &WorkstreamUpdateParams {
+                    workstream_id: a.id.clone(),
+                    title: Some("  Renamed  ".into()),
+                    muted: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(a2.title, "Renamed");
+        assert_eq!(a2.default_cwd, a.default_cwd);
+        assert!(a2.muted);
+        let empty = WorkstreamUpdateParams {
+            workstream_id: a.id.clone(),
+            title: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(client.call::<_, WorkstreamView>("workstream.update", &empty).is_err());
+        let bad_host = WorkstreamUpdateParams {
+            workstream_id: a.id.clone(),
+            host_id: Some("ssh:nope".into()),
+            ..Default::default()
+        };
+        assert!(client.call::<_, WorkstreamView>("workstream.update", &bad_host).is_err());
+
+        // Tickets attach by key and detach.
+        let attach = |ticket: Option<&str>| WorkstreamTicketParams {
+            workstream_id: a.id.clone(),
+            ticket: ticket.map(Into::into),
+        };
+        let t: WorkstreamView = client.call("workstream.set_ticket", &attach(Some("eng-1"))).unwrap();
+        assert_eq!(t.ticket_id.as_deref(), Some("linear:1"));
+        assert!(client.call::<_, WorkstreamView>("workstream.set_ticket", &attach(Some("ENG-404"))).is_err());
+        let t: WorkstreamView = client.call("workstream.set_ticket", &attach(None)).unwrap();
+        assert_eq!(t.ticket_id, None);
+
+        // Links, then unlink from the other side.
+        let _: Value = client
+            .call(
+                "workstream.link",
+                &WorkstreamLinkParams {
+                    from_workstream_id: a.id.clone(),
+                    to_workstream_id: b.id.clone(),
+                    kind: WorkstreamLinkKind::Blocks,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.list_workstream_links().unwrap().len(), 1);
+        let _: Value = client
+            .call(
+                "workstream.unlink",
+                &WorkstreamUnlinkParams { workstream_id: b.id.clone(), other_workstream_id: a.id.clone() },
+            )
+            .unwrap();
+        assert!(store.list_workstream_links().unwrap().is_empty());
+
+        // Sessions rename and mute.
+        let s: SessionView = client.call("session.create", &unlaunched(&a.id, "S", false)).unwrap();
+        let s: SessionView = client
+            .call(
+                "session.update",
+                &SessionUpdateParams { session_id: s.id, title: Some("Tests".into()), muted: Some(true) },
+            )
+            .unwrap();
+        assert_eq!(s.title, "Tests");
+        assert!(s.muted);
+
+        // Archive removes clean worktrees and keeps dirty ones.
+        let clean: SessionView = client.call("session.create", &unlaunched(&a.id, "clean", true)).unwrap();
+        let dirty: SessionView = client.call("session.create", &unlaunched(&a.id, "dirty", true)).unwrap();
+        let clean_wt = clean.worktree_path.clone().unwrap();
+        let dirty_wt = dirty.worktree_path.clone().unwrap();
+        std::fs::write(std::path::Path::new(&dirty_wt).join("wip.txt"), "wip").unwrap();
+        let res: WorkstreamArchiveResult = client
+            .call(
+                "workstream.archive",
+                &WorkstreamArchiveParams { workstream_id: a.id.clone(), keep_worktrees: false },
+            )
+            .unwrap();
+        assert_eq!(res.workstream.status, WorkstreamStatus::Archived);
+        assert_eq!(res.removed_worktrees, vec![clean_wt.clone()]);
+        assert_eq!(res.kept_worktrees.len(), 1);
+        assert!(res.kept_worktrees[0].contains("uncommitted"), "{:?}", res.kept_worktrees);
+        assert!(!std::path::Path::new(&clean_wt).exists());
+        assert!(std::path::Path::new(&dirty_wt).exists());
+        assert_eq!(store.get_session(&clean.id).unwrap().unwrap().worktree_path, None);
+
+        let back: WorkstreamView = client
+            .call("workstream.unarchive", &WorkstreamGetParams { workstream_id: a.id.clone() })
+            .unwrap();
+        assert_eq!(back.status, WorkstreamStatus::Active);
+
+        // Delete reports what it left on disk.
+        let del: Value = client
+            .call("workstream.delete", &WorkstreamGetParams { workstream_id: a.id.clone() })
+            .unwrap();
+        assert_eq!(del["deleted"], true);
+        assert_eq!(del["worktrees_left_on_disk"], json!([dirty_wt]));
+        assert!(store.get_workstream(&a.id).unwrap().is_none());
+        assert!(store.list_sessions(Some(&a.id)).unwrap().is_empty());
+        assert!(store.get_workstream(&b.id).unwrap().is_some());
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(repo);
 }
 
 #[tokio::test]

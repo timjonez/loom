@@ -18,6 +18,8 @@ pub enum SessionListAction {
     Restore(String),
     /// Show or hide the archived-sessions section.
     ToggleArchived,
+    Rename(String),
+    ToggleMute(String),
 }
 
 /// Session cards for a workstream's left rail: visible sessions first, then a
@@ -155,11 +157,14 @@ pub(crate) fn render_session_card(
                                 )
                                 .truncate(),
                             );
-                            let status = if is_archived {
+                            let mut status = if is_archived {
                                 format!("{} · Archived", host)
                             } else {
                                 format!("{} · {}", host, sess.status.display_label())
                             };
+                            if sess.muted {
+                                status.push_str(" · Muted");
+                            }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 if let Some(program) = &program {
@@ -227,6 +232,27 @@ pub(crate) fn render_session_card(
         } else if card_resp.clicked() {
             action = Some(SessionListAction::Select(sess.id.clone()));
         }
+        card_resp.context_menu(|ui| {
+            if ui.button("Rename…").clicked() {
+                action = Some(SessionListAction::Rename(sess.id.clone()));
+                ui.close_menu();
+            }
+            let mute = if sess.muted { "Unmute Notifications" } else { "Mute Notifications" };
+            if ui.button(mute).clicked() {
+                action = Some(SessionListAction::ToggleMute(sess.id.clone()));
+                ui.close_menu();
+            }
+            ui.separator();
+            let (label, act) = if is_archived {
+                ("Restore", SessionListAction::Restore(sess.id.clone()))
+            } else {
+                ("Archive", SessionListAction::Archive(sess.id.clone()))
+            };
+            if ui.button(label).clicked() {
+                action = Some(act);
+                ui.close_menu();
+            }
+        });
     });
 
     (action, card_rect, btn_rect)
@@ -251,10 +277,23 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&sess.title).size(17.5).strong().color(p.text));
+                        let title = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&sess.title).size(17.5).strong().color(p.text),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Double-click to rename");
+                        if title.double_clicked() {
+                            app.open_rename_session(&sess.id);
+                        }
                         status_pill(ui, sess.status, None, p);
                         if sess.is_archived() {
                             pill_badge(ui, "archived", p.text_muted, p.surface);
+                        }
+                        if sess.muted {
+                            pill_badge(ui, "muted", p.text_muted, p.surface);
                         }
                     });
                     ui.add_space(4.0);
@@ -280,6 +319,14 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                     };
                     if secondary_button(ui, label, p).on_hover_text(hint).clicked() {
                         app.toggle_session_fullscreen();
+                    }
+                    let (label, hint) = if sess.muted {
+                        ("Unmute", "Turn desktop notifications for this session back on")
+                    } else {
+                        ("Mute", "Turn off desktop notifications for this session")
+                    };
+                    if secondary_button(ui, label, p).on_hover_text(hint).clicked() {
+                        app.toggle_session_muted(&sess.id);
                     }
                     if running {
                         if secondary_button(ui, "Stop", p).clicked() {

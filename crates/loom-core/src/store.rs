@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -47,6 +47,7 @@ CREATE TABLE workstreams (
     default_host_id TEXT NOT NULL REFERENCES hosts(id),
     default_cwd TEXT NOT NULL,
     status TEXT NOT NULL,
+    muted INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -72,6 +73,7 @@ CREATE TABLE sessions (
     cwd TEXT NOT NULL,
     worktree_path TEXT,
     archived_at INTEGER,
+    muted INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -89,8 +91,11 @@ CREATE TABLE IF NOT EXISTS graph_positions (
 "#;
 
 const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
+/// What `get`/`list` read: the upserted columns plus `muted`, which only
+/// its own setter writes.
+const SESSION_READ_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at, muted";
 const WORKSTREAM_COLS: &str =
-    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at";
+    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted";
 const TICKET_COLS: &str =
     "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at";
 
@@ -338,6 +343,35 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Turns desktop notifications off (`true`) or on for a whole workstream.
+    /// Upserts never touch `muted`.
+    pub fn set_workstream_muted(&self, workstream_id: &str, muted: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE workstreams SET muted = ?1 WHERE id = ?2",
+            params![muted as i64, workstream_id],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a workstream with its sessions, links and graph positions.
+    /// Worktrees on disk are left alone.
+    pub fn delete_workstream(&self, workstream_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM graph_positions WHERE kind = 'session' AND node_id IN (SELECT id FROM sessions WHERE workstream_id = ?1)",
+            params![workstream_id],
+        )?;
+        tx.execute(
+            "DELETE FROM graph_positions WHERE kind = 'unit' AND node_id = ?1",
+            params![workstream_id],
+        )?;
+        tx.execute("DELETE FROM workstreams WHERE id = ?1", params![workstream_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---- workstream links ----
 
     /// Adds or updates the link between two workstreams. Any existing link in the
@@ -428,7 +462,7 @@ impl SqliteStore {
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.query_row(
-            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
+            &format!("SELECT {SESSION_READ_COLS} FROM sessions WHERE id = ?1"),
             params![id],
             map_session,
         )
@@ -442,13 +476,13 @@ impl SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock");
         if let Some(uid) = workstream_id {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {SESSION_COLS} FROM sessions WHERE workstream_id = ?1 ORDER BY created_at ASC"
+                "SELECT {SESSION_READ_COLS} FROM sessions WHERE workstream_id = ?1 ORDER BY created_at ASC"
             ))?;
             let rows = stmt.query_map(params![uid], map_session)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         } else {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {SESSION_COLS} FROM sessions ORDER BY updated_at DESC"
+                "SELECT {SESSION_READ_COLS} FROM sessions ORDER BY updated_at DESC"
             ))?;
             let rows = stmt.query_map([], map_session)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -471,6 +505,17 @@ impl SqliteStore {
         conn.execute(
             "UPDATE sessions SET archived_at = ?1 WHERE id = ?2",
             params![archived_at, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Turns desktop notifications off (`true`) or on for one session.
+    /// Upserts never touch `muted`.
+    pub fn set_session_muted(&self, session_id: &str, muted: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE sessions SET muted = ?1 WHERE id = ?2",
+            params![muted as i64, session_id],
         )?;
         Ok(())
     }
@@ -574,6 +619,7 @@ fn map_workstream(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workstream> {
         status: WorkstreamStatus::from_str(&r.get::<_, String>(5)?),
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
+        muted: r.get::<_, i64>(8)? != 0,
     })
 }
 
@@ -591,6 +637,7 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         archived_at: r.get(11)?,
+        muted: r.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -736,6 +783,22 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version == 6 {
         let tx = conn.transaction()?;
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 7;")?;
+        tx.commit()?;
+    }
+
+    // v8: per-session and per-workstream notification mutes.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 7 {
+        let session_muted = table_has_column(conn, "sessions", "muted")?;
+        let workstream_muted = table_has_column(conn, "workstreams", "muted")?;
+        let tx = conn.transaction()?;
+        if !session_muted {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !workstream_muted {
+            tx.execute_batch("ALTER TABLE workstreams ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -805,6 +868,7 @@ mod tests {
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             status: WorkstreamStatus::Active,
+            muted: false,
             created_at: 1,
             updated_at: 1,
         }
@@ -822,6 +886,7 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            muted: false,
             created_at: 1,
             updated_at: 1,
         }
@@ -967,6 +1032,7 @@ mod tests {
             ticket_id: None,
             title: "Test Workstream".into(),
             status: WorkstreamStatus::Active,
+            muted: false,
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             created_at: 1,
@@ -985,6 +1051,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 worktree_path: None,
                 archived_at: None,
+                muted: false,
                 created_at: 1,
                 updated_at: 1,
             })
@@ -1229,5 +1296,121 @@ mod tests {
 
         store.set_session_archived("s1", None).unwrap();
         assert_eq!(store.get_session("s1").unwrap().unwrap().archived_at, None);
+    }
+
+    #[test]
+    fn mutes_persist_and_survive_upserts() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_session(&session("s1", "a")).unwrap();
+        assert!(!store.get_session("s1").unwrap().unwrap().muted);
+        assert!(!store.get_workstream("a").unwrap().unwrap().muted);
+
+        store.set_session_muted("s1", true).unwrap();
+        store.set_workstream_muted("a", true).unwrap();
+        store
+            .upsert_session(&Session { title: "renamed".into(), ..session("s1", "a") })
+            .unwrap();
+        store
+            .upsert_workstream(&Workstream { title: "Renamed".into(), ..workstream("a", None) })
+            .unwrap();
+        assert!(store.get_session("s1").unwrap().unwrap().muted);
+        assert!(store.list_sessions(None).unwrap()[0].muted);
+        let w = store.get_workstream("a").unwrap().unwrap();
+        assert_eq!(w.title, "Renamed");
+        assert!(w.muted);
+        assert!(store.list_workstreams(false).unwrap()[0].muted);
+
+        store.set_session_muted("s1", false).unwrap();
+        assert!(!store.get_session("s1").unwrap().unwrap().muted);
+    }
+
+    #[test]
+    fn deleting_workstream_removes_sessions_links_and_positions() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_workstream(&workstream("b", None)).unwrap();
+        store.upsert_session(&session("s1", "a")).unwrap();
+        store.upsert_session(&session("s2", "b")).unwrap();
+        store
+            .upsert_workstream_link(&WorkstreamLink {
+                from_workstream_id: "a".into(),
+                to_workstream_id: "b".into(),
+                kind: WorkstreamLinkKind::Blocks,
+            })
+            .unwrap();
+        store.set_hub_position("a", [1.0, 2.0]).unwrap();
+        store.set_hub_position("b", [3.0, 4.0]).unwrap();
+        store.set_satellite_offset("s1", [5.0, 6.0]).unwrap();
+        store.set_satellite_offset("s2", [7.0, 8.0]).unwrap();
+
+        store.delete_workstream("a").unwrap();
+        assert!(store.get_workstream("a").unwrap().is_none());
+        assert!(store.get_session("s1").unwrap().is_none());
+        assert!(store.get_session("s2").unwrap().is_some());
+        assert!(store.list_workstream_links().unwrap().is_empty());
+        let pos = store.load_graph_positions().unwrap();
+        assert_eq!(pos.hubs.keys().collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(pos.satellites.keys().collect::<Vec<_>>(), vec!["s2"]);
+    }
+
+    #[test]
+    fn migrates_v7_to_v8_adds_mutes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(TICKETS_SQL).unwrap();
+        conn.execute_batch(GRAPH_POSITIONS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE workstreams (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                ticket_id TEXT UNIQUE REFERENCES tickets(id) ON DELETE SET NULL,
+                default_host_id TEXT NOT NULL REFERENCES hosts(id),
+                default_cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE workstream_links (
+                from_workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+                to_workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                PRIMARY KEY (from_workstream_id, to_workstream_id)
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+                host_id TEXT NOT NULL REFERENCES hosts(id),
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                rex_session_id TEXT,
+                rex_block_id TEXT,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                archived_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO hosts VALUES ('local', 'Local', 'local', NULL, 1, '/tmp');
+            INSERT INTO workstreams VALUES ('a', 'A', NULL, 'local', '/tmp', 'active', 1, 1);
+            INSERT INTO sessions VALUES ('s1', 'a', 'local', 'S', 'idle', NULL, NULL, '/tmp', NULL, NULL, 1, 2);
+            PRAGMA user_version = 7;
+            "#,
+        )
+        .unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+        let v: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert!(!store.get_session("s1").unwrap().unwrap().muted);
+        assert!(!store.get_workstream("a").unwrap().unwrap().muted);
+        store.set_workstream_muted("a", true).unwrap();
+        assert!(store.get_workstream("a").unwrap().unwrap().muted);
     }
 }

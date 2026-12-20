@@ -18,6 +18,10 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let mut add_session: Option<String> = None;
     let mut link: Option<String> = None;
     let mut archive: Option<String> = None;
+    let mut edit: Option<String> = None;
+    let mut toggle_mute: Option<String> = None;
+    let mut unarchive: Option<String> = None;
+    let mut delete: Option<String> = None;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Frame::NONE
@@ -80,8 +84,21 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             add_session = Some(workstream.id.clone());
                                             ui.close_menu();
                                         }
+                                        if ui.button("Edit…").clicked() {
+                                            edit = Some(workstream.id.clone());
+                                            ui.close_menu();
+                                        }
                                         if ui.button("Link to Workstream…").clicked() {
                                             link = Some(workstream.id.clone());
+                                            ui.close_menu();
+                                        }
+                                        let mute_label = if workstream.muted {
+                                            "Unmute Notifications"
+                                        } else {
+                                            "Mute Notifications"
+                                        };
+                                        if ui.button(mute_label).clicked() {
+                                            toggle_mute = Some(workstream.id.clone());
                                             ui.close_menu();
                                         }
                                         ui.separator();
@@ -89,6 +106,13 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             archive = Some(workstream.id.clone());
                                             ui.close_menu();
                                         }
+                                    } else if ui.button("Unarchive").clicked() {
+                                        unarchive = Some(workstream.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Delete…").clicked() {
+                                        delete = Some(workstream.id.clone());
+                                        ui.close_menu();
                                     }
                                 });
                             }
@@ -111,6 +135,18 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     }
     if let Some(uid) = archive {
         app.open_archive(&uid);
+    }
+    if let Some(uid) = edit {
+        app.open_edit_workstream(&uid);
+    }
+    if let Some(uid) = toggle_mute {
+        app.toggle_workstream_muted(&uid);
+    }
+    if let Some(uid) = unarchive {
+        app.unarchive_workstream(&uid);
+    }
+    if let Some(uid) = delete {
+        app.pending_delete_workstream_id = Some(uid);
     }
 }
 
@@ -279,6 +315,9 @@ fn render_workstream_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, workstr
                 }
                 if archived {
                     pill_badge(ui, "Archived", p.text_muted, p.elevated);
+                }
+                if workstream.muted {
+                    pill_badge(ui, "Muted", p.text_muted, p.elevated);
                 }
                 if needs_you > 0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -485,6 +524,9 @@ fn render_workstream_detail(
                     if archived {
                         pill_badge(ui, "Archived", p.text_muted, p.elevated);
                     }
+                    if workstream.muted {
+                        pill_badge(ui, "Muted", p.text_muted, p.elevated);
+                    }
                     ui.add(
                         egui::Label::new(
                             RichText::new(&workstream.title).size(17.0).strong().color(p.text),
@@ -496,6 +538,9 @@ fn render_workstream_detail(
                     if archived {
                         if primary_button(ui, "Unarchive", p).clicked() {
                             app.unarchive_workstream(workstream_id);
+                        }
+                        if secondary_button(ui, "Delete…", p).clicked() {
+                            app.pending_delete_workstream_id = Some(workstream_id.to_string());
                         }
                     } else {
                         if ticket.is_some() {
@@ -509,6 +554,12 @@ fn render_workstream_detail(
                         }
                         if secondary_button(ui, "Link…", p).clicked() {
                             app.open_link_form(workstream_id, None);
+                        }
+                        if secondary_button(ui, "Edit…", p)
+                            .on_hover_text("Rename, change defaults, mute or delete")
+                            .clicked()
+                        {
+                            app.open_edit_workstream(workstream_id);
                         }
                         if secondary_button(ui, "Archive…", p).clicked() {
                             app.open_archive(workstream_id);
@@ -601,6 +652,8 @@ fn render_workstream_detail(
         Some(chats::SessionListAction::ToggleArchived) => {
             app.show_archived_sessions = !app.show_archived_sessions;
         }
+        Some(chats::SessionListAction::Rename(sid)) => app.open_rename_session(&sid),
+        Some(chats::SessionListAction::ToggleMute(sid)) => app.toggle_session_muted(&sid),
         None => {}
     }
 
