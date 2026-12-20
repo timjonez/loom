@@ -8,6 +8,7 @@ use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
 use loom_core::control::resolve_socket_path;
+use loom_core::dirs::{DirListing, list_dirs};
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
@@ -51,6 +52,42 @@ pub enum UiEvent {
         ticket_id: String,
         result: Result<TicketDetails, String>,
     },
+    DirectoryPicked {
+        target: DirPickTarget,
+        host_id: String,
+        path: String,
+    },
+    DirListed {
+        request: u64,
+        result: Result<DirListing, String>,
+    },
+}
+
+/// Which form a folder-picker result should be written into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirPickTarget {
+    #[default]
+    NewWorkstream,
+    AddSession,
+}
+
+/// In-app directory browser for hosts the native picker can't see (SSH).
+#[derive(Default)]
+pub struct DirBrowser {
+    pub open: bool,
+    pub target: DirPickTarget,
+    pub host_id: String,
+    /// Resolved path of the current listing; empty until the first one lands.
+    pub path: String,
+    /// Editable path box; Enter navigates to it.
+    pub path_input: String,
+    pub dirs: Vec<String>,
+    pub filter: String,
+    pub show_hidden: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Id of the newest listing request; older responses are dropped.
+    pub request: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +242,7 @@ pub struct LoomApp {
     pub status_banner: Option<String>,
     pub new_workstream: NewWorkstreamForm,
     pub add_session: AddSessionForm,
+    pub dir_browser: DirBrowser,
     pub link_form: LinkWorkstreamForm,
     pub attach_form: AttachTicketForm,
     pub archive_form: ArchiveForm,
@@ -344,6 +382,7 @@ impl LoomApp {
             status_banner: None,
             new_workstream: NewWorkstreamForm::default(),
             add_session: AddSessionForm::default(),
+            dir_browser: DirBrowser::default(),
             link_form: LinkWorkstreamForm::default(),
             attach_form: AttachTicketForm::default(),
             archive_form: ArchiveForm::default(),
@@ -621,6 +660,133 @@ impl LoomApp {
             .flatten()
     }
 
+    pub fn is_local_host(&self, host_id: &str) -> bool {
+        self.host(host_id).map(|h| h.kind) == Some(HostKind::Local)
+    }
+
+    /// The form a picker writes into, as (open, host_id, cwd).
+    fn dir_target_form(&mut self, target: DirPickTarget) -> (bool, &str, &mut String) {
+        match target {
+            DirPickTarget::NewWorkstream => {
+                let f = &mut self.new_workstream;
+                (f.open, &f.host_id, &mut f.cwd)
+            }
+            DirPickTarget::AddSession => {
+                let f = &mut self.add_session;
+                (f.open, &f.host_id, &mut f.cwd)
+            }
+        }
+    }
+
+    /// Browses for the target form's directory on its host: the native picker
+    /// for local hosts, the in-app SSH browser otherwise.
+    pub fn browse_directory(&mut self, target: DirPickTarget, ctx: &egui::Context) {
+        let (_, host_id, cwd) = self.dir_target_form(target);
+        let (host_id, start) = (host_id.to_string(), cwd.clone());
+        if self.is_local_host(&host_id) {
+            self.pick_local_directory(target, host_id, &start, ctx);
+        } else {
+            self.open_dir_browser(target, host_id, &start);
+        }
+    }
+
+    /// Opens the native folder picker off the UI thread, starting at `start`
+    /// when it exists. The choice arrives as `DirectoryPicked`.
+    fn pick_local_directory(
+        &self,
+        target: DirPickTarget,
+        host_id: String,
+        start: &str,
+        ctx: &egui::Context,
+    ) {
+        let tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let start = Path::new(start.trim()).to_path_buf();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose directory");
+            if start.is_dir() {
+                dialog = dialog.set_directory(&start);
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                let path = dir.to_string_lossy().into_owned();
+                let _ = tx.blocking_send(UiEvent::DirectoryPicked { target, host_id, path });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn open_dir_browser(&mut self, target: DirPickTarget, host_id: String, start: &str) {
+        self.dir_browser = DirBrowser {
+            open: true,
+            target,
+            host_id,
+            request: self.dir_browser.request,
+            ..DirBrowser::default()
+        };
+        self.dir_browser_navigate(start.trim().to_string());
+    }
+
+    /// Lists `path` on the browser's host in the background. On failure the
+    /// previous listing stays and the error is shown.
+    pub fn dir_browser_navigate(&mut self, path: String) {
+        let Some(host) = self.host(&self.dir_browser.host_id).cloned() else {
+            self.dir_browser.error = Some("Host no longer exists.".into());
+            return;
+        };
+        let b = &mut self.dir_browser;
+        b.request += 1;
+        b.loading = true;
+        b.error = None;
+        b.path_input = path.clone();
+        let request = b.request;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || list_dirs(&host, &path))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(UiEvent::DirListed { request, result }).await;
+        });
+    }
+
+    pub fn apply_dir_listing(&mut self, request: u64, result: Result<DirListing, String>) {
+        let b = &mut self.dir_browser;
+        if !b.open || request != b.request {
+            return;
+        }
+        b.loading = false;
+        match result {
+            Ok(listing) => {
+                b.path_input = listing.path.clone();
+                b.path = listing.path;
+                b.dirs = listing.dirs;
+                b.filter.clear();
+            }
+            Err(e) => {
+                b.path_input = b.path.clone();
+                b.error = Some(e);
+            }
+        }
+    }
+
+    /// Uses the browser's current directory for its form and closes it.
+    pub fn dir_browser_select(&mut self) {
+        let b = std::mem::take(&mut self.dir_browser);
+        self.dir_browser.request = b.request;
+        if !b.path.is_empty() {
+            self.apply_picked_directory(b.target, &b.host_id, b.path);
+        }
+    }
+
+    /// Writes a picked directory into its form, ignoring it if the form was
+    /// closed or switched to another host while picking.
+    pub fn apply_picked_directory(&mut self, target: DirPickTarget, host_id: &str, path: String) {
+        let (open, form_host, cwd) = self.dir_target_form(target);
+        if open && form_host == host_id {
+            *cwd = path;
+        }
+    }
+
     // ---- event loop ----
 
     pub fn poll_events(&mut self) {
@@ -662,6 +828,10 @@ impl LoomApp {
                         }
                     }
                 }
+                UiEvent::DirectoryPicked { target, host_id, path } => {
+                    self.apply_picked_directory(target, &host_id, path)
+                }
+                UiEvent::DirListed { request, result } => self.apply_dir_listing(request, result),
             }
             dirty = true;
         }
@@ -1812,6 +1982,7 @@ fn dirs_theme_cfg_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_core::dirs::join_dir;
 
     fn app_with_data() -> LoomApp {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -1871,6 +2042,104 @@ mod tests {
 
         app.remove_ssh_host("ssh:devbox");
         assert_eq!(app.hosts.len(), 1);
+    }
+
+    #[test]
+    fn picked_directory_fills_matching_open_form_only() {
+        let mut app = app_with_data();
+        app.new_host_name = "devbox".into();
+        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_ssh_host();
+        assert!(app.is_local_host("local"));
+        assert!(!app.is_local_host("ssh:devbox"));
+
+        // Closed form: result is dropped.
+        app.apply_picked_directory(DirPickTarget::NewWorkstream, "local", "/srv/a".into());
+        assert_ne!(app.new_workstream.cwd, "/srv/a");
+
+        // Open form on the same host: applied, delivered through the event loop.
+        app.open_new_workstream(None);
+        app.new_workstream.host_id = "local".into();
+        app.ui_tx
+            .try_send(UiEvent::DirectoryPicked {
+                target: DirPickTarget::NewWorkstream,
+                host_id: "local".into(),
+                path: "/srv/a".into(),
+            })
+            .unwrap();
+        app.poll_events();
+        assert_eq!(app.new_workstream.cwd, "/srv/a");
+
+        // Host changed while picking: ignored.
+        app.new_workstream.host_id = "ssh:devbox".into();
+        app.apply_picked_directory(DirPickTarget::NewWorkstream, "local", "/srv/b".into());
+        assert_eq!(app.new_workstream.cwd, "/srv/a");
+        // A remote pick for the remote host applies.
+        app.apply_picked_directory(DirPickTarget::NewWorkstream, "ssh:devbox", "/srv/r".into());
+        assert_eq!(app.new_workstream.cwd, "/srv/r");
+
+        // Add-session form targets its own cwd.
+        app.add_session.open = true;
+        app.add_session.host_id = "local".into();
+        app.apply_picked_directory(DirPickTarget::AddSession, "local", "/srv/c".into());
+        assert_eq!(app.add_session.cwd, "/srv/c");
+        assert_eq!(app.new_workstream.cwd, "/srv/r");
+
+        render_all(&mut app);
+    }
+
+    fn wait_for_listing(app: &mut LoomApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.dir_browser.loading && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_events();
+        }
+        assert!(!app.dir_browser.loading, "listing timed out");
+    }
+
+    #[test]
+    fn dir_browser_navigates_and_selects() {
+        let root = std::env::temp_dir().join(format!("loom-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo/src")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+
+        let mut app = app_with_data();
+        app.open_new_workstream(None);
+        app.new_workstream.host_id = "local".into();
+        // Driven against the local host so the real listing script runs.
+        app.open_dir_browser(DirPickTarget::NewWorkstream, "local".into(), &root_s);
+        assert!(app.dir_browser.open);
+        render_all(&mut app);
+        wait_for_listing(&mut app);
+        assert_eq!(app.dir_browser.dirs, vec!["repo"]);
+        let listed = app.dir_browser.path.clone();
+
+        app.dir_browser_navigate(join_dir(&listed, "repo"));
+        wait_for_listing(&mut app);
+        assert_eq!(app.dir_browser.dirs, vec!["src"]);
+
+        // A bad path keeps the current listing and shows an error.
+        app.dir_browser_navigate(join_dir(&listed, "missing"));
+        wait_for_listing(&mut app);
+        assert!(app.dir_browser.error.is_some());
+        assert_eq!(app.dir_browser.path, join_dir(&listed, "repo"));
+
+        // Stale responses are ignored.
+        let stale = app.dir_browser.request - 1;
+        app.apply_dir_listing(stale, Ok(DirListing { path: "/x".into(), dirs: vec![] }));
+        assert_eq!(app.dir_browser.path, join_dir(&listed, "repo"));
+
+        app.dir_browser_select();
+        assert!(!app.dir_browser.open);
+        assert_eq!(app.new_workstream.cwd, join_dir(&listed, "repo"));
+
+        // Closing the target form closes the browser.
+        app.open_dir_browser(DirPickTarget::NewWorkstream, "local".into(), &root_s);
+        app.new_workstream.open = false;
+        render_all(&mut app);
+        assert!(!app.dir_browser.open);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

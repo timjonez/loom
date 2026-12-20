@@ -1,11 +1,12 @@
-use crate::app::{LinkChoice, LoomApp};
+use crate::app::{DirPickTarget, LinkChoice, LoomApp};
 use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_workstream_detail_modal};
 use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{
-    danger_button, pill_badge, primary_button, search_bar, secondary_button, text_input,
+    danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_input,
 };
 use eframe::egui::{self, RichText, Stroke};
+use loom_core::dirs::{join_dir, parent_dir};
 use loom_core::models::{Host, Ticket, WorkstreamStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
@@ -13,6 +14,7 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_ticket_detail_modal(app, ctx, p);
     render_new_workstream_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
+    render_dir_browser_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
     render_attach_ticket_modal(app, ctx, p);
     render_archive_modal(app, ctx, p);
@@ -32,8 +34,21 @@ fn show_modal(
     open: &mut bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    show_modal_ordered(ctx, title, width, egui::Order::Middle, open, add_contents);
+}
+
+/// `show_modal` on a chosen layer, for modals opened on top of another modal.
+fn show_modal_ordered(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    order: egui::Order,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let w = modal_width(ctx, width);
     egui::Window::new(title)
+        .order(order)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -106,6 +121,7 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
     let mut open = true;
     let mut create = false;
     let mut open_existing: Option<String> = None;
+    let mut browse = false;
     let hosts = app.hosts.clone();
 
     show_modal(ctx, "New Workstream of Work", 520.0, &mut open, |ui| {
@@ -210,7 +226,9 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
                 ui.end_row();
 
                 field_label(ui, "Default directory", p);
-                text_input(ui, &mut app.new_workstream.cwd, "/path/to/repo", field_w, false, p);
+                if directory_input(ui, &mut app.new_workstream.cwd, field_w, p) {
+                    browse = true;
+                }
                 ui.end_row();
             });
 
@@ -227,6 +245,9 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         });
     });
 
+    if browse {
+        app.browse_directory(DirPickTarget::NewWorkstream, ctx);
+    }
     if !open {
         app.new_workstream.open = false;
     }
@@ -250,6 +271,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     let mut open = true;
     let mut create = false;
     let mut new_host: Option<String> = None;
+    let mut browse = false;
 
     show_modal(ctx, "Add Session", 460.0, &mut open, |ui| {
             ui.label(RichText::new(app.workstream_label(&workstream)).size(12.5).color(p.text_muted));
@@ -276,7 +298,9 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                     ui.end_row();
 
                     field_label(ui, "Directory", p);
-                    text_input(ui, &mut form.cwd, "/path/to/repo", field_w, false, p);
+                    if directory_input(ui, &mut form.cwd, field_w, p) {
+                        browse = true;
+                    }
                     ui.end_row();
                 });
             ui.add_space(6.0);
@@ -300,12 +324,137 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     if let Some(h) = new_host {
         app.set_add_session_host(h);
     }
+    if browse {
+        app.browse_directory(DirPickTarget::AddSession, ctx);
+    }
     app.probe_worktree_default();
     if !open {
         app.add_session.open = false;
     }
     if create {
         app.create_session_from_form();
+    }
+}
+
+/// In-app directory browser for SSH hosts, opened from a form's Browse button.
+fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    if !app.dir_browser.open {
+        return;
+    }
+    let target_open = match app.dir_browser.target {
+        DirPickTarget::NewWorkstream => app.new_workstream.open,
+        DirPickTarget::AddSession => app.add_session.open,
+    };
+    let host_label = app
+        .host(&app.dir_browser.host_id)
+        .map(host_display)
+        .unwrap_or_else(|| app.dir_browser.host_id.clone());
+    if !target_open {
+        app.dir_browser.open = false;
+        return;
+    }
+    let mut open = true;
+    let mut navigate: Option<String> = None;
+    let mut select = false;
+
+    show_modal_ordered(ctx, "Choose Directory", 480.0, egui::Order::Foreground, &mut open, |ui| {
+        let b = &mut app.dir_browser;
+        ui.label(RichText::new(format!("On {host_label}")).size(12.0).color(p.text_muted));
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            let parent = parent_dir(&b.path);
+            ui.add_enabled_ui(parent.is_some() && !b.loading, |ui| {
+                if secondary_button(ui, "Up", p).on_hover_text("Parent directory").clicked() {
+                    navigate = parent.clone();
+                }
+            });
+            let w = ui.available_width();
+            let resp = text_input(ui, &mut b.path_input, "~ or /absolute/path", w, false, p);
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                navigate = Some(b.path_input.clone());
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 110.0).max(120.0);
+            search_bar(ui, &mut b.filter, "Filter folders…", w, p);
+            ui.checkbox(&mut b.show_hidden, "Hidden");
+        });
+        if let Some(err) = &b.error {
+            ui.label(RichText::new(err).size(12.0).color(p.failed));
+        }
+
+        ui.add_space(4.0);
+        let q = b.filter.trim().to_lowercase();
+        egui::Frame::NONE
+            .fill(p.card)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("dir_browser_list")
+                    .min_scrolled_height(260.0)
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(260.0);
+                        if b.loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Loading…").size(12.0).color(p.text_muted));
+                            });
+                        }
+                        let visible: Vec<&String> = b
+                            .dirs
+                            .iter()
+                            .filter(|d| b.show_hidden || !d.starts_with('.'))
+                            .filter(|d| q.is_empty() || d.to_lowercase().contains(&q))
+                            .collect();
+                        if !b.loading && visible.is_empty() && b.error.is_none() {
+                            ui.label(RichText::new("No subfolders").size(12.0).color(p.text_muted));
+                        }
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        for d in visible {
+                            let row = ui.add_sized(
+                                [ui.available_width(), 22.0],
+                                egui::Button::new(RichText::new(format!("{d}/")).size(12.5).color(p.text))
+                                    .frame(false),
+                            );
+                            if row.clicked() && !b.loading {
+                                navigate = Some(join_dir(&b.path, d));
+                            }
+                        }
+                    });
+            });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        button_row(ui, |ui| {
+            ui.add_enabled_ui(!b.path.is_empty() && !b.loading, |ui| {
+                if primary_button(ui, "Use This Directory", p).clicked() {
+                    select = true;
+                }
+            });
+            if secondary_button(ui, "Cancel", p).clicked() {
+                b.open = false;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.label(RichText::new(&b.path).size(12.0).monospace().color(p.text_secondary));
+            });
+        });
+    });
+
+    if !open {
+        app.dir_browser.open = false;
+    }
+    if select {
+        app.dir_browser_select();
+    } else if let Some(path) = navigate {
+        app.dir_browser_navigate(path);
     }
 }
 
