@@ -488,7 +488,7 @@ fn render_history_row(
     let painter = ui.painter_at(rect);
 
     if selected {
-        painter.rect_filled(rect, 7.0, p.accent_soft);
+        painter.rect_filled(rect, 7.0, p.elevated);
         let bar = Rect::from_min_size(
             Pos2::new(rect.left() + 2.0, rect.top() + 8.0),
             egui::vec2(2.5, rect.height() - 16.0),
