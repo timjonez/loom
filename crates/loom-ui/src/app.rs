@@ -3154,6 +3154,124 @@ mod tests {
     }
 
     #[test]
+    fn creating_workstream_keeps_add_session_above_workstream_overlay() {
+        let mut app = app_with_data();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+
+        let run_frame = |app: &mut LoomApp, input: egui::RawInput| {
+            ctx.run(input, |ctx| app.render(ctx))
+        };
+
+        let add_sess_layer = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("Add Session"),
+        );
+        let ws_layer = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("workstream_detail_overlay"),
+        );
+
+        // Open the New Workstream modal and render a frame.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "My Workstream".into();
+        app.new_workstream.cwd = "/tmp".into();
+        let _ = run_frame(&mut app, egui::RawInput::default());
+
+        // Case 1: Creating a workstream opens both the workstream overlay and Add Session;
+        // Add Session must be on top of workstream_detail_overlay immediately.
+        app.create_workstream_from_form();
+        assert!(app.open_workstream_id.is_some());
+        assert!(app.add_session.open);
+        let _ = run_frame(&mut app, egui::RawInput::default());
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(add_sess_layer),
+            "Add Session should be above workstream_detail_overlay on the first frame"
+        );
+
+        // Once Add Session closes, workstream_detail_overlay becomes the top Order::Middle layer
+        // and clicking outside its modal card dismisses it.
+        app.add_session.open = false;
+        let _ = run_frame(&mut app, egui::RawInput::default());
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(ws_layer),
+        );
+
+        // Click in the top-left scrim outside the centered modal card.
+        let scrim_pos = egui::pos2(4.0, 4.0);
+        let mut press = egui::RawInput::default();
+        press.events.push(egui::Event::PointerMoved(scrim_pos));
+        press.events.push(egui::Event::PointerButton {
+            pos: scrim_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_frame(&mut app, press);
+        let mut release = egui::RawInput::default();
+        release.events.push(egui::Event::PointerMoved(scrim_pos));
+        release.events.push(egui::Event::PointerButton {
+            pos: scrim_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_frame(&mut app, release);
+        assert!(
+            app.open_workstream_id.is_none(),
+            "clicking the scrim after closing Add Session should close the workstream modal"
+        );
+
+        // Case 2: Even if Add Session renders on Frame N before workstream_detail_overlay
+        // appears on Frame N+1, Add Session requests a repaint and moves above
+        // workstream_detail_overlay instead of staying trapped behind it.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Second Workstream".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.take().expect("workstream opened");
+        let _ = run_frame(&mut app, egui::RawInput::default());
+
+        app.open_workstream_id = Some(wid);
+        let out = run_frame(&mut app, egui::RawInput::default());
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(add_sess_layer) {
+            assert!(
+                out.viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero()),
+                "should request an immediate repaint when sub-modal is not yet on top"
+            );
+            let _ = run_frame(&mut app, egui::RawInput::default());
+        }
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(add_sess_layer),
+            "Add Session should stay above a previously-seen workstream_detail_overlay"
+        );
+
+        // Case 3: Workstream detail overlay stays above ticket detail overlay when no sub-modal is open.
+        app.add_session.open = false;
+        app.selected_ticket_id = Some("linear:1".into());
+        let out = run_frame(&mut app, egui::RawInput::default());
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(ws_layer) {
+            assert!(
+                out.viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero()),
+                "should request an immediate repaint when workstream_detail_overlay is not yet on top"
+            );
+            let _ = run_frame(&mut app, egui::RawInput::default());
+        }
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(ws_layer),
+            "workstream_detail_overlay should stay above ticket_detail_overlay"
+        );
+    }
+
+    #[test]
     fn session_fullscreen_toggles_and_falls_back() {
         let mut app = app_with_data();
         let ctx = egui::Context::default();

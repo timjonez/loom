@@ -11,9 +11,9 @@ use loom_core::dirs::join_dir;
 use loom_core::models::{Host, Ticket, WorkstreamStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    render_workstream_detail_modal(app, ctx, p);
     render_ticket_detail_modal(app, ctx, p);
     render_new_workstream_modal(app, ctx, p);
+    render_workstream_detail_modal(app, ctx, p);
     render_edit_workstream_modal(app, ctx, p);
     render_delete_workstream_confirm_modal(app, ctx, p);
     render_rename_session_modal(app, ctx, p);
@@ -53,7 +53,7 @@ fn show_modal_ordered(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let w = modal_width(ctx, width);
-    egui::Window::new(title)
+    let resp = egui::Window::new(title)
         .order(order)
         .collapsible(false)
         .resizable(false)
@@ -67,6 +67,13 @@ fn show_modal_ordered(
             ui.set_max_width(w);
             add_contents(ui);
         });
+    if let Some(inner) = resp {
+        let layer_id = inner.response.layer_id;
+        ctx.move_to_top(layer_id);
+        if ctx.memory(|m| m.areas().top_layer_id(order)) != Some(layer_id) {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Right-aligned action buttons on a single row. A bare right-to-left layout
