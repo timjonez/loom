@@ -19,6 +19,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
             default_host_id: "local".into(),
             default_cwd: dir.into(),
             status: WorkstreamStatus::Active,
+            muted: false,
             created_at: 0,
             updated_at: 0,
         })
@@ -34,6 +35,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
         cwd: dir.into(),
         worktree_path: None,
         archived_at: None,
+        muted: false,
         created_at: 0,
         updated_at: 0,
     };

@@ -13,6 +13,9 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_workstream_detail_modal(app, ctx, p);
     render_ticket_detail_modal(app, ctx, p);
     render_new_workstream_modal(app, ctx, p);
+    render_edit_workstream_modal(app, ctx, p);
+    render_delete_workstream_confirm_modal(app, ctx, p);
+    render_rename_session_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
     render_dir_browser_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
@@ -259,6 +262,217 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
     }
 }
 
+fn render_edit_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    if !app.edit_workstream.open {
+        return;
+    }
+    let Some(workstream) = app.workstream(&app.edit_workstream.workstream_id).cloned() else {
+        app.edit_workstream.open = false;
+        return;
+    };
+    let hosts = app.hosts.clone();
+    let mut open = true;
+    let mut save = false;
+    let mut delete = false;
+    let mut browse = false;
+    let mut new_host: Option<String> = None;
+
+    show_modal(ctx, "Edit Workstream", 520.0, &mut open, |ui| {
+        if let Some(t) = app.ticket_for_workstream(&workstream) {
+            ui.label(
+                RichText::new(format!("{} · {}", t.external_key, t.title))
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+        }
+        let field_w = (ui.available_width() - 130.0).clamp(140.0, 300.0);
+        let form = &mut app.edit_workstream;
+        egui::Grid::new("edit_workstream_grid")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                field_label(ui, "Title", p);
+                ui.vertical(|ui| {
+                    text_input(ui, &mut form.title, "e.g. Fix flaky tests", field_w, false, p);
+                    if form.title.trim().is_empty() {
+                        ui.label(RichText::new("Give the workstream a title.").size(11.5).color(p.failed));
+                    }
+                });
+                ui.end_row();
+
+                field_label(ui, "Default host", p);
+                new_host = host_combo(ui, "edit_workstream_host", &hosts, &form.host_id, field_w);
+                ui.end_row();
+
+                field_label(ui, "Default directory", p);
+                ui.vertical(|ui| {
+                    if directory_input(ui, &mut form.cwd, field_w, p) {
+                        browse = true;
+                    }
+                    if form.cwd.trim().is_empty() {
+                        ui.label(RichText::new("Set a directory for new sessions.").size(11.5).color(p.failed));
+                    }
+                });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("New sessions start from these defaults. Existing sessions keep their own host and directory.")
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        ui.checkbox(&mut form.muted, "Mute desktop notifications for this workstream");
+
+        let can_save = !form.title.trim().is_empty() && !form.cwd.trim().is_empty();
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        button_row(ui, |ui| {
+            ui.add_enabled_ui(can_save, |ui| {
+                if primary_button(ui, "Save", p).clicked() {
+                    save = true;
+                }
+            });
+            if secondary_button(ui, "Cancel", p).clicked() {
+                form.open = false;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if danger_button(ui, "Delete Workstream…", p).clicked() {
+                    delete = true;
+                }
+            });
+        });
+    });
+
+    if let Some(h) = new_host {
+        app.set_edit_workstream_host(h);
+    }
+    if browse {
+        app.browse_directory(DirPickTarget::EditWorkstream, ctx);
+    }
+    if !open {
+        app.edit_workstream.open = false;
+    }
+    if delete {
+        app.edit_workstream.open = false;
+        app.pending_delete_workstream_id = Some(workstream.id.clone());
+    } else if save {
+        app.save_edit_workstream();
+    }
+}
+
+fn render_delete_workstream_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    let Some(wid) = app.pending_delete_workstream_id.clone() else {
+        return;
+    };
+    let Some(workstream) = app.workstream(&wid).cloned() else {
+        app.pending_delete_workstream_id = None;
+        return;
+    };
+    let label = app.workstream_label(&workstream);
+    let sessions = app.workstream_sessions(&wid);
+    let running = sessions.iter().filter(|s| s.status.is_running()).count();
+    let worktrees = sessions.iter().filter(|s| s.worktree_path.is_some()).count();
+    let archived = workstream.status == WorkstreamStatus::Archived;
+
+    let mut open = true;
+    let mut confirm = false;
+    let mut archive_instead = false;
+    show_modal(ctx, "Delete Workstream?", 440.0, &mut open, |ui| {
+        ui.label(RichText::new(&label).strong().color(p.text));
+        ui.add_space(4.0);
+        let mut what = format!(
+            "Deletes the workstream, its {} session(s) and its links. This cannot be undone.",
+            sessions.len()
+        );
+        if running > 0 {
+            what.push_str(&format!(" {running} running session(s) will be stopped."));
+        }
+        ui.label(RichText::new(what).size(13.0).color(p.text_secondary));
+        if worktrees > 0 {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{worktrees} session worktree(s) stay on disk. Archive instead to remove clean ones safely."
+                ))
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        }
+        ui.add_space(12.0);
+        button_row(ui, |ui| {
+            if danger_button(ui, "Delete Workstream", p).clicked() {
+                confirm = true;
+            }
+            if secondary_button(ui, "Cancel", p).clicked() {
+                app.pending_delete_workstream_id = None;
+            }
+            if !archived && worktrees > 0 && secondary_button(ui, "Archive Instead…", p).clicked() {
+                archive_instead = true;
+            }
+        });
+    });
+    if !open {
+        app.pending_delete_workstream_id = None;
+    }
+    if confirm {
+        app.pending_delete_workstream_id = None;
+        app.delete_workstream(&wid);
+    } else if archive_instead {
+        app.pending_delete_workstream_id = None;
+        app.open_archive(&wid);
+    }
+}
+
+fn render_rename_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    if !app.rename_session.open {
+        return;
+    }
+    if app.session(&app.rename_session.session_id).is_none() {
+        app.rename_session.open = false;
+        return;
+    }
+    let mut open = true;
+    let mut save = false;
+    show_modal(ctx, "Rename Session", 400.0, &mut open, |ui| {
+        let form = &mut app.rename_session;
+        let w = ui.available_width();
+        let resp = text_input(ui, &mut form.title, "e.g. Tests, Agent, Shell", w, false, p);
+        if !resp.has_focus() && !resp.lost_focus() {
+            resp.request_focus();
+        }
+        let blank = form.title.trim().is_empty();
+        if blank {
+            ui.label(RichText::new("Give the session a title.").size(11.5).color(p.failed));
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !blank {
+            save = true;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            form.open = false;
+        }
+        ui.add_space(10.0);
+        button_row(ui, |ui| {
+            ui.add_enabled_ui(!blank, |ui| {
+                if primary_button(ui, "Rename", p).clicked() {
+                    save = true;
+                }
+            });
+            if secondary_button(ui, "Cancel", p).clicked() {
+                form.open = false;
+            }
+        });
+    });
+    if !open {
+        app.rename_session.open = false;
+    }
+    if save {
+        app.save_rename_session();
+    }
+}
+
 fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     if !app.add_session.open {
         return;
@@ -345,6 +559,7 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     }
     let target_open = match app.dir_browser.target {
         DirPickTarget::NewWorkstream => app.new_workstream.open,
+        DirPickTarget::EditWorkstream => app.edit_workstream.open,
         DirPickTarget::AddSession => app.add_session.open,
     };
     let host_label = app

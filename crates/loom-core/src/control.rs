@@ -5,7 +5,7 @@
 //! newline-delimited JSON requests and responses to inspect and manage Loom
 //! workstreams and sessions.
 
-use crate::models::{SessionStatus, WorkstreamStatus};
+use crate::models::{SessionStatus, WorkstreamLinkKind, WorkstreamStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
@@ -80,6 +80,8 @@ pub struct SessionView {
     pub worktree_path: Option<String>,
     pub attached: bool,
     pub persistent: bool,
+    #[serde(default)]
+    pub muted: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -92,6 +94,8 @@ pub struct WorkstreamView {
     pub default_host_id: String,
     pub default_cwd: String,
     pub status: WorkstreamStatus,
+    #[serde(default)]
+    pub muted: bool,
     pub session_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
@@ -120,6 +124,74 @@ pub struct WorkstreamCreateParams {
     #[serde(default)]
     pub host_id: Option<String>,
     pub cwd: String,
+}
+
+/// Changes only the fields that are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkstreamUpdateParams {
+    pub workstream_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+}
+
+/// Attaches a ticket (by id or key, e.g. `ENG-12`), or detaches when `None`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkstreamTicketParams {
+    pub workstream_id: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkstreamArchiveParams {
+    pub workstream_id: String,
+    /// Leave every session worktree on disk. Otherwise clean ones are removed
+    /// and ones with uncommitted or unpushed work are kept.
+    #[serde(default)]
+    pub keep_worktrees: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkstreamArchiveResult {
+    pub workstream: WorkstreamView,
+    pub removed_worktrees: Vec<String>,
+    /// Worktrees left on disk, with the reason.
+    pub kept_worktrees: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkstreamLinkParams {
+    pub from_workstream_id: String,
+    pub to_workstream_id: String,
+    #[serde(default = "default_link_kind")]
+    pub kind: WorkstreamLinkKind,
+}
+
+fn default_link_kind() -> WorkstreamLinkKind {
+    WorkstreamLinkKind::Related
+}
+
+/// Removes the link between two workstreams, in either direction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkstreamUnlinkParams {
+    pub workstream_id: String,
+    pub other_workstream_id: String,
+}
+
+/// Changes only the fields that are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionUpdateParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub muted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

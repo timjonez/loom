@@ -102,6 +102,7 @@ mod tests {
             cwd: "/repo".into(),
             worktree_path: Some("/repo/.wt/s-1".into()),
             archived_at: None,
+            muted: false,
             created_at: 0,
             updated_at: 0,
         }

@@ -21,6 +21,7 @@ use loom_core::worktree::{
 };
 use loom_harness::control::{ControlServerHandle, start_control_server};
 use loom_harness::manager::{HarnessEvent, SessionManager};
+use loom_harness::notify::{Attention, NotificationSettings};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
 use loom_tracker::sync::DISABLED_PROVIDER;
@@ -69,6 +70,7 @@ pub enum UiEvent {
 pub enum DirPickTarget {
     #[default]
     NewWorkstream,
+    EditWorkstream,
     AddSession,
 }
 
@@ -205,6 +207,23 @@ pub struct NewWorkstreamForm {
     pub cwd: String,
 }
 
+#[derive(Default)]
+pub struct EditWorkstreamForm {
+    pub open: bool,
+    pub workstream_id: String,
+    pub title: String,
+    pub host_id: String,
+    pub cwd: String,
+    pub muted: bool,
+}
+
+#[derive(Default)]
+pub struct RenameSessionForm {
+    pub open: bool,
+    pub session_id: String,
+    pub title: String,
+}
+
 pub struct AddSessionForm {
     pub open: bool,
     pub workstream_id: String,
@@ -304,6 +323,10 @@ pub struct LoomApp {
     pub session_fullscreen: bool,
     pub status_banner: Option<String>,
     pub new_workstream: NewWorkstreamForm,
+    pub edit_workstream: EditWorkstreamForm,
+    /// A workstream awaiting confirmation before it's deleted.
+    pub pending_delete_workstream_id: Option<String>,
+    pub rename_session: RenameSessionForm,
     pub add_session: AddSessionForm,
     pub dir_browser: DirBrowser,
     pub link_form: LinkWorkstreamForm,
@@ -342,6 +365,10 @@ pub struct LoomApp {
     pub ticket_details_cache: HashMap<String, TicketDetails>,
     pub ticket_details_loading: Option<String>,
     pub ticket_details_error: Option<(String, String)>,
+    pub notify_cfg_path: Option<PathBuf>,
+    pub notification_settings: NotificationSettings,
+    /// Session ids of desktop notifications the user clicked.
+    notification_clicks: Option<mpsc::UnboundedReceiver<String>>,
     pub theme_cfg_path: Option<PathBuf>,
     pub theme_settings: ThemeSettings,
     pub theme: ResolvedTheme,
@@ -369,6 +396,8 @@ impl LoomApp {
         let mut app = Self::with_store(store, ctx.clone());
         app.theme_cfg_path = Some(dirs_theme_cfg_path());
         app.load_theme_settings();
+        app.notify_cfg_path = Some(dirs_notify_cfg_path());
+        app.load_notification_settings();
         app.start_control_server(ctx);
         app.start_background_sync();
         app.reattach_running_sessions();
@@ -405,6 +434,7 @@ impl LoomApp {
                 .expect("tokio runtime"),
         );
         let (manager, event_rx) = SessionManager::new(store.clone(), ctx);
+        let notification_clicks = manager.take_notification_clicks();
         let manager = Arc::new(manager);
         let (ui_tx, ui_rx) = mpsc::channel(64);
 
@@ -444,6 +474,9 @@ impl LoomApp {
             session_fullscreen: false,
             status_banner: None,
             new_workstream: NewWorkstreamForm::default(),
+            edit_workstream: EditWorkstreamForm::default(),
+            pending_delete_workstream_id: None,
+            rename_session: RenameSessionForm::default(),
             add_session: AddSessionForm::default(),
             dir_browser: DirBrowser::default(),
             link_form: LinkWorkstreamForm::default(),
@@ -483,6 +516,9 @@ impl LoomApp {
             ticket_details_cache: HashMap::new(),
             ticket_details_loading: None,
             ticket_details_error: None,
+            notify_cfg_path: None,
+            notification_settings: NotificationSettings::default(),
+            notification_clicks,
             theme_cfg_path: None,
             theme_settings: ThemeSettings::default(),
             theme: ResolvedTheme::dark(),
@@ -611,6 +647,45 @@ impl LoomApp {
         }
     }
 
+    // ---- notifications ----
+
+    pub fn load_notification_settings(&mut self) {
+        if let Some(path) = &self.notify_cfg_path {
+            self.notification_settings = NotificationSettings::load(path);
+        }
+        self.manager
+            .notifier()
+            .set_settings(self.notification_settings.clone());
+    }
+
+    /// Applies the Settings form's notification choices and saves them.
+    pub fn save_notification_settings(&mut self) {
+        self.manager
+            .notifier()
+            .set_settings(self.notification_settings.clone());
+        if let Some(path) = &self.notify_cfg_path
+            && let Err(e) = self.notification_settings.save(path)
+        {
+            self.status_banner = Some(format!("Failed to save notification settings: {e:#}"));
+        }
+    }
+
+    /// Tells the notifier what's on screen, so it can skip that session.
+    fn update_attention(&self, ctx: &egui::Context) {
+        self.manager.notifier().set_attention(Attention {
+            window_focused: ctx.input(|i| i.focused),
+            visible_session: self.open_session().map(|s| s.id.clone()),
+        });
+    }
+
+    /// Opens the session a clicked notification was about.
+    pub fn open_notified_session(&mut self, sid: &str) {
+        let Some(wid) = self.session(sid).map(|s| s.workstream_id.clone()) else {
+            return;
+        };
+        self.open_workstream(&wid, Some(sid));
+    }
+
     // ---- lookups ----
 
     pub fn workstream(&self, id: &str) -> Option<&Workstream> {
@@ -732,6 +807,10 @@ impl LoomApp {
         match target {
             DirPickTarget::NewWorkstream => {
                 let f = &mut self.new_workstream;
+                (f.open, &f.host_id, &mut f.cwd)
+            }
+            DirPickTarget::EditWorkstream => {
+                let f = &mut self.edit_workstream;
                 (f.open, &f.host_id, &mut f.cwd)
             }
             DirPickTarget::AddSession => {
@@ -946,6 +1025,16 @@ impl LoomApp {
         if dirty {
             self.reload();
         }
+        let mut clicked = Vec::new();
+        if let Some(rx) = &mut self.notification_clicks {
+            while let Ok(sid) = rx.try_recv() {
+                clicked.push(sid);
+            }
+        }
+        if let Some(sid) = clicked.last() {
+            self.reload();
+            self.open_notified_session(sid);
+        }
     }
 
     pub fn reload(&mut self) {
@@ -1053,6 +1142,9 @@ impl LoomApp {
     /// Whether a secondary dialog modal is currently open above the main UI / workstream modal.
     pub fn has_sub_modal(&self) -> bool {
         self.new_workstream.open
+            || self.edit_workstream.open
+            || self.pending_delete_workstream_id.is_some()
+            || self.rename_session.open
             || self.add_session.open
             || self.link_form.open
             || self.attach_form.open
@@ -1116,6 +1208,7 @@ impl LoomApp {
             default_host_id: form.host_id.clone(),
             default_cwd: cwd,
             status: WorkstreamStatus::Active,
+            muted: false,
             created_at: now,
             updated_at: now,
         };
@@ -1150,6 +1243,106 @@ impl LoomApp {
     pub fn unarchive_workstream(&mut self, workstream_id: &str) {
         let now = Utc::now().timestamp();
         let _ = self.store.set_workstream_status(workstream_id, WorkstreamStatus::Active, now);
+        self.reload();
+    }
+
+    pub fn open_edit_workstream(&mut self, workstream_id: &str) {
+        let Some(w) = self.workstream(workstream_id).cloned() else {
+            return;
+        };
+        self.edit_workstream = EditWorkstreamForm {
+            open: true,
+            workstream_id: w.id,
+            title: w.title,
+            host_id: w.default_host_id,
+            cwd: w.default_cwd,
+            muted: w.muted,
+        };
+    }
+
+    /// Changes the edit form's host, re-deriving the directory: the saved one
+    /// when returning to the saved host, else the host's default.
+    pub fn set_edit_workstream_host(&mut self, host_id: String) {
+        let saved = self.workstream(&self.edit_workstream.workstream_id).cloned();
+        match saved {
+            Some(w) if w.default_host_id == host_id => self.edit_workstream.cwd = w.default_cwd,
+            _ => {
+                if let Some(root) = self.default_cwd_for_host(&host_id) {
+                    self.edit_workstream.cwd = root;
+                }
+            }
+        }
+        self.edit_workstream.host_id = host_id;
+    }
+
+    pub fn save_edit_workstream(&mut self) {
+        let form = &self.edit_workstream;
+        let (title, cwd) = (form.title.trim().to_string(), form.cwd.trim().to_string());
+        if title.is_empty() || cwd.is_empty() {
+            return;
+        }
+        let Some(mut w) = self.workstream(&form.workstream_id).cloned() else {
+            self.edit_workstream.open = false;
+            return;
+        };
+        w.title = title;
+        w.default_host_id = form.host_id.clone();
+        w.default_cwd = cwd;
+        w.updated_at = Utc::now().timestamp();
+        let muted = form.muted;
+        let saved = self
+            .store
+            .upsert_workstream(&w)
+            .and_then(|()| self.store.set_workstream_muted(&w.id, muted));
+        match saved {
+            Ok(()) => {
+                self.edit_workstream.open = false;
+                self.status_banner = Some(format!("Saved \"{}\".", w.title));
+            }
+            Err(e) => self.status_banner = Some(format!("Could not save workstream: {e:#}")),
+        }
+        self.reload();
+    }
+
+    /// Stops a workstream's sessions and deletes it with its sessions and
+    /// links. Worktrees are left on disk.
+    pub fn delete_workstream(&mut self, workstream_id: &str) {
+        let Some(w) = self.workstream(workstream_id).cloned() else {
+            return;
+        };
+        let sessions = self.workstream_sessions(workstream_id);
+        for s in &sessions {
+            if s.status.is_running() || self.manager.terminal(&s.id).is_some() {
+                self.stop_session(&s.id);
+            }
+        }
+        if let Err(e) = self.store.delete_workstream(workstream_id) {
+            self.status_banner = Some(format!("Could not delete workstream: {e:#}"));
+            return;
+        }
+        if self.open_workstream_id.as_deref() == Some(workstream_id) {
+            self.close_workstream();
+        }
+        let gone = |id: &str| id == workstream_id || sessions.iter().any(|s| s.id == id);
+        if matches!(&self.graph_selection, GraphSelection::Workstream(id) | GraphSelection::Session(id) if gone(id)) {
+            self.graph_selection = GraphSelection::None;
+        }
+        self.reload();
+        let left = sessions.iter().filter(|s| s.worktree_path.is_some()).count();
+        self.status_banner = Some(if left == 0 {
+            format!("Deleted \"{}\".", w.title)
+        } else {
+            format!("Deleted \"{}\". {left} worktree(s) were left on disk.", w.title)
+        });
+    }
+
+    pub fn toggle_workstream_muted(&mut self, workstream_id: &str) {
+        let Some(muted) = self.workstream(workstream_id).map(|w| w.muted) else {
+            return;
+        };
+        if let Err(e) = self.store.set_workstream_muted(workstream_id, !muted) {
+            self.status_banner = Some(format!("Could not change notifications: {e:#}"));
+        }
         self.reload();
     }
 
@@ -1299,6 +1492,7 @@ impl LoomApp {
             cwd,
             worktree_path,
             archived_at: None,
+            muted: false,
             created_at: now,
             updated_at: now,
         };
@@ -1538,6 +1732,45 @@ impl LoomApp {
         {
             self.select_session(&next_sid);
         }
+    }
+
+    pub fn open_rename_session(&mut self, sid: &str) {
+        let Some(title) = self.session(sid).map(|s| s.title.clone()) else {
+            return;
+        };
+        self.rename_session = RenameSessionForm {
+            open: true,
+            session_id: sid.to_string(),
+            title,
+        };
+    }
+
+    pub fn save_rename_session(&mut self) {
+        let title = self.rename_session.title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let Some(mut sess) = self.session(&self.rename_session.session_id).cloned() else {
+            self.rename_session.open = false;
+            return;
+        };
+        sess.title = title;
+        sess.updated_at = Utc::now().timestamp();
+        match self.store.upsert_session(&sess) {
+            Ok(()) => self.rename_session.open = false,
+            Err(e) => self.status_banner = Some(format!("Could not rename session: {e:#}")),
+        }
+        self.reload();
+    }
+
+    pub fn toggle_session_muted(&mut self, sid: &str) {
+        let Some(muted) = self.session(sid).map(|s| s.muted) else {
+            return;
+        };
+        if let Err(e) = self.store.set_session_muted(sid, !muted) {
+            self.status_banner = Some(format!("Could not change notifications: {e:#}"));
+        }
+        self.reload();
     }
 
     /// Brings an archived session back into its workstream rail.
@@ -1989,6 +2222,7 @@ impl LoomApp {
         let p = self.palette();
         if render_fullscreen_session(self, ctx, &p) {
             modals::render_modals(self, ctx, &p);
+            self.update_attention(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
@@ -2042,6 +2276,7 @@ impl LoomApp {
             .show(ctx, |ui| render_tab(self, ui, &p));
 
         modals::render_modals(self, ctx, &p);
+        self.update_attention(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -2085,6 +2320,12 @@ fn dirs_theme_cfg_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".config/loom/theme.json"))
         .unwrap_or_else(|| PathBuf::from("/tmp/loom-theme.json"))
+}
+
+fn dirs_notify_cfg_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/loom/notifications.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/loom-notifications.json"))
 }
 
 #[cfg(test)]
@@ -2333,6 +2574,126 @@ mod tests {
         assert_eq!(app.workstream(&uid).unwrap().status, WorkstreamStatus::Archived);
         assert!(app.blocked_by(&one_off).is_empty(), "archived blockers don't count");
         render_all(&mut app);
+    }
+
+    /// A one-off workstream with one unlaunched session, opened.
+    fn app_with_session() -> (LoomApp, String, String) {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Scratch".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().unwrap();
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+        let sid = app.selected_session_id.clone().unwrap();
+        (app, wid, sid)
+    }
+
+    #[test]
+    fn editing_a_workstream_saves_title_defaults_and_mute() {
+        let (mut app, wid, sid) = app_with_session();
+        app.open_edit_workstream(&wid);
+        assert!(app.edit_workstream.open && app.has_sub_modal());
+        assert_eq!(app.edit_workstream.title, "Scratch");
+        render_all(&mut app);
+
+        // Blank fields don't save.
+        app.edit_workstream.title = "  ".into();
+        app.save_edit_workstream();
+        assert!(app.edit_workstream.open);
+        assert_eq!(app.workstream(&wid).unwrap().title, "Scratch");
+
+        app.edit_workstream.title = "Renamed".into();
+        app.edit_workstream.cwd = " /var/tmp ".into();
+        app.edit_workstream.muted = true;
+        app.save_edit_workstream();
+        assert!(!app.edit_workstream.open);
+        let w = app.workstream(&wid).unwrap();
+        assert_eq!((w.title.as_str(), w.default_cwd.as_str(), w.muted), ("Renamed", "/var/tmp", true));
+        assert_eq!(app.session(&sid).unwrap().cwd, "/tmp", "existing sessions keep their directory");
+
+        // A picked directory lands in the edit form while it's open.
+        app.open_edit_workstream(&wid);
+        app.apply_picked_directory(DirPickTarget::EditWorkstream, "local", "/srv".into());
+        assert_eq!(app.edit_workstream.cwd, "/srv");
+
+        app.toggle_workstream_muted(&wid);
+        assert!(!app.workstream(&wid).unwrap().muted);
+        render_all(&mut app);
+    }
+
+    #[test]
+    fn deleting_a_workstream_removes_it_and_closes_it() {
+        let (mut app, wid, sid) = app_with_session();
+        app.pending_delete_workstream_id = Some(wid.clone());
+        assert!(app.has_sub_modal());
+        render_all(&mut app);
+
+        app.delete_workstream(&wid);
+        assert!(app.workstream(&wid).is_none());
+        assert!(app.session(&sid).is_none());
+        assert!(app.open_workstream_id.is_none());
+        assert!(app.selected_session_id.is_none());
+        assert!(app.status_banner.as_deref().unwrap_or("").contains("Deleted \"Scratch\""));
+        render_all(&mut app);
+    }
+
+    #[test]
+    fn renaming_a_session_trims_and_rejects_blank_titles() {
+        let (mut app, _wid, sid) = app_with_session();
+        app.open_rename_session(&sid);
+        assert!(app.rename_session.open && app.has_sub_modal());
+        assert_eq!(app.rename_session.title, "Session 1");
+        render_all(&mut app);
+
+        app.rename_session.title = "   ".into();
+        app.save_rename_session();
+        assert!(app.rename_session.open);
+        assert_eq!(app.session(&sid).unwrap().title, "Session 1");
+
+        app.store.set_session_muted(&sid, true).unwrap();
+        app.reload();
+        app.rename_session.title = "  Tests ".into();
+        app.save_rename_session();
+        assert!(!app.rename_session.open);
+        let s = app.session(&sid).unwrap();
+        assert_eq!(s.title, "Tests");
+        assert!(s.muted, "renaming keeps the mute");
+    }
+
+    #[test]
+    fn session_mute_toggles_and_clicked_notifications_open_the_session() {
+        let (mut app, wid, sid) = app_with_session();
+        app.toggle_session_muted(&sid);
+        assert!(app.session(&sid).unwrap().muted);
+        render_all(&mut app);
+        app.toggle_session_muted(&sid);
+        assert!(!app.session(&sid).unwrap().muted);
+
+        app.close_workstream();
+        app.selected_session_id = None;
+        app.open_notified_session(&sid);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(wid.as_str()));
+        assert_eq!(app.selected_session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(app.open_session().map(|s| s.id.as_str()), Some(sid.as_str()));
+    }
+
+    #[test]
+    fn notification_settings_apply_to_the_notifier_and_save() {
+        let dir = std::env::temp_dir().join(format!("loom-ui-notify-{}", uuid::Uuid::new_v4()));
+        let mut app = app_with_data();
+        app.notify_cfg_path = Some(dir.join("notifications.json"));
+        app.notification_settings.idle = false;
+        app.save_notification_settings();
+        assert!(!app.manager.notifier().settings().idle);
+
+        app.notification_settings = NotificationSettings::default();
+        app.load_notification_settings();
+        assert!(!app.notification_settings.idle);
+        render_all(&mut app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

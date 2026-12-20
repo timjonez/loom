@@ -89,6 +89,9 @@ pub struct Workstream {
     pub default_host_id: String,
     pub default_cwd: String,
     pub status: WorkstreamStatus,
+    /// Desktop notifications are off for every session in this workstream.
+    #[serde(default)]
+    pub muted: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -194,6 +197,9 @@ pub struct Session {
     /// When the user archived (hid) this session; `None` while it's visible.
     #[serde(default)]
     pub archived_at: Option<i64>,
+    /// Desktop notifications are off for this session.
+    #[serde(default)]
+    pub muted: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
