@@ -513,7 +513,7 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Tab open folder · ↑↓ move · Enter choose")
+                RichText::new("Tab open folder · Up/Down move · Enter choose")
                     .size(11.5)
                     .color(p.text_muted),
             );
@@ -636,21 +636,21 @@ fn dir_row(ui: &mut egui::Ui, name: &str, is_repo: bool, highlighted: bool, p: &
         painter.galley(r.center() - badge.size() / 2.0, badge, p.text_muted);
     }
 
+    // Painted and hit-tested by hand: adding a real widget here would take
+    // layout space and push the rows below it down.
     let mut select = false;
-    if hovered || highlighted {
-        let btn_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 64.0, rect.top() + 3.0),
-            egui::vec2(58.0, 20.0),
+    if hovered {
+        let label = painter.layout_no_wrap("Choose".into(), egui::FontId::proportional(11.5), p.text_secondary);
+        let size = label.size() + egui::vec2(16.0, 6.0);
+        let btn = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - size.x - 6.0, rect.center().y - size.y / 2.0),
+            size,
         );
-        select = ui
-            .put(
-                btn_rect,
-                egui::Button::new(RichText::new("Choose").size(11.5).color(p.text_secondary))
-                    .fill(p.elevated)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(egui::CornerRadius::same(5)),
-            )
-            .clicked();
+        let resp = ui.interact(btn, row.id.with("choose"), egui::Sense::click());
+        let fill = if resp.hovered() { p.card_hover } else { p.elevated };
+        painter.rect(btn, 5.0, fill, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+        painter.galley(btn.center() - label.size() / 2.0, label, p.text_secondary);
+        select = resp.clicked();
     }
     DirRow { row: row.on_hover_cursor(egui::CursorIcon::PointingHand), select }
 }
