@@ -283,3 +283,130 @@ fn answers_background_color_queries_with_the_active_theme() {
     feeder.feed(b"\x1b]11;?\x07");
     assert!(quiet.writes.lock().unwrap().is_empty());
 }
+
+/// Runs one focused frame with `modifiers` held for the whole frame.
+fn mouse_frame(
+    ctx: &egui::Context,
+    backend: &mut TerminalBackend,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let view = TerminalView::new(ui, backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    backend.sync();
+}
+
+fn button(pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+/// Drags the left button from `from` to `to` over three frames.
+fn drag(
+    ctx: &egui::Context,
+    backend: &mut TerminalBackend,
+    modifiers: egui::Modifiers,
+    from: egui::Pos2,
+    to: egui::Pos2,
+) {
+    mouse_frame(ctx, backend, modifiers, vec![
+        egui::Event::PointerMoved(from),
+        button(from, true, modifiers),
+    ]);
+    mouse_frame(ctx, backend, modifiers, vec![egui::Event::PointerMoved(to)]);
+    mouse_frame(ctx, backend, modifiers, vec![button(to, false, modifiers)]);
+}
+
+/// A terminal showing "hello world" on its first line, with `modes` fed after.
+fn terminal_with_text(modes: &[u8]) -> (egui::Context, TerminalBackend, Arc<Recorder>) {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
+    feeder.feed(modes);
+    feeder.feed(b"hello world");
+    mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
+    io.writes.lock().unwrap().clear();
+    (ctx, backend, io)
+}
+
+#[test]
+fn dragging_highlights_text_in_a_plain_shell() {
+    let (ctx, mut backend, io) = terminal_with_text(b"");
+    drag(&ctx, &mut backend, egui::Modifiers::NONE, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    assert!(backend.last_content().selectable_range.is_some());
+    assert!(backend.selectable_content().starts_with("hello world"), "{:?}", backend.selectable_content());
+    assert!(io.writes.lock().unwrap().is_empty(), "nothing is sent to the shell");
+}
+
+#[test]
+fn shift_drag_highlights_text_when_the_program_captures_the_mouse() {
+    // Alt screen, button-event tracking, SGR: what Claude Code and opencode use.
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(&ctx, &mut backend, egui::Modifiers::SHIFT, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    assert!(backend.selectable_content().starts_with("hello world"), "{:?}", backend.selectable_content());
+    assert!(io.writes.lock().unwrap().is_empty(), "the program does not see a shift-drag");
+}
+
+#[test]
+fn plain_drag_is_reported_to_programs_that_capture_the_mouse() {
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(&ctx, &mut backend, egui::Modifiers::NONE, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    assert!(backend.last_content().selectable_range.is_none());
+    let writes = String::from_utf8(io.writes.lock().unwrap().clone()).unwrap();
+    assert!(writes.starts_with("\x1b[<0;1;1M"), "press: {writes:?}");
+    assert!(writes.contains("\x1b[<32;"), "drag motion: {writes:?}");
+    assert!(writes.ends_with('m'), "release: {writes:?}");
+}
+
+#[test]
+fn plain_click_clears_a_highlight_when_the_program_captures_the_mouse() {
+    let (ctx, mut backend, _io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(&ctx, &mut backend, egui::Modifiers::SHIFT, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    assert!(backend.last_content().selectable_range.is_some());
+    let at = egui::pos2(50.0, 12.0);
+    mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, vec![
+        egui::Event::PointerMoved(at),
+        button(at, true, egui::Modifiers::NONE),
+    ]);
+    assert!(backend.last_content().selectable_range.is_none());
+}
+
+#[test]
+fn copy_shortcut_puts_the_highlight_on_the_clipboard() {
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(&ctx, &mut backend, egui::Modifiers::SHIFT, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        modifiers: mods,
+        events: vec![egui::Event::Copy],
+        ..Default::default()
+    };
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let view = TerminalView::new(ui, &mut backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    let copied = out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    });
+    assert!(copied.as_deref().is_some_and(|t| t.starts_with("hello world")), "{copied:?}");
+    assert!(io.writes.lock().unwrap().is_empty(), "copy does not send ^C");
+}

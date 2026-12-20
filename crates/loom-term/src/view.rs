@@ -32,6 +32,9 @@ enum InputAction {
 #[derive(Clone, Default)]
 pub struct TerminalViewState {
     is_dragged: bool,
+    /// The current left-button drag highlights text instead of going to the
+    /// program. Holding Shift selects even when the program captures the mouse.
+    selecting: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
     /// Tracks whether `egui::Event::Paste` or `Key::V`/`Key::Paste` press was
@@ -298,16 +301,33 @@ impl<'a> TerminalView<'a> {
                     modifiers,
                     pos,
                     ..
-                } => input_actions.push(process_button_click(
-                    state,
-                    layout,
-                    self.backend,
-                    &self.bindings_layout,
-                    button,
-                    pos,
-                    &modifiers,
-                    pressed,
-                )),
+                } => {
+                    // A plain click handed to a mouse-capturing program still
+                    // drops any old highlight, as in other terminals.
+                    if pressed
+                        && button == PointerButton::Primary
+                        && !modifiers.shift
+                        && self
+                            .backend
+                            .last_content()
+                            .terminal_mode
+                            .intersects(TermMode::MOUSE_MODE)
+                    {
+                        input_actions.push(InputAction::BackendCall(
+                            BackendCommand::SelectClear,
+                        ));
+                    }
+                    input_actions.push(process_button_click(
+                        state,
+                        layout,
+                        self.backend,
+                        &self.bindings_layout,
+                        button,
+                        pos,
+                        &modifiers,
+                        pressed,
+                    ))
+                },
                 egui::Event::PointerMoved(pos) => {
                     input_actions = process_mouse_move(
                         state,
@@ -646,15 +666,29 @@ fn process_left_button(
     pressed: bool,
 ) -> InputAction {
     let terminal_mode = backend.last_content().terminal_mode;
-    if terminal_mode.intersects(TermMode::MOUSE_MODE) {
+    // Like other terminals: when the program captures the mouse, clicks and
+    // drags go to it, and Shift bypasses the capture to highlight text.
+    let captured = terminal_mode.intersects(TermMode::MOUSE_MODE);
+    if pressed {
+        if captured && !modifiers.shift {
+            state.is_dragged = true;
+            state.selecting = false;
+            return InputAction::BackendCall(BackendCommand::MouseReport(
+                MouseButton::LeftButton,
+                *modifiers,
+                state.current_mouse_position_on_grid,
+                true,
+            ));
+        }
+        process_left_button_pressed(state, layout, position)
+    } else if captured && !state.selecting {
+        state.is_dragged = false;
         InputAction::BackendCall(BackendCommand::MouseReport(
             MouseButton::LeftButton,
             *modifiers,
             state.current_mouse_position_on_grid,
-            pressed,
+            false,
         ))
-    } else if pressed {
-        process_left_button_pressed(state, layout, position)
     } else {
         process_left_button_released(
             state,
@@ -673,6 +707,7 @@ fn process_left_button_pressed(
     position: Pos2,
 ) -> InputAction {
     state.is_dragged = true;
+    state.selecting = true;
     InputAction::BackendCall(build_start_select_command(layout, position))
 }
 
@@ -685,6 +720,7 @@ fn process_left_button_released(
     modifiers: &Modifiers,
 ) -> InputAction {
     state.is_dragged = false;
+    state.selecting = false;
     if layout.double_clicked() || layout.triple_clicked() {
         InputAction::BackendCall(build_start_select_command(layout, position))
     } else {
@@ -745,23 +781,23 @@ fn process_mouse_move(
     let mut actions = vec![];
     // Handle command or selection update based on terminal mode and modifiers
     if state.is_dragged {
-        let terminal_mode = terminal_content.terminal_mode;
-        let cmd = if terminal_mode.contains(TermMode::MOUSE_MOTION)
-            && modifiers.is_none()
+        if state.selecting {
+            actions.push(InputAction::BackendCall(
+                BackendCommand::SelectUpdate(cursor_x, cursor_y),
+            ));
+        } else if terminal_content
+            .terminal_mode
+            .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
         {
-            InputAction::BackendCall(BackendCommand::MouseReport(
+            // Button-event (1002) and any-event (1003) tracking both want
+            // drags reported; plain click tracking (1000) does not.
+            actions.push(InputAction::BackendCall(BackendCommand::MouseReport(
                 MouseButton::LeftMove,
                 *modifiers,
                 state.current_mouse_position_on_grid,
                 true,
-            ))
-        } else {
-            InputAction::BackendCall(BackendCommand::SelectUpdate(
-                cursor_x, cursor_y,
-            ))
-        };
-
-        actions.push(cmd);
+            )));
+        }
     }
 
     // Handle link hover if applicable
