@@ -8,7 +8,7 @@ use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
 use chrono::Utc;
 use eframe::egui;
 use loom_core::control::resolve_socket_path;
-use loom_core::dirs::{DirListing, list_dirs};
+use loom_core::dirs::{DirEntry, DirListing, join_dir, list_dirs, listing_key, match_entries, split_query};
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
@@ -25,7 +25,7 @@ use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
 use loom_tracker::sync::DISABLED_PROVIDER;
 use loom_tracker::{PluginConfig, TicketDetails, TrackerSettings, TrackerSyncService};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,7 +58,8 @@ pub enum UiEvent {
         path: String,
     },
     DirListed {
-        request: u64,
+        generation: u64,
+        key: String,
         result: Result<DirListing, String>,
     },
 }
@@ -72,22 +73,84 @@ pub enum DirPickTarget {
 }
 
 /// In-app directory browser for hosts the native picker can't see (SSH).
+/// Driven by one typed path: the part up to the last `/` is listed and the
+/// rest filters that listing, like shell tab completion.
 #[derive(Default)]
 pub struct DirBrowser {
     pub open: bool,
     pub target: DirPickTarget,
     pub host_id: String,
-    /// Resolved path of the current listing; empty until the first one lands.
-    pub path: String,
-    /// Editable path box; Enter navigates to it.
-    pub path_input: String,
-    pub dirs: Vec<String>,
-    pub filter: String,
+    pub query: String,
+    /// Listings fetched while this browser is open, by `listing_key`.
+    pub listings: HashMap<String, Result<DirListing, String>>,
+    pub pending: HashSet<String>,
+    /// Index into the current matches.
+    pub highlight: usize,
     pub show_hidden: bool,
-    pub loading: bool,
-    pub error: Option<String>,
-    /// Id of the newest listing request; older responses are dropped.
-    pub request: u64,
+    /// Directories already used on this host, most recent first.
+    pub recent: Vec<String>,
+    /// Set when the query changes programmatically, so the input moves its
+    /// cursor to the end.
+    pub cursor_to_end: bool,
+    /// Bumped on every open; responses from earlier opens are dropped.
+    pub generation: u64,
+}
+
+impl DirBrowser {
+    fn base_key(&self) -> String {
+        listing_key(split_query(&self.query).0)
+    }
+
+    pub fn partial(&self) -> &str {
+        split_query(&self.query).1
+    }
+
+    /// The listing for the typed directory, once it has arrived.
+    pub fn current(&self) -> Option<&Result<DirListing, String>> {
+        self.listings.get(&self.base_key())
+    }
+
+    pub fn matches(&self) -> Vec<&DirEntry> {
+        match self.current() {
+            Some(Ok(l)) => match_entries(&l.dirs, self.partial(), self.show_hidden),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn highlighted(&self) -> Option<&DirEntry> {
+        let m = self.matches();
+        m.get(self.highlight.min(m.len().saturating_sub(1))).copied()
+    }
+
+    /// What "Select" would pick: the typed directory itself when nothing is
+    /// being filtered, otherwise the highlighted match.
+    pub fn selection(&self) -> Option<String> {
+        let Some(Ok(l)) = self.current() else { return None };
+        if self.partial().is_empty() {
+            return Some(l.path.clone());
+        }
+        self.highlighted().map(|d| join_dir(&l.path, &d.name))
+    }
+
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.highlight = 0;
+        self.cursor_to_end = true;
+    }
+
+    /// Completes the query to a child of the typed directory and lists it.
+    pub fn descend(&mut self, name: &str) {
+        let base = split_query(&self.query).0.to_string();
+        let base = if base.is_empty() { "~/".to_string() } else { base };
+        self.set_query(format!("{base}{name}/"));
+    }
+
+    pub fn move_highlight(&mut self, delta: isize) {
+        let n = self.matches().len();
+        if n > 0 {
+            self.highlight = (self.highlight.min(n - 1) as isize + delta).rem_euclid(n as isize) as usize;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -716,66 +779,111 @@ impl LoomApp {
     }
 
     pub fn open_dir_browser(&mut self, target: DirPickTarget, host_id: String, start: &str) {
+        let start = start.trim();
+        let query = match start {
+            "" | "~" => "~/".to_string(),
+            s if s.ends_with('/') => s.to_string(),
+            s => format!("{s}/"),
+        };
+        let recent = self.recent_dirs(&host_id);
         self.dir_browser = DirBrowser {
             open: true,
             target,
             host_id,
-            request: self.dir_browser.request,
+            recent,
+            generation: self.dir_browser.generation + 1,
             ..DirBrowser::default()
         };
-        self.dir_browser_navigate(start.trim().to_string());
+        self.dir_browser.set_query(query);
+        self.dir_browser_sync();
     }
 
-    /// Lists `path` on the browser's host in the background. On failure the
-    /// previous listing stays and the error is shown.
-    pub fn dir_browser_navigate(&mut self, path: String) {
-        let Some(host) = self.host(&self.dir_browser.host_id).cloned() else {
-            self.dir_browser.error = Some("Host no longer exists.".into());
+    /// Distinct working directories used on `host_id`, most recent first.
+    fn recent_dirs(&self, host_id: &str) -> Vec<String> {
+        let mut used: Vec<(i64, &str)> = self
+            .sessions
+            .iter()
+            .filter(|s| s.host_id == host_id)
+            .map(|s| (s.updated_at, s.cwd.as_str()))
+            .chain(
+                self.workstreams
+                    .iter()
+                    .filter(|w| w.default_host_id == host_id)
+                    .map(|w| (w.updated_at, w.default_cwd.as_str())),
+            )
+            .filter(|(_, d)| !d.trim().is_empty())
+            .collect();
+        used.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        let mut out: Vec<String> = Vec::new();
+        for (_, d) in used {
+            let d = d.trim().trim_end_matches('/');
+            if !d.is_empty() && !out.iter().any(|o| o == d) {
+                out.push(d.to_string());
+            }
+        }
+        out.truncate(6);
+        out
+    }
+
+    /// Fetches the listing the query needs, plus the highlighted child so
+    /// completing into it is instant. Call after the query changes.
+    pub fn dir_browser_sync(&mut self) {
+        if !self.dir_browser.open {
+            return;
+        }
+        let key = self.dir_browser.base_key();
+        self.request_dir_listing(key);
+        let b = &self.dir_browser;
+        let child = match (b.current(), b.highlighted()) {
+            (Some(Ok(l)), Some(d)) => Some(join_dir(&l.path, &d.name)),
+            _ => None,
+        };
+        if let Some(child) = child
+            && self.dir_browser.pending.len() < 3
+        {
+            self.request_dir_listing(child);
+        }
+    }
+
+    fn request_dir_listing(&mut self, key: String) {
+        if self.dir_browser.listings.contains_key(&key) || self.dir_browser.pending.contains(&key) {
+            return;
+        }
+        let host = self.host(&self.dir_browser.host_id).cloned();
+        let b = &mut self.dir_browser;
+        let Some(host) = host else {
+            b.listings.insert(key, Err("Host no longer exists.".into()));
             return;
         };
-        let b = &mut self.dir_browser;
-        b.request += 1;
-        b.loading = true;
-        b.error = None;
-        b.path_input = path.clone();
-        let request = b.request;
+        b.pending.insert(key.clone());
+        let generation = b.generation;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            let path = key.clone();
             let result = tokio::task::spawn_blocking(move || list_dirs(&host, &path))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| format!("{e:#}")));
-            let _ = tx.send(UiEvent::DirListed { request, result }).await;
+            let _ = tx.send(UiEvent::DirListed { generation, key, result }).await;
         });
     }
 
-    pub fn apply_dir_listing(&mut self, request: u64, result: Result<DirListing, String>) {
+    pub fn apply_dir_listing(&mut self, generation: u64, key: String, result: Result<DirListing, String>) {
         let b = &mut self.dir_browser;
-        if !b.open || request != b.request {
+        if !b.open || generation != b.generation {
             return;
         }
-        b.loading = false;
-        match result {
-            Ok(listing) => {
-                b.path_input = listing.path.clone();
-                b.path = listing.path;
-                b.dirs = listing.dirs;
-                b.filter.clear();
-            }
-            Err(e) => {
-                b.path_input = b.path.clone();
-                b.error = Some(e);
-            }
-        }
+        b.pending.remove(&key);
+        b.listings.insert(key, result);
+        // A newly arrived listing may enable prefetching the highlighted child.
+        self.dir_browser_sync();
     }
 
-    /// Uses the browser's current directory for its form and closes it.
-    pub fn dir_browser_select(&mut self) {
+    /// Writes `path` into the browser's form and closes it.
+    pub fn dir_browser_select(&mut self, path: String) {
         let b = std::mem::take(&mut self.dir_browser);
-        self.dir_browser.request = b.request;
-        if !b.path.is_empty() {
-            self.apply_picked_directory(b.target, &b.host_id, b.path);
-        }
+        self.dir_browser.generation = b.generation;
+        self.apply_picked_directory(b.target, &b.host_id, path);
     }
 
     /// Writes a picked directory into its form, ignoring it if the form was
@@ -831,7 +939,7 @@ impl LoomApp {
                 UiEvent::DirectoryPicked { target, host_id, path } => {
                     self.apply_picked_directory(target, &host_id, path)
                 }
-                UiEvent::DirListed { request, result } => self.apply_dir_listing(request, result),
+                UiEvent::DirListed { generation, key, result } => self.apply_dir_listing(generation, key, result),
             }
             dirty = true;
         }
@@ -2090,18 +2198,20 @@ mod tests {
 
     fn wait_for_listing(app: &mut LoomApp) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while app.dir_browser.loading && Instant::now() < deadline {
+        while !app.dir_browser.pending.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             app.poll_events();
         }
-        assert!(!app.dir_browser.loading, "listing timed out");
+        assert!(app.dir_browser.pending.is_empty(), "listing timed out");
     }
 
     #[test]
-    fn dir_browser_navigates_and_selects() {
+    fn dir_browser_completes_and_selects() {
         let root = std::env::temp_dir().join(format!("loom-browse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("repo/src")).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
         let root_s = root.to_string_lossy().into_owned();
 
         let mut app = app_with_data();
@@ -2110,29 +2220,56 @@ mod tests {
         // Driven against the local host so the real listing script runs.
         app.open_dir_browser(DirPickTarget::NewWorkstream, "local".into(), &root_s);
         assert!(app.dir_browser.open);
+        assert_eq!(app.dir_browser.query, format!("{root_s}/"));
         render_all(&mut app);
         wait_for_listing(&mut app);
-        assert_eq!(app.dir_browser.dirs, vec!["repo"]);
-        let listed = app.dir_browser.path.clone();
+        let b = &app.dir_browser;
+        let names: Vec<&str> = b.matches().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["notes", "repo"]);
+        let resolved = match b.current() {
+            Some(Ok(l)) => l.path.clone(),
+            other => panic!("no listing: {other:?}"),
+        };
+        // No partial: choosing picks the typed directory itself.
+        assert_eq!(b.selection(), Some(resolved.clone()));
+        // The highlighted child was prefetched.
+        assert!(b.listings.contains_key(&join_dir(&resolved, "notes")));
 
-        app.dir_browser_navigate(join_dir(&listed, "repo"));
+        // Typing a partial filters the same listing without a new fetch.
+        app.dir_browser.set_query(format!("{root_s}/re"));
+        app.dir_browser_sync();
+        assert!(app.dir_browser.current().is_some());
+        let b = &app.dir_browser;
+        assert_eq!(b.matches().len(), 1);
+        assert!(b.highlighted().unwrap().is_repo);
+        assert_eq!(b.selection(), Some(join_dir(&resolved, "repo")));
+
+        // Tab-completing descends into the match.
+        app.dir_browser.descend("repo");
+        app.dir_browser_sync();
         wait_for_listing(&mut app);
-        assert_eq!(app.dir_browser.dirs, vec!["src"]);
+        assert_eq!(app.dir_browser.query, format!("{root_s}/repo/"));
+        let names: Vec<String> = app.dir_browser.matches().iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, vec!["src"]);
+        app.dir_browser.show_hidden = true;
+        assert_eq!(app.dir_browser.matches().len(), 2);
 
-        // A bad path keeps the current listing and shows an error.
-        app.dir_browser_navigate(join_dir(&listed, "missing"));
+        // A bad path shows an error and can't be chosen.
+        app.dir_browser.set_query(format!("{root_s}/missing/"));
+        app.dir_browser_sync();
         wait_for_listing(&mut app);
-        assert!(app.dir_browser.error.is_some());
-        assert_eq!(app.dir_browser.path, join_dir(&listed, "repo"));
+        assert!(matches!(app.dir_browser.current(), Some(Err(_))));
+        assert_eq!(app.dir_browser.selection(), None);
+        render_all(&mut app);
 
-        // Stale responses are ignored.
-        let stale = app.dir_browser.request - 1;
-        app.apply_dir_listing(stale, Ok(DirListing { path: "/x".into(), dirs: vec![] }));
-        assert_eq!(app.dir_browser.path, join_dir(&listed, "repo"));
+        // Responses from an earlier open are ignored.
+        let stale = app.dir_browser.generation - 1;
+        app.apply_dir_listing(stale, "/x".into(), Ok(DirListing { path: "/x".into(), dirs: vec![] }));
+        assert!(!app.dir_browser.listings.contains_key("/x"));
 
-        app.dir_browser_select();
+        app.dir_browser_select(join_dir(&resolved, "repo"));
         assert!(!app.dir_browser.open);
-        assert_eq!(app.new_workstream.cwd, join_dir(&listed, "repo"));
+        assert_eq!(app.new_workstream.cwd, join_dir(&resolved, "repo"));
 
         // Closing the target form closes the browser.
         app.open_dir_browser(DirPickTarget::NewWorkstream, "local".into(), &root_s);

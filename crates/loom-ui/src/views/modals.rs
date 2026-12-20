@@ -6,7 +6,7 @@ use crate::widgets::{
     danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_input,
 };
 use eframe::egui::{self, RichText, Stroke};
-use loom_core::dirs::{join_dir, parent_dir};
+use loom_core::dirs::join_dir;
 use loom_core::models::{Host, Ticket, WorkstreamStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
@@ -337,6 +337,8 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
 }
 
 /// In-app directory browser for SSH hosts, opened from a form's Browse button.
+/// One path box drives it: the text after the last `/` filters the folder
+/// before it, Tab completes into the highlighted folder, Enter picks.
 fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     if !app.dir_browser.open {
         return;
@@ -354,88 +356,182 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
         return;
     }
     let mut open = true;
-    let mut navigate: Option<String> = None;
-    let mut select = false;
+    let mut select: Option<String> = None;
+    let query_before = app.dir_browser.query.clone();
+    let highlight_before = app.dir_browser.highlight;
 
-    show_modal_ordered(ctx, "Choose Directory", 480.0, egui::Order::Foreground, &mut open, |ui| {
+    show_modal_ordered(ctx, "Choose Directory", 520.0, egui::Order::Foreground, &mut open, |ui| {
         let b = &mut app.dir_browser;
-        ui.label(RichText::new(format!("On {host_label}")).size(12.0).color(p.text_muted));
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            let parent = parent_dir(&b.path);
-            ui.add_enabled_ui(parent.is_some() && !b.loading, |ui| {
-                if secondary_button(ui, "Up", p).on_hover_text("Parent directory").clicked() {
-                    navigate = parent.clone();
-                }
+        let input_id = egui::Id::new("dir_browser_query");
+        let focused = ui.memory(|m| m.has_focus(input_id));
+        let mut scroll_to_highlight = false;
+        if focused {
+            let (tab, up, down, enter, esc) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
             });
-            let w = ui.available_width();
-            let resp = text_input(ui, &mut b.path_input, "~ or /absolute/path", w, false, p);
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                navigate = Some(b.path_input.clone());
+            if up || down {
+                b.move_highlight(if up { -1 } else { 1 });
+                scroll_to_highlight = true;
             }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 110.0).max(120.0);
-            search_bar(ui, &mut b.filter, "Filter folders…", w, p);
-            ui.checkbox(&mut b.show_hidden, "Hidden");
-        });
-        if let Some(err) = &b.error {
-            ui.label(RichText::new(err).size(12.0).color(p.failed));
+            if tab && let Some(name) = b.highlighted().map(|d| d.name.clone()) {
+                b.descend(&name);
+            }
+            if enter {
+                select = b.selection();
+            }
+            if esc {
+                b.open = false;
+            }
         }
 
+        ui.label(RichText::new(format!("On {host_label}")).size(12.0).color(p.text_muted));
+        ui.add_space(2.0);
+        dir_breadcrumbs(ui, b, p);
         ui.add_space(4.0);
-        let q = b.filter.trim().to_lowercase();
+
+        let output = egui::TextEdit::singleline(&mut b.query)
+            .id(input_id)
+            .margin(egui::Margin::symmetric(10, 7))
+            .font(egui::FontId::monospace(13.0))
+            .text_color(p.text)
+            .background_color(p.card)
+            .hint_text(RichText::new("~/path/to/folder").size(12.5).color(p.text_muted))
+            .desired_width(ui.available_width())
+            .show(ui);
+        if b.cursor_to_end {
+            b.cursor_to_end = false;
+            let mut state = output.state;
+            let end = egui::text::CCursor::new(b.query.chars().count());
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), input_id);
+            ui.memory_mut(|m| m.request_focus(input_id));
+        }
+        if output.response.changed() {
+            b.highlight = 0;
+        }
+
+        if !b.recent.is_empty() {
+            ui.add_space(4.0);
+            let mut jump: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(RichText::new("Recent").size(11.5).color(p.text_muted));
+                for dir in &b.recent {
+                    let name = dir.rsplit('/').find(|s| !s.is_empty()).unwrap_or(dir);
+                    let chip = ui
+                        .add(
+                            egui::Button::new(RichText::new(name).size(11.5).color(p.text_secondary))
+                                .fill(p.elevated)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(10)),
+                        )
+                        .on_hover_text(dir);
+                    if chip.clicked() {
+                        jump = Some(format!("{dir}/"));
+                    }
+                }
+            });
+            if let Some(q) = jump {
+                b.set_query(q);
+            }
+        }
+
+        ui.add_space(6.0);
+        let mut descend: Option<String> = None;
         egui::Frame::NONE
             .fill(p.card)
             .stroke(Stroke::new(1.0_f32, p.border_subtle))
             .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(6))
+            .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("dir_browser_list")
-                    .min_scrolled_height(260.0)
-                    .max_height(260.0)
+                    .min_scrolled_height(280.0)
+                    .max_height(280.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.set_min_height(260.0);
-                        if b.loading {
+                        ui.set_min_height(280.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let muted = |ui: &mut egui::Ui, text: String, color| {
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new("Loading…").size(12.0).color(p.text_muted));
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(text).size(12.0).color(color));
                             });
+                        };
+                        let listing_path = match b.current() {
+                            None => {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.spinner();
+                                    ui.label(RichText::new("Loading…").size(12.0).color(p.text_muted));
+                                });
+                                return;
+                            }
+                            Some(Err(e)) => {
+                                muted(ui, e.clone(), p.failed);
+                                muted(ui, "Fix the path, or Backspace to go up.".into(), p.text_muted);
+                                return;
+                            }
+                            Some(Ok(l)) => l.path.clone(),
+                        };
+                        let matches = b.matches();
+                        if matches.is_empty() {
+                            let msg = if b.partial().is_empty() {
+                                "No subfolders. Press Enter to choose this one.".to_string()
+                            } else {
+                                format!("No folders match \u{201c}{}\u{201d}", b.partial())
+                            };
+                            muted(ui, msg, p.text_muted);
+                            return;
                         }
-                        let visible: Vec<&String> = b
-                            .dirs
-                            .iter()
-                            .filter(|d| b.show_hidden || !d.starts_with('.'))
-                            .filter(|d| q.is_empty() || d.to_lowercase().contains(&q))
-                            .collect();
-                        if !b.loading && visible.is_empty() && b.error.is_none() {
-                            ui.label(RichText::new("No subfolders").size(12.0).color(p.text_muted));
-                        }
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        for d in visible {
-                            let row = ui.add_sized(
-                                [ui.available_width(), 22.0],
-                                egui::Button::new(RichText::new(format!("{d}/")).size(12.5).color(p.text))
-                                    .frame(false),
-                            );
-                            if row.clicked() && !b.loading {
-                                navigate = Some(join_dir(&b.path, d));
+                        let hl = b.highlight.min(matches.len() - 1);
+                        for (i, d) in matches.iter().enumerate() {
+                            let row = dir_row(ui, &d.name, d.is_repo, i == hl, p);
+                            if i == hl && scroll_to_highlight {
+                                row.row.scroll_to_me(None);
+                            }
+                            if row.select || row.row.double_clicked() {
+                                select = Some(join_dir(&listing_path, &d.name));
+                            } else if row.row.clicked() {
+                                descend = Some(d.name.clone());
                             }
                         }
                     });
             });
+        if let Some(name) = descend {
+            b.descend(&name);
+        }
 
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Tab open folder · Up/Down move · Enter choose")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.checkbox(&mut b.show_hidden, "Hidden").changed() {
+                    b.highlight = 0;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
+        let picked = b.selection();
         button_row(ui, |ui| {
-            ui.add_enabled_ui(!b.path.is_empty() && !b.loading, |ui| {
-                if primary_button(ui, "Use This Directory", p).clicked() {
-                    select = true;
+            ui.add_enabled_ui(picked.is_some(), |ui| {
+                if primary_button(ui, "Choose", p).clicked() {
+                    select = picked.clone();
                 }
             });
             if secondary_button(ui, "Cancel", p).clicked() {
@@ -443,7 +539,8 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.label(RichText::new(&b.path).size(12.0).monospace().color(p.text_secondary));
+                let text = picked.as_deref().unwrap_or("");
+                ui.label(RichText::new(text).size(12.0).monospace().color(p.text_secondary));
             });
         });
     });
@@ -451,11 +548,111 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
     if !open {
         app.dir_browser.open = false;
     }
-    if select {
-        app.dir_browser_select();
-    } else if let Some(path) = navigate {
-        app.dir_browser_navigate(path);
+    if let Some(path) = select {
+        app.dir_browser_select(path);
+    } else if app.dir_browser.query != query_before || app.dir_browser.highlight != highlight_before {
+        app.dir_browser_sync();
     }
+}
+
+/// Clickable segments of the resolved directory being listed.
+fn dir_breadcrumbs(ui: &mut egui::Ui, b: &mut crate::app::DirBrowser, p: &Palette) {
+    let path = match b.current() {
+        Some(Ok(l)) => l.path.clone(),
+        _ => String::new(),
+    };
+    let mut jump: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(18.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let crumb = |ui: &mut egui::Ui, label: &str, last: bool| {
+            let color = if last { p.text } else { p.text_secondary };
+            ui.add(egui::Button::new(RichText::new(label).size(12.0).color(color)).frame(false))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        };
+        if path.is_empty() {
+            return;
+        }
+        if crumb(ui, "/", segments.is_empty()) {
+            jump = Some("/".into());
+        }
+        let mut acc = String::new();
+        for (i, seg) in segments.iter().enumerate() {
+            acc.push('/');
+            acc.push_str(seg);
+            if i > 0 {
+                ui.label(RichText::new("/").size(12.0).color(p.text_muted));
+            }
+            if crumb(ui, seg, i + 1 == segments.len()) {
+                jump = Some(format!("{acc}/"));
+            }
+        }
+    });
+    if let Some(q) = jump {
+        b.set_query(q);
+    }
+}
+
+struct DirRow {
+    row: egui::Response,
+    /// The row's inline Choose button was clicked.
+    select: bool,
+}
+
+fn dir_row(ui: &mut egui::Ui, name: &str, is_repo: bool, highlighted: bool, p: &Palette) -> DirRow {
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let hovered = ui.rect_contains_pointer(rect);
+    let painter = ui.painter_at(rect);
+    if highlighted {
+        painter.rect_filled(rect, 4.0, p.accent_soft);
+    } else if hovered {
+        painter.rect_filled(rect, 4.0, p.card_hover);
+    }
+
+    // Folder glyph: a tab over a body.
+    let icon_color = if is_repo { p.accent } else { p.text_muted };
+    let c = egui::pos2(rect.left() + 16.0, rect.center().y);
+    let body = egui::Rect::from_center_size(c + egui::vec2(0.0, 1.0), egui::vec2(13.0, 9.0));
+    let tab = egui::Rect::from_min_size(body.left_top() - egui::vec2(0.0, 2.0), egui::vec2(6.0, 3.0));
+    painter.rect_filled(tab, 1.0, icon_color);
+    painter.rect_filled(body, 1.5, icon_color);
+
+    let text_color = if highlighted { p.text } else { p.text_secondary };
+    let galley = painter.layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), text_color);
+    let text_pos = egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0);
+    let name_end = text_pos.x + galley.size().x;
+    painter.galley(text_pos, galley, text_color);
+
+    if is_repo {
+        let badge = painter.layout_no_wrap("git".into(), egui::FontId::proportional(10.5), p.text_muted);
+        let r = egui::Rect::from_min_size(
+            egui::pos2(name_end + 8.0, rect.center().y - 8.0),
+            egui::vec2(badge.size().x + 10.0, 16.0),
+        );
+        painter.rect_stroke(r, 8.0, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+        painter.galley(r.center() - badge.size() / 2.0, badge, p.text_muted);
+    }
+
+    // Painted and hit-tested by hand: adding a real widget here would take
+    // layout space and push the rows below it down.
+    let mut select = false;
+    if hovered {
+        let label = painter.layout_no_wrap("Choose".into(), egui::FontId::proportional(11.5), p.text_secondary);
+        let size = label.size() + egui::vec2(16.0, 6.0);
+        let btn = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - size.x - 6.0, rect.center().y - size.y / 2.0),
+            size,
+        );
+        let resp = ui.interact(btn, row.id.with("choose"), egui::Sense::click());
+        let fill = if resp.hovered() { p.card_hover } else { p.elevated };
+        painter.rect(btn, 5.0, fill, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+        painter.galley(btn.center() - label.size() / 2.0, label, p.text_secondary);
+        select = resp.clicked();
+    }
+    DirRow { row: row.on_hover_cursor(egui::CursorIcon::PointingHand), select }
 }
 
 fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
