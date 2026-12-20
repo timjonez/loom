@@ -40,6 +40,19 @@ impl HistoryAgent {
         }
     }
 
+    /// Stable identifier, matching the serde name (`claude`, `opencode`, `agy`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryAgent::Claude => "claude",
+            HistoryAgent::OpenCode => "opencode",
+            HistoryAgent::Antigravity => "agy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        HistoryAgent::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+
     pub fn short_label(self) -> &'static str {
         match self {
             HistoryAgent::Claude => "Claude",
@@ -350,7 +363,7 @@ out.sort(key=lambda s: -s["time"])
 print(json.dumps(out[:600]))
 "#;
 
-const REMOTE_PYTHON_CMD: &str =
+pub(crate) const REMOTE_PYTHON_CMD: &str =
     "sh -c 'command -v python3 >/dev/null 2>&1 || exit 127; exec python3 -'";
 
 /// Parses the JSON output produced by `DISCOVERY_SCRIPT`, skipping entries

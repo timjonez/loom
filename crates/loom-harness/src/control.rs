@@ -665,6 +665,7 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
         cwd,
         worktree_path,
         archived_at: None,
+        agent_session: None,
         muted: false,
         created_at: now,
         updated_at: now,

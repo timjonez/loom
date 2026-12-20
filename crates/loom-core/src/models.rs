@@ -200,6 +200,10 @@ pub struct Session {
     /// Desktop notifications are off for this session.
     #[serde(default)]
     pub muted: bool,
+    /// The coding-agent session last known to run here, which restoring the
+    /// session resumes. Only its own setter writes it, never upserts.
+    #[serde(default)]
+    pub agent_session: Option<crate::agent::AgentSession>,
     pub created_at: i64,
     pub updated_at: i64,
 }

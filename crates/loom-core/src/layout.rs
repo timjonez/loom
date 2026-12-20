@@ -299,6 +299,7 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at,
             updated_at: created_at,

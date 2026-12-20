@@ -35,6 +35,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
         cwd: dir.into(),
         worktree_path: None,
         archived_at: None,
+        agent_session: None,
         muted: false,
         created_at: 0,
         updated_at: 0,

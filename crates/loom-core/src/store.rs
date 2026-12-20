@@ -1,3 +1,5 @@
+use crate::agent::AgentSession;
+use crate::history::HistoryAgent;
 use crate::layout::GraphPositions;
 use crate::models::{
     Host, HostKind, Session, SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind,
@@ -8,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -74,6 +76,8 @@ CREATE TABLE sessions (
     worktree_path TEXT,
     archived_at INTEGER,
     muted INTEGER NOT NULL DEFAULT 0,
+    agent TEXT,
+    agent_session_id TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -91,9 +95,9 @@ CREATE TABLE IF NOT EXISTS graph_positions (
 "#;
 
 const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
-/// What `get`/`list` read: the upserted columns plus `muted`, which only
-/// its own setter writes.
-const SESSION_READ_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at, muted";
+/// What `get`/`list` read: the upserted columns plus `muted` and the agent
+/// session, which only their own setters write.
+const SESSION_READ_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at, muted, agent, agent_session_id";
 const WORKSTREAM_COLS: &str =
     "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted";
 const TICKET_COLS: &str =
@@ -509,6 +513,17 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records (or clears) the coding-agent session that runs in a session.
+    /// Upserts never touch it, so status updates can't erase it.
+    pub fn set_session_agent(&self, session_id: &str, agent: Option<&AgentSession>) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE sessions SET agent = ?1, agent_session_id = ?2 WHERE id = ?3",
+            params![agent.map(|a| a.agent.as_str()), agent.map(|a| a.id.as_str()), session_id],
+        )?;
+        Ok(())
+    }
+
     /// Turns desktop notifications off (`true`) or on for one session.
     /// Upserts never touch `muted`.
     pub fn set_session_muted(&self, session_id: &str, muted: bool) -> Result<()> {
@@ -638,6 +653,10 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         updated_at: r.get(10)?,
         archived_at: r.get(11)?,
         muted: r.get::<_, i64>(12)? != 0,
+        agent_session: match (r.get::<_, Option<String>>(13)?, r.get::<_, Option<String>>(14)?) {
+            (Some(agent), Some(id)) => HistoryAgent::parse(&agent).map(|agent| AgentSession { agent, id }),
+            _ => None,
+        },
     })
 }
 
@@ -799,6 +818,22 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !workstream_muted {
             tx.execute_batch("ALTER TABLE workstreams ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;")?;
         }
+        tx.execute_batch("PRAGMA user_version = 8;")?;
+        tx.commit()?;
+    }
+
+    // v9: the coding-agent session that ran in each session, for resuming.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 8 {
+        let has_agent = table_has_column(conn, "sessions", "agent")?;
+        let has_agent_sid = table_has_column(conn, "sessions", "agent_session_id")?;
+        let tx = conn.transaction()?;
+        if !has_agent {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN agent TEXT;")?;
+        }
+        if !has_agent_sid {
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT;")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -886,6 +921,7 @@ mod tests {
             cwd: "/tmp".into(),
             worktree_path: None,
             archived_at: None,
+            agent_session: None,
             muted: false,
             created_at: 1,
             updated_at: 1,
@@ -1051,6 +1087,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 worktree_path: None,
                 archived_at: None,
+                agent_session: None,
                 muted: false,
                 created_at: 1,
                 updated_at: 1,
@@ -1412,5 +1449,27 @@ mod tests {
         assert!(!store.get_workstream("a").unwrap().unwrap().muted);
         store.set_workstream_muted("a", true).unwrap();
         assert!(store.get_workstream("a").unwrap().unwrap().muted);
+        // v9 adds the agent session columns, empty for existing sessions.
+        assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, None);
+    }
+
+    #[test]
+    fn agent_session_persists_and_survives_upserts() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        store.upsert_session(&session("s1", "a")).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, None);
+
+        let agent = AgentSession { agent: HistoryAgent::Claude, id: "abc-123".into() };
+        store.set_session_agent("s1", Some(&agent)).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, Some(agent.clone()));
+
+        // The session manager upserts stale copies on every status change.
+        store.upsert_session(&session("s1", "a")).unwrap();
+        store.update_session_status("s1", SessionStatus::Finished, 50).unwrap();
+        assert_eq!(store.list_sessions(None).unwrap()[0].agent_session, Some(agent));
+
+        store.set_session_agent("s1", None).unwrap();
+        assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, None);
     }
 }

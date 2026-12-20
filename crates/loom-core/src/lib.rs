@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod control;
 pub mod dirs;
 pub mod history;
