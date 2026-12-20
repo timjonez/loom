@@ -9,13 +9,15 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use loom_core::control::{
     ControlRequest, ControlResponse, SessionCreateParams, SessionIdParams, SessionLaunchParams,
-    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionView,
-    SessionWaitEntry, SessionWaitParams, SessionWaitResult, WorkstreamCreateParams, WorkstreamDetail,
-    WorkstreamGetParams, WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult, default_wait_statuses,
+    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionUpdateParams,
+    SessionView, SessionWaitEntry, SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams,
+    WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams,
+    WorkstreamLinkParams, WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams,
+    WorkstreamUpdateParams, WorkstreamView, WhoamiParams, WhoamiResult, default_wait_statuses,
 };
 use loom_core::hosts::local_host;
-use loom_core::models::{Host, Session, SessionStatus, Workstream, WorkstreamStatus};
-use loom_core::worktree::create_session_worktree;
+use loom_core::models::{Host, Session, SessionStatus, Workstream, WorkstreamLink, WorkstreamStatus};
+use loom_core::worktree::{create_session_worktree, inspect_session_worktree, remove_session_worktree};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -190,6 +192,38 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
             let res = handle_workstream_create(state, p)?;
             Ok(serde_json::to_value(res)?)
         }
+        "workstream.update" => {
+            let p: WorkstreamUpdateParams = parse_params(params)?;
+            let res = handle_workstream_update(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "workstream.set_ticket" => {
+            let p: WorkstreamTicketParams = parse_params(params)?;
+            let res = handle_workstream_set_ticket(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "workstream.archive" => {
+            let p: WorkstreamArchiveParams = parse_params(params)?;
+            let res = handle_workstream_archive(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "workstream.unarchive" => {
+            let p: WorkstreamGetParams = parse_params(params)?;
+            let res = handle_workstream_unarchive(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "workstream.delete" => {
+            let p: WorkstreamGetParams = parse_params(params)?;
+            handle_workstream_delete(state, p).await
+        }
+        "workstream.link" => {
+            let p: WorkstreamLinkParams = parse_params(params)?;
+            handle_workstream_link(state, p)
+        }
+        "workstream.unlink" => {
+            let p: WorkstreamUnlinkParams = parse_params(params)?;
+            handle_workstream_unlink(state, p)
+        }
         "session.list" => {
             let p: SessionListParams = parse_params(params)?;
             let res = handle_session_list(state, p)?;
@@ -203,6 +237,11 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
         "session.create" => {
             let p: SessionCreateParams = parse_params(params)?;
             let res = handle_session_create(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.update" => {
+            let p: SessionUpdateParams = parse_params(params)?;
+            let res = handle_session_update(state, p)?;
             Ok(serde_json::to_value(res)?)
         }
         "session.launch" => {
@@ -251,6 +290,7 @@ fn session_view(state: &ServerState, s: &Session) -> SessionView {
         worktree_path: s.worktree_path.clone(),
         attached: live.as_ref().is_some_and(|t| t.is_attached()),
         persistent: live.as_ref().is_some_and(|t| t.is_persistent()),
+        muted: s.muted,
         created_at: s.created_at,
         updated_at: s.updated_at,
     }
@@ -265,6 +305,7 @@ fn workstream_view(state: &ServerState, u: &Workstream) -> Result<WorkstreamView
         default_host_id: u.default_host_id.clone(),
         default_cwd: u.default_cwd.clone(),
         status: u.status,
+        muted: u.muted,
         session_count: count,
         created_at: u.created_at,
         updated_at: u.updated_at,
@@ -360,12 +401,190 @@ fn handle_workstream_create(state: &ServerState, p: WorkstreamCreateParams) -> R
         default_host_id: host_id,
         default_cwd: cwd,
         status: WorkstreamStatus::Active,
+        muted: false,
         created_at: now,
         updated_at: now,
     };
     state.manager.store().upsert_workstream(&workstream)?;
     (state.on_change)();
     workstream_view(state, &workstream)
+}
+
+fn handle_workstream_update(state: &ServerState, p: WorkstreamUpdateParams) -> Result<WorkstreamView> {
+    let store = state.manager.store();
+    let mut w = require_workstream(state, &p.workstream_id)?;
+    if let Some(title) = p.title {
+        let title = title.trim();
+        if title.is_empty() {
+            bail!("workstream title cannot be empty");
+        }
+        w.title = title.to_string();
+    }
+    if let Some(host_id) = p.host_id {
+        w.default_host_id = resolve_host(state, host_id.trim())?.id;
+    }
+    if let Some(cwd) = p.cwd {
+        let cwd = cwd.trim();
+        if cwd.is_empty() {
+            bail!("workstream cwd cannot be empty");
+        }
+        w.default_cwd = cwd.to_string();
+    }
+    w.updated_at = Utc::now().timestamp();
+    store.upsert_workstream(&w)?;
+    if let Some(muted) = p.muted {
+        store.set_workstream_muted(&w.id, muted)?;
+    }
+    (state.on_change)();
+    workstream_view(state, &require_workstream(state, &w.id)?)
+}
+
+fn handle_workstream_set_ticket(state: &ServerState, p: WorkstreamTicketParams) -> Result<WorkstreamView> {
+    let store = state.manager.store();
+    let w = require_workstream(state, &p.workstream_id)?;
+    let ticket_id = match p.ticket.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        None => None,
+        Some(wanted) => Some(
+            store
+                .list_tickets()?
+                .into_iter()
+                .find(|t| t.id == wanted || t.external_key.eq_ignore_ascii_case(wanted))
+                .with_context(|| format!("ticket not found: {wanted} (has it synced yet?)"))?
+                .id,
+        ),
+    };
+    store.set_workstream_ticket(&w.id, ticket_id.as_deref(), Utc::now().timestamp())?;
+    (state.on_change)();
+    workstream_view(state, &require_workstream(state, &w.id)?)
+}
+
+/// Stops every session in the workstream that is running or has a terminal.
+async fn stop_workstream_sessions(state: &ServerState, sessions: &[Session]) -> Result<()> {
+    for s in sessions {
+        if s.status.is_running() || state.manager.terminal(&s.id).is_some() {
+            let host = resolve_host(state, &s.host_id)?;
+            state.manager.stop(s, &host).await;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_workstream_archive(
+    state: &ServerState,
+    p: WorkstreamArchiveParams,
+) -> Result<WorkstreamArchiveResult> {
+    let store = state.manager.store();
+    let w = require_workstream(state, &p.workstream_id)?;
+    let sessions = store.list_sessions(Some(&w.id))?;
+    stop_workstream_sessions(state, &sessions).await?;
+
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    for s in sessions.iter().filter(|s| s.worktree_path.is_some()) {
+        let wt = s.worktree_path.clone().unwrap_or_default();
+        if p.keep_worktrees {
+            kept.push(format!("{wt} (kept on request)"));
+            continue;
+        }
+        let host = resolve_host(state, &s.host_id)?;
+        let repo = s.cwd.clone();
+        // Ok(None): removed. Ok(Some(why)): kept on disk.
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let st = inspect_session_worktree(&host, &wt)?;
+            if !st.is_safe_to_remove() {
+                let what = match (st.dirty, st.unpushed_commits) {
+                    (true, 0) => "uncommitted changes".to_string(),
+                    (false, n) => format!("{n} unpushed commit(s)"),
+                    (true, n) => format!("uncommitted changes and {n} unpushed commit(s)"),
+                };
+                return Ok(Some(format!("{wt} (has {what})")));
+            }
+            remove_session_worktree(&host, &repo, &st, false)?;
+            Ok(None)
+        })
+        .await
+        .context("worktree task panicked")?;
+        let wt = s.worktree_path.clone().unwrap_or_default();
+        match outcome {
+            Ok(None) => {
+                if let Some(mut fresh) = store.get_session(&s.id)? {
+                    fresh.worktree_path = None;
+                    store.upsert_session(&fresh)?;
+                }
+                removed.push(wt);
+            }
+            Ok(Some(why)) => kept.push(why),
+            Err(e) => kept.push(format!("{wt} (couldn't remove: {e:#})")),
+        }
+    }
+
+    store.set_workstream_status(&w.id, WorkstreamStatus::Archived, Utc::now().timestamp())?;
+    (state.on_change)();
+    Ok(WorkstreamArchiveResult {
+        workstream: workstream_view(state, &require_workstream(state, &w.id)?)?,
+        removed_worktrees: removed,
+        kept_worktrees: kept,
+    })
+}
+
+fn handle_workstream_unarchive(state: &ServerState, p: WorkstreamGetParams) -> Result<WorkstreamView> {
+    let w = require_workstream(state, &p.workstream_id)?;
+    state
+        .manager
+        .store()
+        .set_workstream_status(&w.id, WorkstreamStatus::Active, Utc::now().timestamp())?;
+    (state.on_change)();
+    workstream_view(state, &require_workstream(state, &w.id)?)
+}
+
+async fn handle_workstream_delete(state: &ServerState, p: WorkstreamGetParams) -> Result<Value> {
+    let store = state.manager.store();
+    let w = require_workstream(state, &p.workstream_id)?;
+    let sessions = store.list_sessions(Some(&w.id))?;
+    stop_workstream_sessions(state, &sessions).await?;
+    store.delete_workstream(&w.id)?;
+    (state.on_change)();
+    let left: Vec<String> = sessions.into_iter().filter_map(|s| s.worktree_path).collect();
+    Ok(json!({"deleted": true, "workstream_id": w.id, "worktrees_left_on_disk": left}))
+}
+
+fn handle_workstream_link(state: &ServerState, p: WorkstreamLinkParams) -> Result<Value> {
+    let from = require_workstream(state, &p.from_workstream_id)?;
+    let to = require_workstream(state, &p.to_workstream_id)?;
+    state.manager.store().upsert_workstream_link(&WorkstreamLink {
+        from_workstream_id: from.id.clone(),
+        to_workstream_id: to.id.clone(),
+        kind: p.kind,
+    })?;
+    (state.on_change)();
+    Ok(json!({"from_workstream_id": from.id, "to_workstream_id": to.id, "kind": p.kind}))
+}
+
+fn handle_workstream_unlink(state: &ServerState, p: WorkstreamUnlinkParams) -> Result<Value> {
+    let store = state.manager.store();
+    store.remove_workstream_link(&p.workstream_id, &p.other_workstream_id)?;
+    store.remove_workstream_link(&p.other_workstream_id, &p.workstream_id)?;
+    (state.on_change)();
+    Ok(json!({"unlinked": true}))
+}
+
+fn handle_session_update(state: &ServerState, p: SessionUpdateParams) -> Result<SessionView> {
+    let store = state.manager.store();
+    let mut s = require_session(state, &p.session_id)?;
+    if let Some(title) = p.title {
+        let title = title.trim();
+        if title.is_empty() {
+            bail!("session title cannot be empty");
+        }
+        s.title = title.to_string();
+        s.updated_at = Utc::now().timestamp();
+        store.upsert_session(&s)?;
+    }
+    if let Some(muted) = p.muted {
+        store.set_session_muted(&s.id, muted)?;
+    }
+    (state.on_change)();
+    Ok(session_view(state, &require_session(state, &s.id)?))
 }
 
 fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<SessionView>> {
@@ -446,6 +665,7 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
         cwd,
         worktree_path,
         archived_at: None,
+        muted: false,
         created_at: now,
         updated_at: now,
     };

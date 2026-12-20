@@ -5,11 +5,13 @@ use anyhow::{Context, Result, bail};
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
     ENV_SESSION_ID, ENV_WORKSTREAM_ID, SessionCreateParams, SessionIdParams, SessionLaunchParams,
-    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionView,
-    SessionWaitParams, SessionWaitResult, WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams,
-    WorkstreamListParams, WorkstreamView, WhoamiParams, WhoamiResult, resolve_socket_path,
+    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionUpdateParams,
+    SessionView, SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult,
+    WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams,
+    WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
+    WorkstreamView, WhoamiParams, WhoamiResult, resolve_socket_path,
 };
-use loom_core::models::{Host, SessionStatus};
+use loom_core::models::{Host, SessionStatus, WorkstreamLinkKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -30,11 +32,26 @@ COMMANDS:
   workstream get <workstream-id>              Show workstream details and its sessions
   workstream create <title> [--cwd <dir>] [--host <id>]
                                               Create a new workstream
+  workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>]
+                                              Rename or change default host/directory
+  workstream ticket <workstream-id> <ticket-id-or-key> | --detach
+                                              Attach a synced ticket (e.g. ENG-12) or detach it
+  workstream link <workstream-id> <other-id> [--blocks | --blocked-by | --related]
+                                              Link two workstreams (related by default)
+  workstream unlink <workstream-id> <other-id>
+                                              Remove the link between two workstreams
+  workstream mute|unmute <workstream-id>      Turn desktop notifications off/on for it
+  workstream archive <workstream-id> [--keep-worktrees]
+                                              Stop its sessions, remove clean worktrees, archive
+  workstream unarchive <workstream-id>        Make an archived workstream active again
+  workstream delete <workstream-id>           Stop its sessions and delete it (worktrees stay on disk)
   (`ws` is accepted as a short alias for `workstream`)
 
   session list [--workstream <id>] [--status <st>] [--all]
                                               List sessions
   session get <session-id>                    Show session details
+  session rename <session-id> <title>         Rename a session
+  session mute|unmute <session-id>            Turn desktop notifications off/on for it
   session create [--workstream <id>] [--title <t>] [--cwd <dir>] [--host <id>]
                  [--worktree] [--no-launch] [--command <sh>] [-- <argv...>]
                                               Create (and launch) a session
@@ -152,7 +169,7 @@ fn run_host(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
 
 fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
     let Some(sub) = args.first().map(String::as_str) else {
-        bail!("usage: loom workstream <list|get|create>");
+        bail!("usage: loom workstream <list|get|create|update|ticket|link|unlink|mute|unmute|archive|unarchive|delete>");
     };
     let rest = &args[1..];
     match sub {
@@ -256,13 +273,185 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
             }
             Ok(ExitCode::SUCCESS)
         }
+        "update" | "edit" => {
+            let workstream_id = rest
+                .first()
+                .context("usage: loom workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>]")?
+                .clone();
+            let mut params = WorkstreamUpdateParams {
+                workstream_id,
+                ..Default::default()
+            };
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--title" | "-t" => params.title = Some(next_arg(rest, &mut i, "--title")?),
+                    "--cwd" => params.cwd = Some(next_arg(rest, &mut i, "--cwd")?),
+                    "--host" => params.host_id = Some(next_arg(rest, &mut i, "--host")?),
+                    other => bail!("unknown argument for `workstream update`: {other}"),
+                }
+                i += 1;
+            }
+            if params.title.is_none() && params.cwd.is_none() && params.host_id.is_none() {
+                bail!("nothing to change: pass --title, --cwd or --host");
+            }
+            let w: WorkstreamView = client.call("workstream.update", &params)?;
+            print_workstream_line(opts, &w)
+        }
+        "mute" | "unmute" => {
+            let workstream_id = rest
+                .first()
+                .with_context(|| format!("usage: loom workstream {sub} <workstream-id>"))?
+                .clone();
+            let w: WorkstreamView = client.call(
+                "workstream.update",
+                &WorkstreamUpdateParams {
+                    workstream_id,
+                    muted: Some(sub == "mute"),
+                    ..Default::default()
+                },
+            )?;
+            print_workstream_line(opts, &w)
+        }
+        "ticket" => {
+            let usage = "usage: loom workstream ticket <workstream-id> <ticket-id-or-key> | --detach";
+            let workstream_id = rest.first().context(usage)?.clone();
+            let ticket = match rest.get(1).map(String::as_str) {
+                Some("--detach") => None,
+                Some(t) if !t.starts_with('-') => Some(t.to_string()),
+                _ => bail!(usage),
+            };
+            let w: WorkstreamView =
+                client.call("workstream.set_ticket", &WorkstreamTicketParams { workstream_id, ticket })?;
+            print_workstream_line(opts, &w)
+        }
+        "link" => {
+            let usage = "usage: loom workstream link <workstream-id> <other-id> [--blocks | --blocked-by | --related]";
+            let (Some(this), Some(other)) = (rest.first(), rest.get(1)) else {
+                bail!(usage);
+            };
+            let (from, to, kind) = match rest.get(2).map(String::as_str) {
+                None | Some("--related") => (this.clone(), other.clone(), WorkstreamLinkKind::Related),
+                Some("--blocks") => (this.clone(), other.clone(), WorkstreamLinkKind::Blocks),
+                Some("--blocked-by") => (other.clone(), this.clone(), WorkstreamLinkKind::Blocks),
+                Some(f) => bail!("unknown flag for `workstream link`: {f}"),
+            };
+            if rest.len() > 3 {
+                bail!(usage);
+            }
+            let res: Value = client.call(
+                "workstream.link",
+                &WorkstreamLinkParams {
+                    from_workstream_id: from.clone(),
+                    to_workstream_id: to.clone(),
+                    kind,
+                },
+            )?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("{from} {} {to}", kind.as_str());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "unlink" => {
+            let (Some(this), Some(other)) = (rest.first(), rest.get(1)) else {
+                bail!("usage: loom workstream unlink <workstream-id> <other-id>");
+            };
+            let res: Value = client.call(
+                "workstream.unlink",
+                &WorkstreamUnlinkParams {
+                    workstream_id: this.clone(),
+                    other_workstream_id: other.clone(),
+                },
+            )?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("unlinked");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "archive" => {
+            let workstream_id = rest
+                .first()
+                .context("usage: loom workstream archive <workstream-id> [--keep-worktrees]")?
+                .clone();
+            let mut keep_worktrees = false;
+            for flag in &rest[1..] {
+                match flag.as_str() {
+                    "--keep-worktrees" => keep_worktrees = true,
+                    f => bail!("unknown flag for `workstream archive`: {f}"),
+                }
+            }
+            let res: WorkstreamArchiveResult = client.call(
+                "workstream.archive",
+                &WorkstreamArchiveParams {
+                    workstream_id,
+                    keep_worktrees,
+                },
+            )?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("archived {}", res.workstream.id);
+                for wt in &res.removed_worktrees {
+                    println!("  removed {wt}");
+                }
+                for wt in &res.kept_worktrees {
+                    println!("  kept    {wt}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "unarchive" => {
+            let workstream_id = rest
+                .first()
+                .context("usage: loom workstream unarchive <workstream-id>")?
+                .clone();
+            let w: WorkstreamView = client.call("workstream.unarchive", &WorkstreamGetParams { workstream_id })?;
+            print_workstream_line(opts, &w)
+        }
+        "delete" | "rm" => {
+            let workstream_id = rest
+                .first()
+                .context("usage: loom workstream delete <workstream-id>")?
+                .clone();
+            let res: Value = client.call("workstream.delete", &WorkstreamGetParams { workstream_id })?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("deleted");
+                for wt in res["worktrees_left_on_disk"].as_array().into_iter().flatten() {
+                    println!("  worktree left on disk: {}", wt.as_str().unwrap_or_default());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         other => bail!("unknown `workstream` subcommand: {other}"),
     }
 }
 
+fn print_workstream_line(opts: &GlobalOpts, w: &WorkstreamView) -> Result<ExitCode> {
+    if opts.json {
+        print_json(w)?;
+    } else {
+        let muted = if w.muted { "\tmuted" } else { "" };
+        println!(
+            "{}\t{}\t{}\t{}\t{}{muted}",
+            w.id,
+            w.status.as_str(),
+            w.default_host_id,
+            w.default_cwd,
+            w.title
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
     let Some(sub) = args.first().map(String::as_str) else {
-        bail!("usage: loom session <list|get|create|launch|stop|delete|read|send|wait>");
+        bail!("usage: loom session <list|get|rename|mute|unmute|create|launch|stop|delete|read|send|wait>");
     };
     let rest = &args[1..];
     match sub {
@@ -321,6 +510,45 @@ fn run_session(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -
                 print_json(&s)?;
             } else {
                 print_session_detail(&s);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "rename" => {
+            let (Some(session_id), Some(_)) = (rest.first(), rest.get(1)) else {
+                bail!("usage: loom session rename <session-id> <title>");
+            };
+            let s: SessionView = client.call(
+                "session.update",
+                &SessionUpdateParams {
+                    session_id: session_id.clone(),
+                    title: Some(rest[1..].join(" ")),
+                    ..Default::default()
+                },
+            )?;
+            if opts.json {
+                print_json(&s)?;
+            } else {
+                println!("{}  \"{}\"", s.id, s.title);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "mute" | "unmute" => {
+            let session_id = rest
+                .first()
+                .with_context(|| format!("usage: loom session {sub} <session-id>"))?
+                .clone();
+            let s: SessionView = client.call(
+                "session.update",
+                &SessionUpdateParams {
+                    session_id,
+                    muted: Some(sub == "mute"),
+                    ..Default::default()
+                },
+            )?;
+            if opts.json {
+                print_json(&s)?;
+            } else {
+                println!("{}  {}", s.id, if s.muted { "muted" } else { "unmuted" });
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -237,6 +237,7 @@ mod tests {
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             status: WorkstreamStatus::Active,
+            muted: false,
             created_at: 0,
             updated_at: 0,
         }
