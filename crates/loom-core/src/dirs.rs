@@ -7,11 +7,58 @@ use anyhow::{Context, Result, bail};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    /// Has a `.git` entry (a repo root or worktree).
+    pub is_repo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirListing {
     /// Absolute, resolved path that was listed.
     pub path: String,
-    /// Names (not paths) of subdirectories, visible ones first, each group sorted.
-    pub dirs: Vec<String>,
+    /// Subdirectories, visible ones first, each group sorted.
+    pub dirs: Vec<DirEntry>,
+}
+
+/// Splits a typed path into the directory to list and the trailing partial
+/// name that filters it: `~/src/lo` → (`~/src/`, `lo`).
+pub fn split_query(query: &str) -> (&str, &str) {
+    if query == "~" {
+        return (query, "");
+    }
+    match query.rfind('/') {
+        Some(i) => query.split_at(i + 1),
+        None => ("", query),
+    }
+}
+
+/// Cache key for listing the directory part of a query: trailing slashes
+/// dropped (except for `/`), so `~/src/` and `~/src` share a listing.
+pub fn listing_key(base: &str) -> String {
+    let base = base.trim();
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.is_empty() && base.starts_with('/') { "/".into() } else { trimmed.into() }
+}
+
+/// Entries matching `partial`, case-insensitively: prefix matches first, then
+/// substring matches, each in listing order. Hidden entries only appear when
+/// `show_hidden` is set or the partial itself starts with a dot.
+pub fn match_entries<'a>(dirs: &'a [DirEntry], partial: &str, show_hidden: bool) -> Vec<&'a DirEntry> {
+    let q = partial.to_lowercase();
+    let hidden_ok = show_hidden || q.starts_with('.');
+    let candidates = dirs.iter().filter(|d| hidden_ok || !d.name.starts_with('.'));
+    let (mut prefix, mut inner) = (Vec::new(), Vec::new());
+    for d in candidates {
+        let name = d.name.to_lowercase();
+        if name.starts_with(&q) {
+            prefix.push(d);
+        } else if name.contains(&q) {
+            inner.push(d);
+        }
+    }
+    prefix.extend(inner);
+    prefix
 }
 
 /// Parent of an absolute path (`/a/b` → `/a`, `/a` → `/`); `None` at the root.
@@ -50,12 +97,14 @@ fn cd_target(path: &str) -> String {
 }
 
 /// POSIX `sh` script printing the resolved directory, then one subdirectory
-/// name per line.
+/// per line as `g name` (has `.git`) or `d name`.
 fn list_script(path: &str) -> String {
     format!(
         "cd -- {} || exit 3; pwd -P; for f in * .*; do \
          case \"$f\" in .|..) continue;; esac; \
-         [ -d \"$f\" ] && printf '%s\\n' \"$f\"; done; exit 0",
+         [ -d \"$f\" ] || continue; \
+         if [ -e \"$f/.git\" ]; then t=g; else t=d; fi; \
+         printf '%s %s\\n' \"$t\" \"$f\"; done; exit 0",
         cd_target(path)
     )
 }
@@ -74,12 +123,14 @@ fn parse_listing(stdout: &str) -> Result<DirListing> {
         .filter(|p| p.starts_with('/'))
         .context("directory listing returned no path")?
         .to_string();
-    let (mut hidden, mut visible): (Vec<String>, Vec<String>) = lines
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .partition(|n| n.starts_with('.'));
-    visible.sort_by_key(|n| n.to_lowercase());
-    hidden.sort_by_key(|n| n.to_lowercase());
+    let (mut hidden, mut visible): (Vec<DirEntry>, Vec<DirEntry>) = lines
+        .filter_map(|l| {
+            let (kind, name) = l.split_once(' ')?;
+            (!name.is_empty()).then(|| DirEntry { name: name.into(), is_repo: kind == "g" })
+        })
+        .partition(|d| d.name.starts_with('.'));
+    visible.sort_by_key(|d| d.name.to_lowercase());
+    hidden.sort_by_key(|d| d.name.to_lowercase());
     visible.extend(hidden);
     Ok(DirListing { path, dirs: visible })
 }
@@ -124,12 +175,43 @@ mod tests {
         assert_eq!(cd_target("/it's"), "'/it'\\''s'");
     }
 
+    fn names(dirs: &[DirEntry]) -> Vec<&str> {
+        dirs.iter().map(|d| d.name.as_str()).collect()
+    }
+
     #[test]
     fn parses_and_sorts_hidden_last() {
-        let l = parse_listing("/home/x\n.config\nZeta\nalpha\n").unwrap();
+        let l = parse_listing("/home/x\nd .config\ng Zeta\nd alpha\nd my dir\n").unwrap();
         assert_eq!(l.path, "/home/x");
-        assert_eq!(l.dirs, vec!["alpha", "Zeta", ".config"]);
+        assert_eq!(names(&l.dirs), vec!["alpha", "my dir", "Zeta", ".config"]);
+        assert!(l.dirs.iter().find(|d| d.name == "Zeta").unwrap().is_repo);
+        assert!(!l.dirs[0].is_repo);
         assert!(parse_listing("").is_err());
+    }
+
+    #[test]
+    fn splits_queries() {
+        assert_eq!(split_query("~/src/lo"), ("~/src/", "lo"));
+        assert_eq!(split_query("/home/"), ("/home/", ""));
+        assert_eq!(split_query("/"), ("/", ""));
+        assert_eq!(split_query("~"), ("~", ""));
+        assert_eq!(split_query("proj"), ("", "proj"));
+        assert_eq!(listing_key("~/src/"), "~/src");
+        assert_eq!(listing_key("/"), "/");
+        assert_eq!(listing_key(""), "");
+    }
+
+    #[test]
+    fn matches_prefix_first_and_hides_dotdirs() {
+        let dirs: Vec<DirEntry> = ["builder", "loom", "loom-worktrees", "bloom", ".lo"]
+            .into_iter()
+            .map(|n| DirEntry { name: n.into(), is_repo: false })
+            .collect();
+        let m = |q, h| match_entries(&dirs, q, h).into_iter().map(|d| d.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(m("LO", false), vec!["loom", "loom-worktrees", "bloom"]);
+        assert_eq!(m("lo", true), vec!["loom", "loom-worktrees", "bloom", ".lo"]);
+        assert_eq!(m(".", false), vec![".lo"]);
+        assert_eq!(m("", false).len(), 4);
     }
 
     #[test]
@@ -144,7 +226,7 @@ mod tests {
             };
             assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
             let l = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
-            assert_eq!(l.dirs, vec!["it's here"], "{shell}");
+            assert_eq!(names(&l.dirs), vec!["it's here"], "{shell}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -156,10 +238,12 @@ mod tests {
         std::fs::create_dir_all(root.join("b dir")).unwrap();
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("a/.git")).unwrap();
         std::fs::write(root.join("file.txt"), "x").unwrap();
 
         let l = list_dirs(&local_host(), root.to_str().unwrap()).unwrap();
-        assert_eq!(l.dirs, vec!["a", "b dir", ".hidden"]);
+        assert_eq!(names(&l.dirs), vec!["a", "b dir", ".hidden"]);
+        assert!(l.dirs[0].is_repo && !l.dirs[1].is_repo);
         assert!(l.path.ends_with(&format!("loom-dirs-{}", std::process::id())));
 
         let err = list_dirs(&local_host(), root.join("nope").to_str().unwrap()).unwrap_err();
