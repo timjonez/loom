@@ -1,6 +1,7 @@
 use crate::app::{DirPickTarget, LinkChoice, LoomApp};
 use crate::theme::Palette;
 use crate::views::board::{provider_badge, render_workstream_detail_modal};
+use crate::views::history::render_session_history_modal;
 use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{
     danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_input,
@@ -15,6 +16,7 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_new_workstream_modal(app, ctx, p);
     render_add_session_modal(app, ctx, p);
     render_dir_browser_modal(app, ctx, p);
+    render_session_history_modal(app, ctx, p);
     render_link_modal(app, ctx, p);
     render_attach_ticket_modal(app, ctx, p);
     render_archive_modal(app, ctx, p);

@@ -9,6 +9,10 @@ use chrono::Utc;
 use eframe::egui;
 use loom_core::control::resolve_socket_path;
 use loom_core::dirs::{DirEntry, DirListing, join_dir, list_dirs, listing_key, match_entries, split_query};
+use loom_core::history::{
+    HistoryAgent, HistorySession, dirs_related, list_history, matches_query, truncate_title,
+    workstream_title_for_dir,
+};
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
@@ -62,6 +66,53 @@ pub enum UiEvent {
         key: String,
         result: Result<DirListing, String>,
     },
+    HistoryLoaded {
+        generation: u64,
+        host_id: String,
+        result: Result<Vec<HistorySession>, String>,
+    },
+}
+
+/// Maximum number of filtered rows rendered in the Session History modal.
+pub const HISTORY_VISIBLE_LIMIT: usize = 100;
+
+/// One rendered row in the Session History modal.
+#[derive(Debug, Clone)]
+pub struct HistoryRow {
+    pub host_id: String,
+    pub host_name: String,
+    pub session: HistorySession,
+    /// Matching visible session in an active workstream, if currently open in Loom.
+    pub open_session_id: Option<String>,
+    /// Whether this session matches an archived session or archived workstream in Loom.
+    pub archived_in_loom: bool,
+    /// Name of the matching Loom workstream, if any.
+    pub workstream_title: Option<String>,
+}
+
+/// State for the cross-host Session History modal (Claude Code, OpenCode, Antigravity).
+#[derive(Default)]
+pub struct SessionHistoryState {
+    pub open: bool,
+    pub query: String,
+    /// `None` = all hosts, `Some(host_id)` = single host.
+    pub host_filter: Option<String>,
+    /// `None` = all harnesses, `Some(agent)` = single harness.
+    pub agent_filter: Option<HistoryAgent>,
+    /// When true, only sessions previously archived in Loom are shown.
+    pub archived_only: bool,
+    pub selected: usize,
+    pub focus_search: bool,
+    /// Cached per-host history listings, retained across opens so the list renders immediately.
+    pub entries_by_host: HashMap<String, Vec<HistorySession>>,
+    /// Hosts currently being queried in the background.
+    pub loading_hosts: HashSet<String>,
+    /// Most recent error message per host.
+    pub failed_hosts: HashMap<String, String>,
+    /// Tracks `(host_id, agent, external_id) -> loom session_id` for sessions opened via history.
+    pub reopened_sessions: HashMap<(String, HistoryAgent, String), String>,
+    /// Bumped on every refresh; responses from earlier refreshes are ignored.
+    pub generation: u64,
 }
 
 /// Which form a folder-picker result should be written into.
@@ -306,6 +357,7 @@ pub struct LoomApp {
     pub new_workstream: NewWorkstreamForm,
     pub add_session: AddSessionForm,
     pub dir_browser: DirBrowser,
+    pub session_history: SessionHistoryState,
     pub link_form: LinkWorkstreamForm,
     pub attach_form: AttachTicketForm,
     pub archive_form: ArchiveForm,
@@ -351,9 +403,14 @@ pub struct LoomApp {
     omarchy_stamp: Option<OmarchyStamp>,
     omarchy_last_poll: Instant,
     control_server: Option<ControlServerHandle>,
+    egui_ctx: egui::Context,
     theme_dirty: bool,
     #[cfg(test)]
     skip_launch: bool,
+    #[cfg(test)]
+    skip_history_fetch: bool,
+    #[cfg(test)]
+    last_launched_argv: Option<Vec<String>>,
 }
 
 impl LoomApp {
@@ -404,7 +461,7 @@ impl LoomApp {
                 .build()
                 .expect("tokio runtime"),
         );
-        let (manager, event_rx) = SessionManager::new(store.clone(), ctx);
+        let (manager, event_rx) = SessionManager::new(store.clone(), ctx.clone());
         let manager = Arc::new(manager);
         let (ui_tx, ui_rx) = mpsc::channel(64);
 
@@ -446,6 +503,7 @@ impl LoomApp {
             new_workstream: NewWorkstreamForm::default(),
             add_session: AddSessionForm::default(),
             dir_browser: DirBrowser::default(),
+            session_history: SessionHistoryState::default(),
             link_form: LinkWorkstreamForm::default(),
             attach_form: AttachTicketForm::default(),
             archive_form: ArchiveForm::default(),
@@ -491,9 +549,14 @@ impl LoomApp {
             omarchy_stamp: None,
             omarchy_last_poll: Instant::now(),
             control_server: None,
+            egui_ctx: ctx,
             theme_dirty: true,
             #[cfg(test)]
             skip_launch: false,
+            #[cfg(test)]
+            skip_history_fetch: false,
+            #[cfg(test)]
+            last_launched_argv: None,
         };
         app.reload();
         app
@@ -940,6 +1003,9 @@ impl LoomApp {
                     self.apply_picked_directory(target, &host_id, path)
                 }
                 UiEvent::DirListed { generation, key, result } => self.apply_dir_listing(generation, key, result),
+                UiEvent::HistoryLoaded { generation, host_id, result } => {
+                    self.apply_history_loaded(generation, host_id, result)
+                }
             }
             dirty = true;
         }
@@ -1054,11 +1120,307 @@ impl LoomApp {
     pub fn has_sub_modal(&self) -> bool {
         self.new_workstream.open
             || self.add_session.open
+            || self.dir_browser.open
+            || self.session_history.open
             || self.link_form.open
             || self.attach_form.open
             || self.archive_form.workstream_id.is_some()
             || self.pending_delete_session_id.is_some()
             || self.pending_archive_session_id.is_some()
+    }
+
+    // ---- session history ----
+
+    /// Opens the Session History modal and refreshes past agent sessions across all hosts.
+    pub fn open_session_history(&mut self) {
+        self.session_history.open = true;
+        self.session_history.focus_search = true;
+        self.session_history.selected = 0;
+        self.refresh_session_history();
+    }
+
+    /// Queries every configured host in the background for past agent sessions.
+    pub fn refresh_session_history(&mut self) {
+        self.session_history.generation = self.session_history.generation.wrapping_add(1);
+        let generation = self.session_history.generation;
+        self.session_history.loading_hosts.clear();
+        self.session_history.failed_hosts.clear();
+
+        #[cfg(test)]
+        if self.skip_history_fetch {
+            return;
+        }
+
+        let hosts = self.hosts.clone();
+        for host in hosts {
+            let host_id = host.id.clone();
+            self.session_history.loading_hosts.insert(host_id.clone());
+            let tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || list_history(&host))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                let _ = tx
+                    .send(UiEvent::HistoryLoaded {
+                        generation,
+                        host_id,
+                        result,
+                    })
+                    .await;
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub fn apply_history_loaded(
+        &mut self,
+        generation: u64,
+        host_id: String,
+        result: Result<Vec<HistorySession>, String>,
+    ) {
+        if generation != self.session_history.generation {
+            return;
+        }
+        self.session_history.loading_hosts.remove(&host_id);
+        match result {
+            Ok(entries) => {
+                self.session_history.failed_hosts.remove(&host_id);
+                self.session_history.entries_by_host.insert(host_id, entries);
+            }
+            Err(err) => {
+                self.session_history.failed_hosts.insert(host_id, err);
+            }
+        }
+    }
+
+    /// Matches a historical entry against Loom's tracked sessions to see whether it is
+    /// already open in an active workstream or was previously archived.
+    fn match_loom_session(&self, host_id: &str, entry: &HistorySession) -> (Option<String>, bool, Option<String>) {
+        let key = (host_id.to_string(), entry.agent, entry.id.clone());
+        if let Some(sid) = self.session_history.reopened_sessions.get(&key)
+            && let Some(sess) = self.session(sid)
+        {
+            let ws = self.workstream(&sess.workstream_id);
+            let ws_title = ws.map(|w| self.workstream_label(w));
+            let ws_active = ws.is_some_and(|w| w.status == WorkstreamStatus::Active);
+            if !sess.is_archived() && ws_active {
+                return (Some(sess.id.clone()), false, ws_title);
+            }
+            return (None, true, ws_title);
+        }
+
+        let short_title = truncate_title(&entry.title, 40).to_lowercase();
+        let full_title = entry.title.trim().to_lowercase();
+        let entry_dir = entry.dir.trim().trim_end_matches('/');
+
+        let mut archived_match: Option<Option<String>> = None;
+        for sess in &self.sessions {
+            if sess.host_id != host_id {
+                continue;
+            }
+            let sess_dir = sess
+                .worktree_path
+                .as_deref()
+                .unwrap_or(&sess.cwd)
+                .trim()
+                .trim_end_matches('/');
+            if !entry_dir.is_empty() && sess_dir != entry_dir {
+                continue;
+            }
+            let st = sess.title.trim().to_lowercase();
+            let title_matches = !st.is_empty()
+                && (st == full_title || st == short_title || full_title.contains(&st));
+            if !title_matches {
+                continue;
+            }
+            let ws = self.workstream(&sess.workstream_id);
+            let ws_title = ws.map(|w| self.workstream_label(w));
+            let ws_active = ws.is_some_and(|w| w.status == WorkstreamStatus::Active);
+            if !sess.is_archived() && ws_active && sess.status.is_running() {
+                return (Some(sess.id.clone()), false, ws_title);
+            }
+            if (sess.is_archived() || !ws_active) && archived_match.is_none() {
+                archived_match = Some(ws_title);
+            }
+        }
+        if let Some(ws_title) = archived_match {
+            return (None, true, ws_title);
+        }
+        (None, false, None)
+    }
+
+    /// Filtered and sorted session history rows (newest first, capped at `HISTORY_VISIBLE_LIMIT`).
+    pub fn filtered_history_rows(&self) -> (Vec<HistoryRow>, usize) {
+        let h = &self.session_history;
+        let mut all = Vec::new();
+        for host in &self.hosts {
+            if let Some(filter_host) = h.host_filter.as_deref()
+                && host.id != filter_host
+            {
+                continue;
+            }
+            let Some(entries) = h.entries_by_host.get(&host.id) else {
+                continue;
+            };
+            for entry in entries {
+                if let Some(agent_filter) = h.agent_filter
+                    && entry.agent != agent_filter
+                {
+                    continue;
+                }
+                let (open_session_id, archived_in_loom, workstream_title) =
+                    self.match_loom_session(&host.id, entry);
+                if h.archived_only && !archived_in_loom {
+                    continue;
+                }
+                let extra = workstream_title.as_deref().unwrap_or("");
+                if !matches_query(entry, &host.name, extra, &h.query) {
+                    continue;
+                }
+                all.push(HistoryRow {
+                    host_id: host.id.clone(),
+                    host_name: host.name.clone(),
+                    session: entry.clone(),
+                    open_session_id,
+                    archived_in_loom,
+                    workstream_title,
+                });
+            }
+        }
+        all.sort_by(|a, b| b.session.time_ms.cmp(&a.session.time_ms));
+        let total = all.len();
+        all.truncate(HISTORY_VISIBLE_LIMIT);
+        (all, total)
+    }
+
+    /// Which agent harnesses appear in the currently cached history across all hosts.
+    pub fn history_available_agents(&self) -> Vec<HistoryAgent> {
+        let present: HashSet<HistoryAgent> = self
+            .session_history
+            .entries_by_host
+            .values()
+            .flat_map(|list| list.iter().map(|s| s.agent))
+            .collect();
+        HistoryAgent::ALL
+            .into_iter()
+            .filter(|a| present.contains(a))
+            .collect()
+    }
+
+    /// Reopens a historical session where it ran, or jumps straight to it if it is already open.
+    pub fn reopen_history_session(&mut self, host_id: &str, entry: &HistorySession) {
+        self.session_history.open = false;
+
+        let (open_sid, _, _) = self.match_loom_session(host_id, entry);
+        if let Some(sid) = open_sid
+            && let Some(sess) = self.session(&sid).cloned()
+        {
+            self.open_workstream(&sess.workstream_id, Some(&sess.id));
+            self.focus_terminal = true;
+            return;
+        }
+
+        let resolved_host = self
+            .host(host_id)
+            .cloned()
+            .unwrap_or_else(local_host);
+        let effective_cwd = if !entry.dir.trim().is_empty() {
+            entry.dir.trim().to_string()
+        } else {
+            self.default_cwd_for_host(&resolved_host.id)
+                .unwrap_or_else(|| "~".into())
+        };
+
+        let now = Utc::now().timestamp();
+        let target_ws_id = self
+            .find_target_workstream_for_history(&resolved_host.id, &effective_cwd)
+            .unwrap_or_else(|| {
+                let ws_cwd = match effective_cwd.split_once("/.loom-worktrees/") {
+                    Some((repo_root, _)) if !repo_root.is_empty() => repo_root.to_string(),
+                    _ => effective_cwd.clone(),
+                };
+                let ws = Workstream {
+                    id: format!("u-{}", uuid::Uuid::new_v4()),
+                    title: workstream_title_for_dir(&effective_cwd, &entry.title),
+                    ticket_id: None,
+                    default_host_id: resolved_host.id.clone(),
+                    default_cwd: ws_cwd,
+                    status: WorkstreamStatus::Active,
+                    created_at: now,
+                    updated_at: now,
+                };
+                if let Err(e) = self.store.upsert_workstream(&ws) {
+                    self.status_banner = Some(format!("Could not create workstream: {e:#}"));
+                }
+                ws.id
+            });
+
+        let sid = format!("s-{}", uuid::Uuid::new_v4());
+        let sess = Session {
+            id: sid.clone(),
+            workstream_id: target_ws_id.clone(),
+            host_id: resolved_host.id.clone(),
+            title: truncate_title(&entry.title, 40),
+            status: SessionStatus::Ready,
+            rex_session_id: None,
+            rex_block_id: None,
+            cwd: effective_cwd,
+            worktree_path: None,
+            archived_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(e) = self.store.upsert_session(&sess) {
+            self.status_banner = Some(format!("Could not reopen session: {e:#}"));
+            return;
+        }
+        if let Some(ws) = self.workstream(&target_ws_id).cloned() {
+            let _ = self.store.upsert_workstream(&Workstream {
+                updated_at: now,
+                ..ws
+            });
+        }
+
+        self.session_history.reopened_sessions.insert(
+            (resolved_host.id.clone(), entry.agent, entry.id.clone()),
+            sid.clone(),
+        );
+        self.reload();
+        self.open_workstream(&target_ws_id, Some(&sid));
+        self.launch_session_with_command(sess, entry.resume_argv());
+    }
+
+    fn find_target_workstream_for_history(&self, host_id: &str, cwd: &str) -> Option<String> {
+        let matches_ws = |ws: &Workstream| {
+            (ws.default_host_id == host_id && dirs_related(&ws.default_cwd, cwd))
+                || self.sessions.iter().any(|s| {
+                    s.workstream_id == ws.id
+                        && s.host_id == host_id
+                        && (dirs_related(&s.cwd, cwd)
+                            || s.worktree_path
+                                .as_deref()
+                                .is_some_and(|wt| dirs_related(wt, cwd)))
+                })
+        };
+
+        if let Some(open_id) = self.open_workstream_id.as_deref()
+            && let Some(ws) = self.workstream(open_id)
+            && ws.status == WorkstreamStatus::Active
+            && matches_ws(ws)
+        {
+            return Some(ws.id.clone());
+        }
+
+        let active = self.active_workstreams();
+        if let Some(exact) = active.iter().find(|ws| {
+            ws.default_host_id == host_id
+                && ws.default_cwd.trim_end_matches('/') == cwd.trim_end_matches('/')
+        }) {
+            return Some(exact.id.clone());
+        }
+        active.into_iter().find(matches_ws).map(|ws| ws.id)
     }
 
     // ---- workstreams ----
@@ -1324,9 +1686,16 @@ impl LoomApp {
     }
 
     pub fn launch_session_obj(&mut self, sess: Session) {
+        self.launch_session_with_command(sess, Vec::new());
+    }
+
+    pub fn launch_session_with_command(&mut self, sess: Session, argv: Vec<String>) {
         #[cfg(test)]
-        if self.skip_launch {
-            return;
+        {
+            self.last_launched_argv = Some(argv.clone());
+            if self.skip_launch {
+                return;
+            }
         }
         let host = self
             .host(&sess.host_id)
@@ -1335,7 +1704,7 @@ impl LoomApp {
         let mgr = self.manager.clone();
         self.focus_terminal = true;
         self.runtime.spawn(async move {
-            mgr.launch(&sess, &host).await;
+            let _ = mgr.launch_with_command(&sess, &host, argv).await;
         });
     }
 
@@ -1977,6 +2346,9 @@ impl LoomApp {
         let nothing_focused = ctx.memory(|m| m.focused().is_none());
         if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.open_new_workstream(None);
+        }
+        if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::H)) {
+            self.open_session_history();
         }
         // F11 toggles session fullscreen. Consumed here so the terminal
         // doesn't also receive it.
@@ -3114,5 +3486,242 @@ magenta = "#ea76cb"
         render_all(&mut app);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_history_filters_reopens_and_jumps_to_open_session() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.skip_history_fetch = true;
+
+        app.new_host_name = "devbox".into();
+        app.new_host_uri = "tim@agent-server".into();
+        app.add_ssh_host();
+
+        app.open_session_history();
+        assert!(app.session_history.open);
+        assert!(app.has_sub_modal());
+        let generation = app.session_history.generation;
+
+        app.apply_history_loaded(
+            generation,
+            "local".into(),
+            Ok(vec![
+                HistorySession {
+                    agent: HistoryAgent::Claude,
+                    id: "claude-1".into(),
+                    title: "Directory field file selector".into(),
+                    dir: "/home/tim/Projects/loom/.loom-worktrees/bd89b17a-69c02177".into(),
+                    time_ms: 2000,
+                },
+                HistorySession {
+                    agent: HistoryAgent::Antigravity,
+                    id: "agy-1".into(),
+                    title: "Arch Linux CI packaging".into(),
+                    dir: "/home/tim/Projects/bible-app".into(),
+                    time_ms: 1000,
+                },
+            ]),
+        );
+        app.apply_history_loaded(
+            generation,
+            "ssh:devbox".into(),
+            Ok(vec![HistorySession {
+                agent: HistoryAgent::OpenCode,
+                id: "ses_remote_1".into(),
+                title: "Restoring archived session contents".into(),
+                dir: "/home/tim/Projects/loom".into(),
+                time_ms: 3000,
+            }]),
+        );
+
+        // Newest first across hosts.
+        let (rows, total) = app.filtered_history_rows();
+        assert_eq!(total, 3);
+        assert_eq!(rows[0].session.id, "ses_remote_1");
+        assert_eq!(rows[1].session.id, "claude-1");
+        assert_eq!(rows[2].session.id, "agy-1");
+
+        // Host filter + query filter + harness filter.
+        app.session_history.host_filter = Some("ssh:devbox".into());
+        assert_eq!(app.filtered_history_rows().0.len(), 1);
+        app.session_history.host_filter = None;
+
+        app.session_history.agent_filter = Some(HistoryAgent::Antigravity);
+        assert_eq!(app.filtered_history_rows().0[0].session.id, "agy-1");
+        app.session_history.agent_filter = None;
+
+        app.session_history.query = "loom directory".into();
+        let (q_rows, _) = app.filtered_history_rows();
+        assert_eq!(q_rows.len(), 1);
+        assert_eq!(q_rows[0].session.id, "claude-1");
+        app.session_history.query.clear();
+
+        // Reopen remote OpenCode session: creates one-off workstream "loom" and launches resume argv.
+        let remote_entry = rows[0].session.clone();
+        app.reopen_history_session("ssh:devbox", &remote_entry);
+        assert!(!app.session_history.open);
+        assert_eq!(
+            app.last_launched_argv.as_deref(),
+            Some(&["opencode".to_string(), "--session".to_string(), "ses_remote_1".to_string()][..])
+        );
+        let ws_id = app.open_workstream_id.clone().expect("opened workstream");
+        let sess_id = app.selected_session_id.clone().expect("selected session");
+        assert_eq!(app.workstream(&ws_id).unwrap().title, "loom");
+        assert_eq!(app.session(&sess_id).unwrap().host_id, "ssh:devbox");
+        assert_eq!(app.session(&sess_id).unwrap().cwd, "/home/tim/Projects/loom");
+
+        // History now shows that session as "open"; reopening jumps to it without duplicating.
+        app.open_session_history();
+        let (rows, _) = app.filtered_history_rows();
+        assert_eq!(rows[0].open_session_id.as_deref(), Some(sess_id.as_str()));
+        app.close_workstream();
+        app.last_launched_argv = None;
+        app.reopen_history_session("ssh:devbox", &remote_entry);
+        assert_eq!(app.selected_session_id.as_deref(), Some(sess_id.as_str()));
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.last_launched_argv.is_none());
+
+        // Archiving the session makes it show up under the Archived filter.
+        app.archive_session(&sess_id);
+        app.open_session_history();
+        app.session_history.archived_only = true;
+        let (arch_rows, _) = app.filtered_history_rows();
+        assert_eq!(arch_rows.len(), 1);
+        assert_eq!(arch_rows[0].session.id, "ses_remote_1");
+        assert!(arch_rows[0].archived_in_loom);
+        app.session_history.archived_only = false;
+
+        // Reopening a local Claude session whose path is under `.loom-worktrees/` strips the
+        // worktree suffix for the workstream title and keeps the exact session cwd.
+        let claude_entry = HistorySession {
+            agent: HistoryAgent::Claude,
+            id: "claude-1".into(),
+            title: "Directory field file selector".into(),
+            dir: "/home/tim/Projects/loom/.loom-worktrees/bd89b17a-69c02177".into(),
+            time_ms: 2000,
+        };
+        app.reopen_history_session("local", &claude_entry);
+        let local_ws_id = app.open_workstream_id.clone().unwrap();
+        let local_sid = app.selected_session_id.clone().unwrap();
+        assert_eq!(app.workstream(&local_ws_id).unwrap().title, "loom");
+        assert_eq!(
+            app.workstream(&local_ws_id).unwrap().default_cwd,
+            "/home/tim/Projects/loom"
+        );
+        assert_eq!(
+            app.session(&local_sid).unwrap().cwd,
+            "/home/tim/Projects/loom/.loom-worktrees/bd89b17a-69c02177"
+        );
+        assert_eq!(
+            app.last_launched_argv.as_deref(),
+            Some(&["claude".to_string(), "--resume".to_string(), "claude-1".to_string()][..])
+        );
+
+        // Reopening another local session in the same repo reuses the existing active workstream.
+        let second_local = HistorySession {
+            agent: HistoryAgent::Antigravity,
+            id: "agy-2".into(),
+            title: "Follow-up polish".into(),
+            dir: "/home/tim/Projects/loom".into(),
+            time_ms: 2500,
+        };
+        app.reopen_history_session("local", &second_local);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(local_ws_id.as_str()));
+        assert_eq!(
+            app.last_launched_argv.as_deref(),
+            Some(&["agy".to_string(), "--resume".to_string(), "agy-2".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn session_history_modal_renders_stably_and_handles_keyboard() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.skip_history_fetch = true;
+
+        app.open_session_history();
+        let generation = app.session_history.generation;
+        app.apply_history_loaded(
+            generation,
+            "local".into(),
+            Ok(vec![
+                HistorySession {
+                    agent: HistoryAgent::Claude,
+                    id: "c1".into(),
+                    title: "A very long historical session title that should cleanly clip and never stretch the Session history modal horizontally beyond its fixed width".into(),
+                    dir: "/home/tim/Projects/very/deeply/nested/workspace/path/to/test/clipping".into(),
+                    time_ms: 2000,
+                },
+                HistorySession {
+                    agent: HistoryAgent::OpenCode,
+                    id: "o2".into(),
+                    title: "Second session".into(),
+                    dir: "/home/tim/Projects/loom".into(),
+                    time_ms: 1000,
+                },
+            ]),
+        );
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+        let base_input = |screen_w: f32, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(screen_w, 900.0),
+            ));
+            input.events = events;
+            input
+        };
+
+        // Width stays fixed and bounded over repeated frames.
+        let mut widths = Vec::new();
+        for frame in 0..10 {
+            let mut inp = base_input(1600.0, Vec::new());
+            inp.time = Some(frame as f64 * 0.016);
+            let _ = ctx.run(inp, |ctx| {
+                let p = app.palette();
+                modals::render_modals(&mut app, ctx, &p);
+            });
+            if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::new("Session history"))) {
+                widths.push(rect.width());
+            }
+        }
+        assert_eq!(widths.len(), 10);
+        assert!((widths[9] - widths[2]).abs() < 1.0 && widths[9] <= 660.0, "{widths:?}");
+
+        // ArrowDown selects the second row; Enter reopens it.
+        let key_event = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::ArrowDown)]), |ctx| {
+            let p = app.palette();
+            modals::render_modals(&mut app, ctx, &p);
+        });
+        assert_eq!(app.session_history.selected, 1);
+
+        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Enter)]), |ctx| {
+            let p = app.palette();
+            modals::render_modals(&mut app, ctx, &p);
+        });
+        assert!(!app.session_history.open);
+        assert_eq!(
+            app.last_launched_argv.as_deref(),
+            Some(&["opencode".to_string(), "--session".to_string(), "o2".to_string()][..])
+        );
+
+        // Escape closes the modal.
+        app.open_session_history();
+        assert!(app.session_history.open);
+        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Escape)]), |ctx| {
+            let p = app.palette();
+            modals::render_modals(&mut app, ctx, &p);
+        });
+        assert!(!app.session_history.open);
     }
 }
