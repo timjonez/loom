@@ -204,36 +204,23 @@ pub fn text_input(
     ui.add(edit)
 }
 
-/// Directory path field with a "Browse…" button. The text stays editable so
-/// remote (SSH) paths can be typed; browsing is only offered when
-/// `can_browse` (the native picker sees the local filesystem only).
-/// Returns `true` when Browse was clicked.
-pub fn directory_input(
-    ui: &mut egui::Ui,
-    value: &mut String,
-    width: f32,
-    can_browse: bool,
-    p: &Palette,
-) -> bool {
+/// Directory path field with a "Browse…" button. The text stays editable for
+/// typing or pasting a path. Returns `true` when Browse was clicked.
+pub fn directory_input(ui: &mut egui::Ui, value: &mut String, width: f32, p: &Palette) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        let spacing = ui.spacing().item_spacing.x;
         let button_w = 72.0;
-        let field_w = (width - button_w - spacing).max(80.0);
+        let field_w = (width - button_w - ui.spacing().item_spacing.x).max(80.0);
         text_input(ui, value, "/path/to/repo", field_w, false, p);
-        let browse = ui
-            .add_enabled_ui(can_browse, |ui| {
-                ui.add_sized(
-                    [button_w, ui.spacing().interact_size.y + 6.0],
-                    egui::Button::new(RichText::new("Browse…").size(12.5).color(p.text_secondary))
-                        .fill(p.elevated)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(CornerRadius::same(6)),
-                )
-            })
-            .inner;
-        let browse = browse.on_disabled_hover_text("Browsing is only available for local hosts");
-        clicked = browse.clicked();
+        clicked = ui
+            .add_sized(
+                [button_w, ui.spacing().interact_size.y + 6.0],
+                egui::Button::new(RichText::new("Browse…").size(12.5).color(p.text_secondary))
+                    .fill(p.elevated)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(6)),
+            )
+            .clicked();
     });
     clicked
 }
