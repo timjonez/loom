@@ -64,8 +64,11 @@ fn show_modal_ordered(
         .max_width(w)
         .open(open)
         .show(ctx, |ui| {
-            ui.set_width(w);
-            ui.set_max_width(w);
+            // egui 0.38 treats Window min/max width as the outer size, so the
+            // content must fit inside the frame margins or it overflows the title bar.
+            let content_w = ui.available_width();
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
             add_contents(ui);
         });
     if let Some(inner) = resp {
