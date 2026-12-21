@@ -2013,7 +2013,7 @@ impl LoomApp {
         &self,
         sid: &str,
         mode: loom_term::TerminalMode,
-        files: Vec<egui::DroppedFile>,
+        files: Vec<egui::DroppedFileHandle>,
         ctx: egui::Context,
     ) {
         let Some(sess) = self.session(sid).cloned() else {
@@ -2026,21 +2026,22 @@ impl LoomApp {
             let sid = sid.to_string();
             let host = host.clone();
             let ctx = ctx.clone();
-            if let Some(path) = file.path {
+            let path = file.path().to_path_buf();
+            if !path.as_os_str().is_empty() {
                 self.runtime.spawn(async move {
                     crate::clipboard::deliver_file_to_session(
                         mgr, sid, host, mode, path, tx, ctx,
                     )
                     .await;
                 });
-            } else if let Some(bytes) = file.bytes {
+            } else if let Ok(bytes) = file.bytes() {
                 self.runtime.spawn(async move {
                     crate::clipboard::deliver_bytes_to_session(
                         mgr,
                         sid,
                         host,
                         mode,
-                        bytes.to_vec(),
+                        bytes,
                         "png",
                         tx,
                         ctx,
@@ -2630,38 +2631,39 @@ impl LoomApp {
 }
 
 impl eframe::App for LoomApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.render(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
     }
 }
 
 impl LoomApp {
     /// Renders one frame of the whole window.
-    pub fn render(&mut self, ctx: &egui::Context) {
+    pub fn render(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.poll_omarchy_theme();
         if self.theme_dirty {
-            configure_theme(ctx, &self.theme.palette);
+            configure_theme(&ctx, &self.theme.palette);
             loom_term::set_query_theme(self.theme.terminal.clone());
             self.theme_dirty = false;
         }
         self.poll_events();
 
         // Before anything reads input, so the leader never reaches a terminal.
-        self.handle_leader(ctx);
+        self.handle_leader(&ctx);
 
         let p = self.palette();
-        if render_fullscreen_session(self, ctx, &p) {
-            modals::render_modals(self, ctx, &p);
+        if render_fullscreen_session(self, ui, &p) {
+            modals::render_modals(self, &ctx, &p);
             if self.leader.armed {
-                render_leader_hint(ctx, &p, &self.key_settings.leader);
+                render_leader_hint(&ctx, &p, &self.key_settings.leader);
             }
-            self.update_attention(ctx);
+            self.update_attention(&ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
 
-        egui::SidePanel::left("loom_sidebar")
-            .exact_width(248.0)
+        egui::Panel::left("loom_sidebar")
+            .exact_size(248.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
@@ -2669,20 +2671,20 @@ impl LoomApp {
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 sidebar::render_sidebar(self, ui, &p);
             });
 
         if let Some(banner) = self.status_banner.clone() {
-            egui::TopBottomPanel::bottom("loom_status_bar")
-                .exact_height(32.0)
+            egui::Panel::bottom("loom_status_bar")
+                .exact_size(32.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(p.surface)
                         .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                         .inner_margin(egui::Margin::symmetric(16, 6)),
                 )
-                .show(ctx, |ui| {
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
@@ -2706,13 +2708,13 @@ impl LoomApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.bg))
-            .show(ctx, |ui| render_tab(self, ui, &p));
+            .show(ui, |ui| render_tab(self, ui, &p));
 
-        modals::render_modals(self, ctx, &p);
+        modals::render_modals(self, &ctx, &p);
         if self.leader.armed {
-            render_leader_hint(ctx, &p, &self.key_settings.leader);
+            render_leader_hint(&ctx, &p, &self.key_settings.leader);
         }
-        self.update_attention(ctx);
+        self.update_attention(&ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -2789,7 +2791,7 @@ pub fn render_tab(app: &mut LoomApp, ui: &mut egui::Ui, p: &crate::theme::Palett
 /// layout. Returns whether it did.
 pub fn render_fullscreen_session(
     app: &mut LoomApp,
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     p: &crate::theme::Palette,
 ) -> bool {
     let Some(sess) = app.fullscreen_session().cloned() else {
@@ -2799,7 +2801,7 @@ pub fn render_fullscreen_session(
     };
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.bg))
-        .show(ctx, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
+        .show(ui, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
     true
 }
 
@@ -2854,19 +2856,31 @@ mod tests {
         LoomApp::with_store(store, egui::Context::default())
     }
 
+    /// Runs one headless egui frame and clears the returned texture deltas so
+    /// `epaint`'s drop guard doesn't panic in tests.
+    fn run_headless(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, f);
+        out.textures_delta.clear();
+        out
+    }
+
     fn render_all(app: &mut LoomApp) {
         let ctx = egui::Context::default();
         let p = app.palette();
         configure_theme(&ctx, &p);
         for tab in [Tab::Board, Tab::Inbox, Tab::Graph, Tab::Tracker, Tab::Settings] {
             app.tab = tab;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = run_headless(&ctx, egui::RawInput::default(), |ui| {
                 let p = app.palette();
-                egui::SidePanel::left("s")
-                    .exact_width(248.0)
-                    .show(ctx, |ui| sidebar::render_sidebar(app, ui, &p));
-                egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
-                modals::render_modals(app, ctx, &p);
+                egui::Panel::left("s")
+                    .exact_size(248.0)
+                    .show(ui, |ui| sidebar::render_sidebar(app, ui, &p));
+                egui::CentralPanel::default().show(ui, |ui| render_tab(app, ui, &p));
+                modals::render_modals(app, ui.ctx(), &p);
             });
         }
     }
@@ -3223,7 +3237,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
         let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
-            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+            let _ = run_headless(&ctx, input_with(events), |ui| app.render(ui));
         };
 
         // Escape belongs to the session: it never closes the workstream.
@@ -3249,7 +3263,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
         let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
-            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+            let _ = run_headless(&ctx, input_with(events), |ui| app.render(ui));
         };
 
         let ctrl = |key| egui::Event::Key {
@@ -3282,14 +3296,14 @@ mod tests {
                 key_event(egui::Key::X, false, egui::Modifiers::ALT),
             ]
         };
-        let _ = ctx.run(input_with(alt_x()), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, input_with(alt_x()), |ui| app.render(ui));
         assert_eq!(app.key_settings.leader.to_string(), "Alt+X");
         app.load_key_settings();
         assert_eq!(app.key_settings.leader.to_string(), "Alt+X");
 
         let mut events = alt_x();
         events.push(press(egui::Key::H));
-        let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, input_with(events), |ui| app.render(ui));
         assert!(app.session_history.open);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3324,12 +3338,12 @@ mod tests {
         configure_theme(&ctx, &app.palette());
 
         let run_frame = |app: &mut LoomApp, input: egui::RawInput| {
-            ctx.run(input, |ctx| app.render(ctx))
+            run_headless(&ctx, input, |ui| app.render(ui))
         };
 
         let add_sess_layer = egui::LayerId::new(
             egui::Order::Middle,
-            egui::Id::new("Add Session"),
+            egui::Id::unique(Some("Add Session")),
         );
         let ws_layer = egui::LayerId::new(
             egui::Order::Middle,
@@ -3441,7 +3455,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
         let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
-            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+            let _ = run_headless(&ctx, input_with(events), |ui| app.render(ui));
         };
 
         // Nothing to show: toggling is a no-op.
@@ -3530,11 +3544,11 @@ mod tests {
             for frame in 0..20 {
                 let mut frame_input = input.clone();
                 frame_input.time = Some(frame as f64 * 0.016);
-                let _ = ctx.run(frame_input, |ctx| {
+                let _ = run_headless(&ctx, frame_input, |ui| {
                     let p = app.palette();
-                    modals::render_modals(app, ctx, &p);
+                    modals::render_modals(app, ui.ctx(), &p);
                 });
-                if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::new(title))) {
+                if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique(Some(title)))) {
                     widths.push(rect.width());
                 }
             }
@@ -3577,9 +3591,9 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
-        let _ = ctx.run(input_with(vec![press(egui::Key::Escape)]), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, input_with(vec![press(egui::Key::Escape)]), |ui| app.render(ui));
         assert!(app.add_host.open, "Escape means nothing to Loom");
-        let _ = ctx.run(input_with(leader_then(egui::Key::Q)), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, input_with(leader_then(egui::Key::Q)), |ui| app.render(ui));
         assert!(!app.add_host.open);
         assert!(app.add_host.error.is_none());
 
@@ -3620,9 +3634,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
+            let _ = run_headless(&ctx, input, |ui| {
                 let p = app.palette();
-                egui::CentralPanel::default().show(ctx, |ui| render_tab(app, ui, &p));
+                egui::CentralPanel::default().show(ui, |ui| render_tab(app, ui, &p));
             });
         };
 
@@ -3785,9 +3799,9 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
+            let _ = run_headless(&ctx, input, |ui| {
                 let p = app.palette();
-                modals::render_modals(app, ctx, &p);
+                modals::render_modals(app, ui.ctx(), &p);
             });
         };
         run_modal_frame(&mut app, 0.0);
@@ -3809,11 +3823,11 @@ mod tests {
             };
             let mut act = None;
             let mut rects = Vec::new();
-            let _ = list_ctx.run(input, |ctx| {
+            let _ = run_headless(&list_ctx, input, |ui| {
                 let p = app.palette();
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
-                    .show(ctx, |ui| {
+                    .show(ui, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for sess in &sessions {
                                 let (card_act, card_rect, close_rect) =
@@ -4059,25 +4073,25 @@ mod tests {
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
         // The restore glyph must exist in the configured fonts, or it renders as a box.
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let _ = run_headless(&ctx, egui::RawInput::default(), |_| {});
         assert!(
-            ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(14.0), "↺×⏵⏷")),
+            ctx.fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(14.0), "↺×⏵⏷")),
             "rail glyphs missing from fonts"
         );
 
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0));
         let run = |app: &LoomApp, events: Vec<egui::Event>, time: f64| {
             let mut out = (None, Vec::new());
-            let _ = ctx.run(
+            let _ = run_headless(&ctx, 
                 egui::RawInput {
                     screen_rect: Some(rect),
                     time: Some(time),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |ui| {
                     let p = app.palette();
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         // Render cards directly so their button rects are observable.
                         for sess in visible.iter().chain(archived.iter()) {
                             let (act, _, btn) =
@@ -4118,15 +4132,15 @@ mod tests {
         let p = app.palette();
         let toggle = |events: Vec<egui::Event>, t: f64| {
             let mut out = (false, egui::Rect::NOTHING);
-            let _ = ctx.run(
+            let _ = run_headless(&ctx, 
                 egui::RawInput {
                     screen_rect: Some(rect),
                     time: Some(t),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let r = crate::views::chats::render_archived_toggle(&app, ui, &p, 1);
                         out = (r.clicked(), r.rect);
                     });
@@ -4151,10 +4165,10 @@ mod tests {
         // The full list renders with the section collapsed and expanded.
         for show in [false, true] {
             app.show_archived_sessions = show;
-            let _ = ctx.run(
+            let _ = run_headless(&ctx, 
                 egui::RawInput { screen_rect: Some(rect), ..Default::default() },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let _ = crate::views::chats::render_session_list(
                             &app, ui, &p, &visible, &archived,
                         );
@@ -4173,21 +4187,21 @@ mod tests {
 
         let ctx = egui::Context::default();
         let render_frame = |app: &mut LoomApp| {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+            let _ = run_headless(&ctx, egui::RawInput::default(), |ui| app.render(ui));
         };
 
         // Dark mode
         app.set_theme_mode(ThemeMode::Dark);
         render_frame(&mut app);
         assert!(!app.palette().is_light);
-        assert!(ctx.style().visuals.dark_mode);
+        assert!(ctx.global_style().visuals.dark_mode);
         assert_eq!(ThemeSettings::load(&cfg_path).mode, Some(ThemeMode::Dark));
 
         // Light mode
         app.set_theme_mode(ThemeMode::Light);
         render_frame(&mut app);
         assert!(app.palette().is_light);
-        assert!(!ctx.style().visuals.dark_mode);
+        assert!(!ctx.global_style().visuals.dark_mode);
         assert_eq!(ThemeSettings::load(&cfg_path).mode, Some(ThemeMode::Light));
         render_all(&mut app);
 
@@ -4221,7 +4235,7 @@ magenta = "#ea76cb"
         app.theme_dirty = true;
         render_frame(&mut app);
         assert!(app.palette().is_light);
-        assert!(!ctx.style().visuals.dark_mode);
+        assert!(!ctx.global_style().visuals.dark_mode);
         assert_eq!(app.theme.display_name, "Catppuccin Latte");
         assert_eq!(
             app.palette().term_bg,
@@ -4424,11 +4438,11 @@ magenta = "#ea76cb"
         for frame in 0..10 {
             let mut inp = base_input(1600.0, Vec::new());
             inp.time = Some(frame as f64 * 0.016);
-            let _ = ctx.run(inp, |ctx| {
+            let _ = run_headless(&ctx, inp, |ui| {
                 let p = app.palette();
-                modals::render_modals(&mut app, ctx, &p);
+                modals::render_modals(&mut app, ui.ctx(), &p);
             });
-            if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::new("Session history"))) {
+            if let Some(rect) = ctx.memory(|m| m.area_rect(egui::Id::unique(Some("Session history")))) {
                 widths.push(rect.width());
             }
         }
@@ -4443,15 +4457,15 @@ magenta = "#ea76cb"
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::ArrowDown)]), |ctx| {
+        let _ = run_headless(&ctx, base_input(1600.0, vec![key_event(egui::Key::ArrowDown)]), |ui| {
             let p = app.palette();
-            modals::render_modals(&mut app, ctx, &p);
+            modals::render_modals(&mut app, ui.ctx(), &p);
         });
         assert_eq!(app.session_history.selected, 1);
 
-        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Enter)]), |ctx| {
+        let _ = run_headless(&ctx, base_input(1600.0, vec![key_event(egui::Key::Enter)]), |ui| {
             let p = app.palette();
-            modals::render_modals(&mut app, ctx, &p);
+            modals::render_modals(&mut app, ui.ctx(), &p);
         });
         assert!(!app.session_history.open);
         assert_eq!(
@@ -4462,9 +4476,9 @@ magenta = "#ea76cb"
         // Escape means nothing to Loom; leader then q closes the dialog.
         app.open_session_history();
         assert!(app.session_history.open);
-        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Escape)]), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, base_input(1600.0, vec![key_event(egui::Key::Escape)]), |ui| app.render(ui));
         assert!(app.session_history.open);
-        let _ = ctx.run(base_input(1600.0, leader_then(egui::Key::Q)), |ctx| app.render(ctx));
+        let _ = run_headless(&ctx, base_input(1600.0, leader_then(egui::Key::Q)), |ui| app.render(ui));
         assert!(!app.session_history.open);
     }
 

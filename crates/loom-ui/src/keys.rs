@@ -308,7 +308,7 @@ impl LeaderState {
 
 /// While the leader is pending, lists what each key does.
 pub fn render_leader_hint(ctx: &egui::Context, p: &Palette, leader: &Chord) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("leader_hint"))
         .order(egui::Order::Tooltip)
         .pivot(egui::Align2::CENTER_BOTTOM)

@@ -548,7 +548,7 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
         .filter(|(id, _)| id == &ticket.id)
         .map(|(_, e)| e.clone());
 
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let margin_x = (screen.width() * 0.08).clamp(24.0, 96.0);
     let margin_y = (screen.height() * 0.07).clamp(24.0, 64.0);
     let modal_w = (screen.width() - margin_x * 2.0).clamp(360.0, 820.0);

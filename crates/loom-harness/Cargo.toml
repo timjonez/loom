@@ -7,7 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 chrono.workspace = true
-egui = "0.31"
+egui.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 loom-core = { path = "../loom-core" }
 loom-term = { path = "../loom-term" }
@@ -20,4 +20,4 @@ uuid.workspace = true
 vte.workspace = true
 
 [dev-dependencies]
-egui = "0.31"
+egui.workspace = true

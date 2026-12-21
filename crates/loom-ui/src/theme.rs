@@ -671,7 +671,13 @@ pub fn status_soft_bg(status: SessionStatus, p: &Palette) -> Color32 {
 }
 
 pub fn configure_theme(ctx: &egui::Context, p: &Palette) {
-    let mut style = (*ctx.style()).clone();
+    let theme = if p.is_light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    ctx.set_theme(theme);
+    let mut style = (*ctx.style_of(theme)).clone();
 
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -697,7 +703,6 @@ pub fn configure_theme(ctx: &egui::Context, p: &Palette) {
     visuals.panel_fill = p.bg;
     visuals.faint_bg_color = p.surface;
     visuals.extreme_bg_color = p.extreme_bg;
-    visuals.code_bg_color = p.elevated;
     visuals.hyperlink_color = p.accent;
     visuals.warn_fg_color = p.needs_you;
     visuals.error_fg_color = p.failed;
@@ -738,7 +743,7 @@ pub fn configure_theme(ctx: &egui::Context, p: &Palette) {
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
     style.visuals = visuals;
-    ctx.set_style(style);
+    ctx.set_style_of(theme, style);
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
         return;
     }
 
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let modal_w = (screen.width() - 48.0).clamp(280.0, 620.0);
     let list_h = (screen.height() - 260.0).clamp(180.0, 380.0);
 
@@ -158,7 +158,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut app.session_history.query)
                                 .id(search_id)
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .font(egui::FontId::proportional(13.0))
                                 .text_color(p.text)
                                 .hint_text(

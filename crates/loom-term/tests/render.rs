@@ -2,6 +2,18 @@ use alacritty_terminal::grid::Dimensions;
 use loom_term::{TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes};
 use std::sync::{Arc, Mutex};
 
+/// Runs one headless egui frame and clears the returned texture deltas so
+/// `epaint`'s drop guard doesn't panic in tests.
+fn run_headless(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    f: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut out = ctx.run_ui(input, f);
+    out.textures_delta.clear();
+    out
+}
+
 #[derive(Default)]
 struct Recorder {
     writes: Mutex<Vec<u8>>,
@@ -31,8 +43,8 @@ fn renders_fed_output_and_forwards_typing_and_size() {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_headless(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let view = TerminalView::new(ui, backend).set_focus(true);
                 ui.add(view);
             });
@@ -122,14 +134,15 @@ fn every_key_reaches_the_program() {
     ];
     for (modifiers, events, expected) in cases {
         io.writes.lock().unwrap().clear();
+        let mut frame_events = vec![egui::Event::ModifiersChanged(modifiers)];
+        frame_events.extend(events.iter().cloned());
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-            modifiers,
-            events: events.clone(),
+            events: frame_events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_headless(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let view = TerminalView::new(ui, &mut backend).set_focus(true);
                 ui.add(view);
             });
@@ -158,14 +171,15 @@ fn detects_swallowed_paste_shortcut_on_v_release() {
 
     let mut run_frame = |events: Vec<egui::Event>, modifiers: egui::Modifiers| {
         let mut empty_paste = None;
+        let mut frame_events = vec![egui::Event::ModifiersChanged(modifiers)];
+        frame_events.extend(events);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-            modifiers,
-            events,
+            events: frame_events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_headless(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let view = TerminalView::new(ui, &mut backend)
                     .set_focus(true)
                     .on_empty_paste(&mut empty_paste);
@@ -246,8 +260,8 @@ fn wheel_frame(
         events,
         ..Default::default()
     };
-    let _ = ctx.run(input, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    let _ = run_headless(ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let view = TerminalView::new(ui, backend).set_focus(focus);
             ui.add(view);
         });
@@ -260,6 +274,8 @@ fn wheel_up(lines: f32) -> Vec<egui::Event> {
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         },
     ]
@@ -347,14 +363,15 @@ fn mouse_frame(
     modifiers: egui::Modifiers,
     events: Vec<egui::Event>,
 ) {
+    let mut frame_events = vec![egui::Event::ModifiersChanged(modifiers)];
+    frame_events.extend(events);
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-        modifiers,
-        events,
+        events: frame_events,
         ..Default::default()
     };
-    let _ = ctx.run(input, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    let _ = run_headless(ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let view = TerminalView::new(ui, backend).set_focus(true);
             ui.add(view);
         });
@@ -449,12 +466,11 @@ fn copy_shortcut_puts_the_highlight_on_the_clipboard() {
     let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-        modifiers: mods,
-        events: vec![egui::Event::Copy],
+        events: vec![egui::Event::ModifiersChanged(mods), egui::Event::Copy],
         ..Default::default()
     };
-    let out = ctx.run(input, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    let out = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let view = TerminalView::new(ui, &mut backend).set_focus(true);
             ui.add(view);
         });
