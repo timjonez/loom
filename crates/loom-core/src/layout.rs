@@ -282,6 +282,7 @@ mod tests {
             default_cwd: "/tmp".into(),
             status: WorkstreamStatus::Active,
             muted: false,
+            details: String::new(),
             created_at: 0,
             updated_at: 0,
         }

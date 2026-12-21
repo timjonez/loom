@@ -607,6 +607,21 @@ fn render_workstream_detail(
                     app.open_workstream(&uid, None);
                 }
             });
+            if !workstream.details.is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("workstream_details")
+                    .max_height(96.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&workstream.details).size(12.5).color(p.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
         });
 
     let mut session_action = None;

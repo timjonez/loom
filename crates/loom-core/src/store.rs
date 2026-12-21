@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -50,6 +50,7 @@ CREATE TABLE workstreams (
     default_cwd TEXT NOT NULL,
     status TEXT NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
+    details TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -99,7 +100,7 @@ const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_sessi
 /// session, which only their own setters write.
 const SESSION_READ_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at, muted, agent, agent_session_id";
 const WORKSTREAM_COLS: &str =
-    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted";
+    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted, details";
 const TICKET_COLS: &str =
     "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at";
 
@@ -267,10 +268,11 @@ impl SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
             r#"
-            INSERT INTO workstreams (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO workstreams (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, details)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
+                details = excluded.details,
                 ticket_id = excluded.ticket_id,
                 default_host_id = excluded.default_host_id,
                 default_cwd = excluded.default_cwd,
@@ -286,6 +288,7 @@ impl SqliteStore {
                 u.status.as_str(),
                 u.created_at,
                 u.updated_at,
+                u.details,
             ],
         )
         .map_err(|e| unique_ticket_err(e, u.ticket_id.as_deref()))?;
@@ -635,6 +638,7 @@ fn map_workstream(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workstream> {
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
         muted: r.get::<_, i64>(8)? != 0,
+        details: r.get(9)?,
     })
 }
 
@@ -834,6 +838,18 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_agent_sid {
             tx.execute_batch("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT;")?;
         }
+        tx.execute_batch("PRAGMA user_version = 9;")?;
+        tx.commit()?;
+    }
+
+    // v10: free-form details on workstreams.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 9 {
+        let has_details = table_has_column(conn, "workstreams", "details")?;
+        let tx = conn.transaction()?;
+        if !has_details {
+            tx.execute_batch("ALTER TABLE workstreams ADD COLUMN details TEXT NOT NULL DEFAULT '';")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -904,6 +920,7 @@ mod tests {
             default_cwd: "/tmp".into(),
             status: WorkstreamStatus::Active,
             muted: false,
+            details: String::new(),
             created_at: 1,
             updated_at: 1,
         }
@@ -1069,6 +1086,7 @@ mod tests {
             title: "Test Workstream".into(),
             status: WorkstreamStatus::Active,
             muted: false,
+            details: String::new(),
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             created_at: 1,
@@ -1451,6 +1469,20 @@ mod tests {
         assert!(store.get_workstream("a").unwrap().unwrap().muted);
         // v9 adds the agent session columns, empty for existing sessions.
         assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, None);
+        // v10 adds workstream details, empty for existing workstreams.
+        assert_eq!(store.get_workstream("a").unwrap().unwrap().details, "");
+    }
+
+    #[test]
+    fn workstream_details_round_trip() {
+        let store = store_with_host();
+        store
+            .upsert_workstream(&Workstream { details: "Line 1\nLine 2".into(), ..workstream("a", None) })
+            .unwrap();
+        assert_eq!(store.get_workstream("a").unwrap().unwrap().details, "Line 1\nLine 2");
+        assert_eq!(store.list_workstreams(false).unwrap()[0].details, "Line 1\nLine 2");
+        store.upsert_workstream(&workstream("a", None)).unwrap();
+        assert_eq!(store.get_workstream("a").unwrap().unwrap().details, "");
     }
 
     #[test]
