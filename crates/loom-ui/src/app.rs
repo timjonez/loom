@@ -1,3 +1,6 @@
+use crate::keys::{
+    Chord, KeySettings, LeaderAction, LeaderOutcome, LeaderState, render_leader_hint,
+};
 use crate::omarchy::{
     OmarchyStamp, OmarchyThemeInfo, current_omarchy_stamp, list_installed_omarchy_themes,
     load_active_omarchy_theme,
@@ -430,6 +433,9 @@ pub struct LoomApp {
     pub notification_settings: NotificationSettings,
     /// Session ids of desktop notifications the user clicked.
     notification_clicks: Option<mpsc::UnboundedReceiver<String>>,
+    pub key_cfg_path: Option<PathBuf>,
+    pub key_settings: KeySettings,
+    pub leader: LeaderState,
     pub theme_cfg_path: Option<PathBuf>,
     pub theme_settings: ThemeSettings,
     pub theme: ResolvedTheme,
@@ -464,6 +470,8 @@ impl LoomApp {
         app.load_theme_settings();
         app.notify_cfg_path = Some(dirs_notify_cfg_path());
         app.load_notification_settings();
+        app.key_cfg_path = Some(dirs_key_cfg_path());
+        app.load_key_settings();
         app.start_control_server(ctx);
         app.start_background_sync();
         app.reattach_running_sessions();
@@ -499,6 +507,8 @@ impl LoomApp {
                 .build()
                 .expect("tokio runtime"),
         );
+        // Keys belong to the session; egui's Ctrl+Plus/Minus/0 zoom would take them.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let (manager, event_rx) = SessionManager::new(store.clone(), ctx.clone());
         let notification_clicks = manager.take_notification_clicks();
         let manager = Arc::new(manager);
@@ -583,6 +593,9 @@ impl LoomApp {
             notify_cfg_path: None,
             notification_settings: NotificationSettings::default(),
             notification_clicks,
+            key_cfg_path: None,
+            key_settings: KeySettings::default(),
+            leader: LeaderState::default(),
             theme_cfg_path: None,
             theme_settings: ThemeSettings::default(),
             theme: ResolvedTheme::dark(),
@@ -713,6 +726,29 @@ impl LoomApp {
             self.refresh_system_omarchy_cache();
             self.theme = ResolvedTheme::resolve(&self.theme_settings);
             self.theme_dirty = true;
+        }
+    }
+
+    // ---- keyboard ----
+
+    pub fn load_key_settings(&mut self) {
+        if let Some(path) = &self.key_cfg_path {
+            self.key_settings = KeySettings::load(path);
+        }
+    }
+
+    /// The keys that run `action`, for tooltips and hints.
+    pub fn leader_hint(&self, action: LeaderAction) -> String {
+        action.keys_with(&self.key_settings.leader)
+    }
+
+    /// Makes `chord` the leader and saves it.
+    pub fn set_leader(&mut self, chord: Chord) {
+        self.key_settings.leader = chord;
+        if let Some(path) = &self.key_cfg_path
+            && let Err(e) = self.key_settings.save(path)
+        {
+            self.status_banner = Some(format!("Failed to save keyboard settings: {e:#}"));
         }
     }
 
@@ -2610,25 +2646,15 @@ impl LoomApp {
         }
         self.poll_events();
 
-        // With a terminal or text field focused, keys belong to it.
-        let nothing_focused = ctx.memory(|m| m.focused().is_none());
-        if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
-            self.open_new_workstream(None);
-        }
-        if nothing_focused && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::H)) {
-            self.open_session_history();
-        }
-        // F11 toggles session fullscreen. Consumed here so the terminal
-        // doesn't also receive it.
-        if !self.has_sub_modal()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11))
-        {
-            self.toggle_session_fullscreen();
-        }
+        // Before anything reads input, so the leader never reaches a terminal.
+        self.handle_leader(ctx);
 
         let p = self.palette();
         if render_fullscreen_session(self, ctx, &p) {
             modals::render_modals(self, ctx, &p);
+            if self.leader.armed {
+                render_leader_hint(ctx, &p, &self.key_settings.leader);
+            }
             self.update_attention(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
@@ -2683,9 +2709,69 @@ impl LoomApp {
             .show(ctx, |ui| render_tab(self, ui, &p));
 
         modals::render_modals(self, ctx, &p);
+        if self.leader.armed {
+            render_leader_hint(ctx, &p, &self.key_settings.leader);
+        }
         self.update_attention(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// Takes the leader and the key after it out of this frame's input and
+    /// does what they ask. Every other key is left for whatever has focus.
+    fn handle_leader(&mut self, ctx: &egui::Context) {
+        let leader = self.key_settings.leader;
+        let outcomes = ctx.input_mut(|i| self.leader.filter(&leader, &mut i.events));
+        for outcome in outcomes {
+            match outcome {
+                LeaderOutcome::Recorded(chord) => self.set_leader(chord),
+                LeaderOutcome::Action(LeaderAction::Close) => self.close_top(),
+                // Other actions wait until the dialog on top is closed.
+                LeaderOutcome::Action(_) if self.has_sub_modal() => {}
+                LeaderOutcome::Action(LeaderAction::ToggleFullscreen) => {
+                    self.toggle_session_fullscreen()
+                }
+                LeaderOutcome::Action(LeaderAction::NewWorkstream) => self.open_new_workstream(None),
+                LeaderOutcome::Action(LeaderAction::SessionHistory) => self.open_session_history(),
+            }
+        }
+    }
+
+    /// Closes whatever is on top: a dialog, else the open workstream, else
+    /// the ticket detail. Mirrors the stacking in `modals::render_modals`.
+    pub fn close_top(&mut self) {
+        if self.dir_browser.open {
+            self.dir_browser.open = false;
+        } else if self.session_history.open {
+            self.session_history.open = false;
+        } else if self.pending_archive_session_id.is_some() {
+            self.pending_archive_session_id = None;
+        } else if self.pending_delete_session_id.is_some() {
+            self.pending_delete_session_id = None;
+        } else if self.add_host.open {
+            self.add_host.open = false;
+            self.add_host.error = None;
+        } else if self.archive_form.workstream_id.is_some() {
+            self.archive_form = ArchiveForm::default();
+        } else if self.attach_form.open {
+            self.attach_form.open = false;
+        } else if self.link_form.open {
+            self.link_form.open = false;
+        } else if self.add_session.open {
+            self.add_session.open = false;
+        } else if self.rename_session.open {
+            self.rename_session.open = false;
+        } else if self.pending_delete_workstream_id.is_some() {
+            self.pending_delete_workstream_id = None;
+        } else if self.edit_workstream.open {
+            self.edit_workstream.open = false;
+        } else if self.new_workstream.open {
+            self.new_workstream.open = false;
+        } else if self.open_workstream_id.is_some() {
+            self.close_workstream();
+        } else {
+            self.selected_ticket_id = None;
+        }
     }
 }
 
@@ -2727,6 +2813,12 @@ fn dirs_theme_cfg_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".config/loom/theme.json"))
         .unwrap_or_else(|| PathBuf::from("/tmp/loom-theme.json"))
+}
+
+fn dirs_key_cfg_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/loom/keys.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/loom-keys.json"))
 }
 
 fn dirs_notify_cfg_path() -> PathBuf {
@@ -3113,7 +3205,7 @@ mod tests {
     }
 
     #[test]
-    fn workstream_modal_preserves_tab_and_closes_on_escape() {
+    fn workstream_modal_preserves_tab_and_closes_with_the_leader() {
         let mut app = app_with_data();
         app.open_new_workstream(Some("linear:1".into()));
         app.new_workstream.cwd = "/tmp".into();
@@ -3130,37 +3222,99 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
-        let escape_input = || {
-            let mut input = egui::RawInput::default();
-            input.events.push(egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-            input
+        let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
         };
 
-        // Escape does not dismiss the workstream modal while a sub-modal is open.
-        app.open_add_session(&uid);
-        assert!(app.has_sub_modal());
-        let _ = ctx.run(escape_input(), |ctx| {
-            let p = app.palette();
-            egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
-            modals::render_modals(&mut app, ctx, &p);
-        });
+        // Escape belongs to the session: it never closes the workstream.
+        frame(&mut app, vec![press(egui::Key::Escape)]);
         assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
-        // Once sub-modal closes, Escape dismisses the workstream modal.
-        app.add_session.open = false;
-        let _ = ctx.run(escape_input(), |ctx| {
-            let p = app.palette();
-            egui::CentralPanel::default().show(ctx, |ui| render_tab(&mut app, ui, &p));
-            modals::render_modals(&mut app, ctx, &p);
-        });
+        // With a dialog on top, leader then q closes the dialog first.
+        app.open_add_session(&uid);
+        assert!(app.has_sub_modal());
+        frame(&mut app, leader_then(egui::Key::Q));
+        assert!(!app.add_session.open);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
+
+        // Then the workstream.
+        frame(&mut app, leader_then(egui::Key::Q));
         assert!(app.open_workstream_id.is_none());
         assert_eq!(app.tab, Tab::Graph);
+    }
+
+    #[test]
+    fn loom_shortcuts_only_run_after_the_leader() {
+        let mut app = app_with_data();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+        let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+        };
+
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        frame(&mut app, vec![ctrl(egui::Key::N), ctrl(egui::Key::H)]);
+        assert!(!app.new_workstream.open && !app.session_history.open);
+
+        frame(&mut app, leader_then(egui::Key::N));
+        assert!(app.new_workstream.open);
+        assert!(!app.leader.armed);
+    }
+
+    #[test]
+    fn recorded_leader_is_used_and_saved() {
+        let dir = std::env::temp_dir().join(format!("loom-ui-keys-{}", uuid::Uuid::new_v4()));
+        let mut app = app_with_data();
+        app.key_cfg_path = Some(dir.join("keys.json"));
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+
+        app.leader.recording = true;
+        let alt_x = || {
+            vec![
+                key_event(egui::Key::X, true, egui::Modifiers::ALT),
+                key_event(egui::Key::X, false, egui::Modifiers::ALT),
+            ]
+        };
+        let _ = ctx.run(input_with(alt_x()), |ctx| app.render(ctx));
+        assert_eq!(app.key_settings.leader.to_string(), "Alt+X");
+        app.load_key_settings();
+        assert_eq!(app.key_settings.leader.to_string(), "Alt+X");
+
+        let mut events = alt_x();
+        events.push(press(egui::Key::H));
+        let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
+        assert!(app.session_history.open);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput { events, ..Default::default() }
+    }
+
+    fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        key_event(key, true, egui::Modifiers::NONE)
+    }
+
+    /// Presses and releases the default leader, then `key`.
+    fn leader_then(key: egui::Key) -> Vec<egui::Event> {
+        let leader = Chord::default();
+        vec![
+            key_event(leader.key, true, leader.modifiers()),
+            key_event(leader.key, false, leader.modifiers()),
+            press(key),
+            key_event(key, false, egui::Modifiers::NONE),
+        ]
     }
 
     #[test]
@@ -3286,19 +3440,8 @@ mod tests {
         let mut app = app_with_data();
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
-        let key_input = |key: egui::Key| {
-            let mut input = egui::RawInput::default();
-            input.events.push(egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-            input
-        };
-        let frame = |app: &mut LoomApp, input: egui::RawInput| {
-            let _ = ctx.run(input, |ctx| app.render(ctx));
+        let frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(input_with(events), |ctx| app.render(ctx));
         };
 
         // Nothing to show: toggling is a no-op.
@@ -3314,30 +3457,31 @@ mod tests {
         app.create_session_from_form();
         let sid = app.selected_session_id.clone().unwrap();
 
-        // F11 enters fullscreen and hides the workstream modal.
-        frame(&mut app, key_input(egui::Key::F11));
+        // Leader then f enters fullscreen and hides the workstream modal.
+        frame(&mut app, leader_then(egui::Key::F));
         assert!(app.session_fullscreen);
         assert_eq!(app.fullscreen_session().map(|s| s.id.as_str()), Some(sid.as_str()));
-        frame(&mut app, egui::RawInput::default());
+        frame(&mut app, Vec::new());
         assert!(
             ctx.memory(|m| m.area_rect(egui::Id::new("workstream_detail_overlay"))).is_none(),
             "workstream modal is hidden while a session is fullscreen"
         );
 
-        // Escape belongs to the terminal: it neither exits fullscreen nor closes the workstream.
-        frame(&mut app, key_input(egui::Key::Escape));
+        // Escape and F11 belong to the session: they neither exit fullscreen
+        // nor close the workstream.
+        frame(&mut app, vec![press(egui::Key::Escape), press(egui::Key::F11)]);
         assert!(app.session_fullscreen);
         assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
-        // F11 again returns to the workstream view.
-        frame(&mut app, key_input(egui::Key::F11));
+        // Leader then f again returns to the workstream view.
+        frame(&mut app, leader_then(egui::Key::F));
         assert!(!app.session_fullscreen);
         assert_eq!(app.open_workstream_id.as_deref(), Some(uid.as_str()));
 
         // Deleting the session drops out of fullscreen.
         app.toggle_session_fullscreen();
         app.delete_session(&sid);
-        frame(&mut app, egui::RawInput::default());
+        frame(&mut app, Vec::new());
         assert!(!app.session_fullscreen);
 
         // Closing the workstream clears it as well.
@@ -3423,7 +3567,7 @@ mod tests {
     }
 
     #[test]
-    fn add_ssh_host_modal_closes_on_escape_and_resets_on_reopen() {
+    fn add_ssh_host_modal_closes_with_the_leader_and_resets_on_reopen() {
         let mut app = app_with_data();
         app.open_add_host();
         app.add_host.name = "devbox".into();
@@ -3433,22 +3577,9 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1200.0, 800.0),
-        ));
-        input.events.push(egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let _ = ctx.run(input, |ctx| {
-            let p = app.palette();
-            modals::render_modals(&mut app, ctx, &p);
-        });
+        let _ = ctx.run(input_with(vec![press(egui::Key::Escape)]), |ctx| app.render(ctx));
+        assert!(app.add_host.open, "Escape means nothing to Loom");
+        let _ = ctx.run(input_with(leader_then(egui::Key::Q)), |ctx| app.render(ctx));
         assert!(!app.add_host.open);
         assert!(app.add_host.error.is_none());
 
@@ -4328,13 +4459,34 @@ magenta = "#ea76cb"
             Some(&["opencode".to_string(), "--session".to_string(), "o2".to_string()][..])
         );
 
-        // Escape closes the modal.
+        // Escape means nothing to Loom; leader then q closes the dialog.
         app.open_session_history();
         assert!(app.session_history.open);
-        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Escape)]), |ctx| {
-            let p = app.palette();
-            modals::render_modals(&mut app, ctx, &p);
-        });
+        let _ = ctx.run(base_input(1600.0, vec![key_event(egui::Key::Escape)]), |ctx| app.render(ctx));
+        assert!(app.session_history.open);
+        let _ = ctx.run(base_input(1600.0, leader_then(egui::Key::Q)), |ctx| app.render(ctx));
         assert!(!app.session_history.open);
+    }
+
+    #[test]
+    fn leader_close_takes_the_top_layer_first() {
+        let mut app = app_with_data();
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let uid = app.open_workstream_id.clone().unwrap();
+        app.add_session.open = false;
+        app.selected_ticket_id = Some("linear:1".into());
+        app.open_add_session(&uid);
+        app.dir_browser.open = true;
+
+        app.close_top();
+        assert!(!app.dir_browser.open && app.add_session.open);
+        app.close_top();
+        assert!(!app.add_session.open && app.open_workstream_id.is_some());
+        app.close_top();
+        assert!(app.open_workstream_id.is_none() && app.selected_ticket_id.is_some());
+        app.close_top();
+        assert!(app.selected_ticket_id.is_none());
     }
 }

@@ -229,6 +229,7 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         X,            Modifiers::CTRL; BindingAction::Char('\x18');
         Y,            Modifiers::CTRL; BindingAction::Char('\x19');
         Z,            Modifiers::CTRL; BindingAction::Char('\x1a');
+        Space,        Modifiers::CTRL; BindingAction::Char('\x00');
         OpenBracket,  Modifiers::CTRL; BindingAction::Char('\x1b');
         CloseBracket, Modifiers::CTRL; BindingAction::Char('\x1d');
         Backslash,    Modifiers::CTRL; BindingAction::Char('\x1c');

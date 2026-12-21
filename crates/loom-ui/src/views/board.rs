@@ -1,4 +1,5 @@
 use crate::app::{BoardFilter, LoomApp};
+use crate::keys::LeaderAction;
 use crate::theme::{Palette, status_color, status_soft_bg};
 use crate::trackers;
 use crate::views::chats;
@@ -449,9 +450,6 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
         }
     }
 
-    if !has_sub_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close = true;
-    }
     if close {
         app.close_workstream();
     }
@@ -468,6 +466,7 @@ fn render_workstream_detail(
         return;
     };
     let ticket = app.ticket_for_workstream(&workstream).cloned();
+    let close_keys = app.leader_hint(LeaderAction::Close);
     let sessions = app.workstream_sessions(workstream_id);
     let (archived_sessions, visible_sessions): (Vec<Session>, Vec<Session>) =
         sessions.iter().cloned().partition(|s| s.is_archived());
@@ -577,7 +576,7 @@ fn render_workstream_detail(
                         }
                     }
                     if secondary_button(ui, "✕", p)
-                        .on_hover_text("Close (Esc)")
+                        .on_hover_text(format!("Close ({close_keys})"))
                         .clicked()
                     {
                         *close = true;

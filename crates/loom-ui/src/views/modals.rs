@@ -469,9 +469,6 @@ fn render_rename_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !blank {
             save = true;
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            form.open = false;
-        }
         ui.add_space(10.0);
         button_row(ui, |ui| {
             ui.add_enabled_ui(!blank, |ui| {
@@ -600,13 +597,12 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
         let focused = ui.memory(|m| m.has_focus(input_id));
         let mut scroll_to_highlight = false;
         if focused {
-            let (tab, up, down, enter, esc) = ui.input_mut(|i| {
+            let (tab, up, down, enter) = ui.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 )
             });
             if up || down {
@@ -618,9 +614,6 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
             }
             if enter {
                 select = b.selection();
-            }
-            if esc {
-                b.open = false;
             }
         }
 
@@ -1312,9 +1305,6 @@ fn render_add_host_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
 
         if enter_pressed {
             submit = true;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            cancel = true;
         }
 
         if let Some(err) = &app.add_host.error {

@@ -1,4 +1,5 @@
 use crate::app::LoomApp;
+use crate::keys::{Chord, LeaderAction};
 use crate::theme::{Palette, ThemeMode};
 use crate::trackers;
 use crate::widgets::{
@@ -28,7 +29,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     );
                     ui.label(
                         RichText::new(
-                            "Manage appearance, notifications, SSH hosts, Rex servers, and issue tracker credentials in one place.",
+                            "Manage appearance, notifications, keyboard, SSH hosts, Rex servers, and issue tracker credentials in one place.",
                         )
                         .size(12.5)
                         .color(p.text_muted),
@@ -42,6 +43,10 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     ui.add_space(16.0);
 
                     render_notifications_section(app, ui, p);
+
+                    ui.add_space(16.0);
+
+                    render_keyboard_section(app, ui, p);
 
                     ui.add_space(16.0);
 
@@ -383,6 +388,70 @@ fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palett
     if changed {
         app.save_notification_settings();
     }
+}
+
+fn render_keyboard_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
+    let leader = app.key_settings.leader;
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Keyboard").size(15.0).strong().color(p.text));
+            ui.label(
+                RichText::new(
+                    "Every key goes to the open session. To reach Loom, press the leader, then one key (~/.config/loom/keys.json).",
+                )
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Leader").size(12.5).color(p.text_secondary));
+                ui.add_space(8.0);
+                if app.leader.recording {
+                    pill_badge(ui, "Press the new leader…", p.needs_you, p.needs_you_soft);
+                    ui.label(RichText::new("Esc cancels").size(11.5).color(p.text_muted));
+                } else {
+                    pill_badge(ui, &leader.to_string(), p.accent, p.accent_soft);
+                    if secondary_button(ui, "Change", p).clicked() {
+                        app.leader.recording = true;
+                        app.leader.record_error = None;
+                    }
+                    if leader != Chord::default()
+                        && secondary_button(ui, "Reset", p)
+                            .on_hover_text(format!("Back to {}", Chord::default()))
+                            .clicked()
+                    {
+                        app.set_leader(Chord::default());
+                    }
+                }
+            });
+            if let Some(err) = &app.leader.record_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(12.0).color(p.failed));
+            }
+
+            ui.add_space(10.0);
+            egui::Grid::new("leader_actions_grid")
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    let mut row = |keys: String, what: &str| {
+                        ui.label(RichText::new(keys).monospace().size(12.0).color(p.text));
+                        ui.label(RichText::new(what).size(12.0).color(p.text_muted));
+                        ui.end_row();
+                    };
+                    for (_, action, what) in LeaderAction::ALL {
+                        row(action.keys_with(&leader), what);
+                    }
+                    row(format!("{leader} {leader}"), "send the leader itself to the session");
+                    row(format!("{leader} Esc"), "cancel");
+                });
+        });
 }
 
 fn render_appearance_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
