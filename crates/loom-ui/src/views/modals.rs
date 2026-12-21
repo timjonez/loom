@@ -12,9 +12,9 @@ use loom_core::dirs::join_dir;
 use loom_core::models::{Host, Ticket, WorkstreamStatus};
 
 pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
-    render_workstream_detail_modal(app, ctx, p);
     render_ticket_detail_modal(app, ctx, p);
     render_new_workstream_modal(app, ctx, p);
+    render_workstream_detail_modal(app, ctx, p);
     render_edit_workstream_modal(app, ctx, p);
     render_delete_workstream_confirm_modal(app, ctx, p);
     render_rename_session_modal(app, ctx, p);
@@ -24,6 +24,7 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     render_link_modal(app, ctx, p);
     render_attach_ticket_modal(app, ctx, p);
     render_archive_modal(app, ctx, p);
+    render_add_host_modal(app, ctx, p);
     render_delete_confirm_modal(app, ctx, p);
     render_archive_session_confirm_modal(app, ctx, p);
 }
@@ -53,7 +54,7 @@ fn show_modal_ordered(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     let w = modal_width(ctx, width);
-    egui::Window::new(title)
+    let resp = egui::Window::new(title)
         .order(order)
         .collapsible(false)
         .resizable(false)
@@ -67,6 +68,13 @@ fn show_modal_ordered(
             ui.set_max_width(w);
             add_contents(ui);
         });
+    if let Some(inner) = resp {
+        let layer_id = inner.response.layer_id;
+        ctx.move_to_top(layer_id);
+        if ctx.memory(|m| m.areas().top_layer_id(order)) != Some(layer_id) {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Right-aligned action buttons on a single row. A bare right-to-left layout
@@ -1228,5 +1236,109 @@ fn render_archive_session_confirm_modal(app: &mut LoomApp, ctx: &egui::Context, 
     });
     if !open {
         app.pending_archive_session_id = None;
+    }
+}
+
+fn render_add_host_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
+    if !app.add_host.open {
+        return;
+    }
+    let mut open = true;
+    let mut cancel = false;
+    let mut submit = false;
+
+    show_modal(ctx, "Add SSH Host", 480.0, &mut open, |ui| {
+        ui.label(
+            RichText::new(
+                "Add a remote machine accessible over SSH. Only hosts you explicitly add appear here.",
+            )
+            .size(12.0)
+            .color(p.text_muted),
+        );
+        ui.add_space(10.0);
+
+        let field_w = (ui.available_width() - 150.0).clamp(140.0, 310.0);
+        let mut enter_pressed = false;
+        egui::Grid::new("add_ssh_host_grid")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                field_label(ui, "Name / Alias", p);
+                let name_resp = text_input(
+                    ui,
+                    &mut app.add_host.name,
+                    "e.g. devbox",
+                    field_w,
+                    false,
+                    p,
+                );
+                if app.add_host.focus_name {
+                    name_resp.request_focus();
+                    app.add_host.focus_name = false;
+                }
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_pressed = true;
+                }
+                ui.end_row();
+
+                field_label(ui, "SSH Target", p);
+                let uri_resp = text_input(
+                    ui,
+                    &mut app.add_host.uri,
+                    "user@host or ssh://user@host",
+                    field_w,
+                    false,
+                    p,
+                );
+                if uri_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_pressed = true;
+                }
+                ui.end_row();
+
+                field_label(ui, "Repo Root (optional)", p);
+                let repo_resp = text_input(
+                    ui,
+                    &mut app.add_host.repo_root,
+                    "/home/tim/Projects",
+                    field_w,
+                    false,
+                    p,
+                );
+                if repo_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_pressed = true;
+                }
+                ui.end_row();
+            });
+
+        if enter_pressed {
+            submit = true;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+
+        if let Some(err) = &app.add_host.error {
+            ui.add_space(8.0);
+            ui.label(RichText::new(err).size(12.0).color(p.failed));
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        button_row(ui, |ui| {
+            if primary_button(ui, "Add SSH Host", p).clicked() {
+                submit = true;
+            }
+            if secondary_button(ui, "Cancel", p).clicked() {
+                cancel = true;
+            }
+        });
+    });
+
+    if !open || cancel {
+        app.add_host.open = false;
+        app.add_host.error = None;
+    } else if submit {
+        app.add_ssh_host();
     }
 }
