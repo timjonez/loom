@@ -2,15 +2,15 @@ use crate::agent::AgentSession;
 use crate::history::HistoryAgent;
 use crate::layout::GraphPositions;
 use crate::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind,
-    WorkstreamStatus,
+    Host, HostKind, Question, QuestionAnswer, QuestionOption, QuestionStatus, Session,
+    SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus,
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -94,6 +94,27 @@ CREATE TABLE IF NOT EXISTS graph_positions (
     PRIMARY KEY (kind, node_id)
 );
 "#;
+
+const QUESTIONS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS questions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+    prompt TEXT NOT NULL,
+    context TEXT NOT NULL DEFAULT '',
+    options TEXT NOT NULL DEFAULT '[]',
+    multi_select INTEGER NOT NULL DEFAULT 0,
+    allow_custom INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL,
+    answer TEXT,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_questions_session ON questions(session_id);
+"#;
+
+const QUESTION_COLS: &str = "id, session_id, workstream_id, prompt, context, options, multi_select, allow_custom, status, answer, created_at, answered_at";
 
 const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at";
 /// What `get`/`list` read: the upserted columns plus `muted` and the agent
@@ -605,6 +626,152 @@ impl SqliteStore {
         conn.execute("DELETE FROM graph_positions", [])?;
         Ok(())
     }
+
+    // ---- questions ----
+
+    pub fn insert_question(&self, q: &Question) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let options_json = serde_json::to_string(&q.options)?;
+        let answer_json = q.answer.as_ref().map(serde_json::to_string).transpose()?;
+        conn.execute(
+            r#"
+            INSERT INTO questions (
+                id, session_id, workstream_id, prompt, context, options,
+                multi_select, allow_custom, status, answer, created_at, answered_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+            params![
+                q.id,
+                q.session_id,
+                q.workstream_id,
+                q.prompt,
+                q.context,
+                options_json,
+                q.multi_select as i32,
+                q.allow_custom as i32,
+                q.status.as_str(),
+                answer_json,
+                q.created_at,
+                q.answered_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_question(&self, id: &str) -> Result<Option<Question>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            &format!("SELECT {QUESTION_COLS} FROM questions WHERE id = ?1"),
+            params![id],
+            map_question,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_questions(
+        &self,
+        status: Option<QuestionStatus>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<Question>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        match (status, session_id) {
+            (Some(st), Some(sid)) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUESTION_COLS} FROM questions WHERE status = ?1 AND session_id = ?2 ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map(params![st.as_str(), sid], map_question)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            }
+            (Some(st), None) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUESTION_COLS} FROM questions WHERE status = ?1 ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map(params![st.as_str()], map_question)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            }
+            (None, Some(sid)) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUESTION_COLS} FROM questions WHERE session_id = ?1 ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map(params![sid], map_question)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUESTION_COLS} FROM questions ORDER BY created_at ASC, id ASC"
+                ))?;
+                let rows = stmt.query_map([], map_question)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            }
+        }
+    }
+
+    /// Resolves a `pending` question with `status` and optional `answer`.
+    /// Returns `true` when the row was still pending and updated.
+    pub fn resolve_question(
+        &self,
+        id: &str,
+        status: QuestionStatus,
+        answer: Option<&QuestionAnswer>,
+        answered_at: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let answer_json = answer.map(serde_json::to_string).transpose()?;
+        let updated = conn.execute(
+            r#"
+            UPDATE questions
+            SET status = ?1, answer = ?2, answered_at = ?3
+            WHERE id = ?4 AND status = 'pending'
+            "#,
+            params![status.as_str(), answer_json, answered_at, id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Marks all pending questions for `session_id` as expired.
+    pub fn expire_pending_questions_for_session(&self, session_id: &str, now: i64) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let updated = conn.execute(
+            "UPDATE questions SET status = 'expired', answered_at = ?1 WHERE session_id = ?2 AND status = 'pending'",
+            params![now, session_id],
+        )?;
+        Ok(updated)
+    }
+
+    /// Marks all pending questions across all sessions as expired (e.g. after a restart).
+    pub fn expire_all_pending_questions(&self, now: i64) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let updated = conn.execute(
+            "UPDATE questions SET status = 'expired', answered_at = ?1 WHERE status = 'pending'",
+            params![now],
+        )?;
+        Ok(updated)
+    }
+}
+
+fn map_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
+    let options_raw: String = r.get(5)?;
+    let options: Vec<QuestionOption> = serde_json::from_str(&options_raw).unwrap_or_default();
+    let answer_raw: Option<String> = r.get(9)?;
+    let answer: Option<QuestionAnswer> = answer_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    Ok(Question {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        workstream_id: r.get(2)?,
+        prompt: r.get(3)?,
+        context: r.get(4)?,
+        options,
+        multi_select: r.get::<_, i64>(6)? != 0,
+        allow_custom: r.get::<_, i64>(7)? != 0,
+        status: QuestionStatus::from_str(&r.get::<_, String>(8)?),
+        answer,
+        created_at: r.get(10)?,
+        answered_at: r.get(11)?,
+    })
 }
 
 fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
@@ -699,6 +866,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(WORKSTREAMS_SQL)?;
         tx.execute_batch(SESSIONS_SQL)?;
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
+        tx.execute_batch(QUESTIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     } else if version == 1 {
@@ -850,6 +1018,15 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_details {
             tx.execute_batch("ALTER TABLE workstreams ADD COLUMN details TEXT NOT NULL DEFAULT '';")?;
         }
+        tx.execute_batch("PRAGMA user_version = 10;")?;
+        tx.commit()?;
+    }
+
+    // v11: agent questions queued for the Inbox.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 10 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(QUESTIONS_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -1503,5 +1680,60 @@ mod tests {
 
         store.set_session_agent("s1", None).unwrap();
         assert_eq!(store.get_session("s1").unwrap().unwrap().agent_session, None);
+    }
+
+    #[test]
+    fn questions_round_trip_and_resolve() {
+        let store = store_with_host();
+        store.upsert_workstream(&workstream("w1", None)).unwrap();
+        store.upsert_session(&session("s1", "w1")).unwrap();
+
+        let q = Question {
+            id: "q-1".into(),
+            session_id: "s1".into(),
+            workstream_id: "w1".into(),
+            prompt: "Which auth flow?".into(),
+            context: "Need to support SSH and local.".into(),
+            options: vec![
+                QuestionOption {
+                    id: "opt-1".into(),
+                    label: "JWT".into(),
+                    description: "Stateless".into(),
+                    recommended: true,
+                },
+                QuestionOption {
+                    id: "opt-2".into(),
+                    label: "Cookies".into(),
+                    description: String::new(),
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+            allow_custom: true,
+            status: QuestionStatus::Pending,
+            answer: None,
+            created_at: 100,
+            answered_at: None,
+        };
+        store.insert_question(&q).unwrap();
+
+        let pending = store.list_questions(Some(QuestionStatus::Pending), None).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], q);
+
+        let ans = QuestionAnswer {
+            selected_ids: vec!["opt-1".into()],
+            selected_labels: vec!["JWT".into()],
+            custom_text: None,
+        };
+        assert!(store.resolve_question("q-1", QuestionStatus::Answered, Some(&ans), 200).unwrap());
+        // Already resolved: second resolve is a no-op.
+        assert!(!store.resolve_question("q-1", QuestionStatus::Dismissed, None, 201).unwrap());
+
+        let got = store.get_question("q-1").unwrap().unwrap();
+        assert_eq!(got.status, QuestionStatus::Answered);
+        assert_eq!(got.answer, Some(ans));
+        assert_eq!(got.answered_at, Some(200));
+        assert!(store.list_questions(Some(QuestionStatus::Pending), None).unwrap().is_empty());
     }
 }

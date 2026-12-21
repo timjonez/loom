@@ -2,12 +2,16 @@ use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
 use crate::notify::{Notifier, NotifyKind, NotifyTarget};
 use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
 use crate::program::ProgramState;
+use crate::questions::QuestionBroker;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
+use crate::ssh_control::SshControlForwards;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use loom_core::agent::{AgentSession, probe_agent_session};
 use loom_core::hosts::{ssh_master_opts, ssh_target};
-use loom_core::models::{Host, HostKind, Session, SessionStatus};
+use loom_core::models::{
+    Host, HostKind, Question, QuestionAnswer, QuestionStatus, Session, SessionStatus,
+};
 use loom_core::store::SqliteStore;
 use loom_term::{BackendCommand, PtyChild, PtyCommand, TermFeeder, TermIo, TerminalBackend, spawn_pty};
 use std::collections::HashMap;
@@ -101,6 +105,7 @@ struct EventBus {
     event_tx: mpsc::UnboundedSender<(String, HarnessEvent)>,
     broadcast_tx: broadcast::Sender<(String, HarnessEvent)>,
     notifier: Notifier,
+    questions: Arc<QuestionBroker>,
 }
 
 impl EventBus {
@@ -195,6 +200,9 @@ impl EventBus {
         if matches!(event, HarnessEvent::Launched) {
             self.notifier.note_launched(session_id);
         }
+        if matches!(event, HarnessEvent::Exited(_)) {
+            self.questions.expire_for_session(&self.store, session_id);
+        }
         if s.status == before {
             return;
         }
@@ -221,6 +229,7 @@ impl EventBus {
 pub struct SessionManager {
     bus: Arc<EventBus>,
     control_sock: Mutex<Option<PathBuf>>,
+    ssh_forwards: SshControlForwards,
     next_term_id: AtomicU64,
     notification_clicks: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
@@ -253,11 +262,13 @@ impl SessionManager {
             event_tx,
             broadcast_tx,
             notifier,
+            questions: Arc::new(QuestionBroker::new()),
         });
         (
             Self {
                 bus,
                 control_sock: Mutex::new(None),
+                ssh_forwards: SshControlForwards::new(),
                 next_term_id: AtomicU64::new(1),
                 notification_clicks: Mutex::new(None),
             },
@@ -271,6 +282,126 @@ impl SessionManager {
 
     pub fn notifier(&self) -> &Notifier {
         &self.bus.notifier
+    }
+
+    pub fn questions(&self) -> &Arc<QuestionBroker> {
+        &self.bus.questions
+    }
+
+    /// Submits a user answer to a pending question, persists it to SQLite, and
+    /// wakes any blocking `question.ask` RPC waiter.
+    pub fn answer_question(
+        &self,
+        question_id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+    ) -> Result<Question> {
+        let Some(mut q) = self.bus.store.get_question(question_id)? else {
+            bail!("question not found: {question_id}");
+        };
+        if q.status != QuestionStatus::Pending {
+            bail!(
+                "question {question_id} is already {}",
+                q.status.as_str()
+            );
+        }
+
+        let mut resolved_ids = Vec::new();
+        let mut resolved_labels = Vec::new();
+        for raw in selected_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let matched = q
+                .options
+                .iter()
+                .find(|o| o.id == trimmed || o.label.eq_ignore_ascii_case(trimmed));
+            let Some(opt) = matched else {
+                bail!("unknown option '{trimmed}' for question {question_id}");
+            };
+            if !resolved_ids.contains(&opt.id) {
+                resolved_ids.push(opt.id.clone());
+                resolved_labels.push(opt.label.clone());
+            }
+        }
+        if !q.multi_select && resolved_ids.len() > 1 {
+            bail!("question {question_id} only allows selecting one option");
+        }
+
+        let custom = custom_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if custom.is_some() && !q.allow_custom {
+            bail!("question {question_id} does not allow custom answers");
+        }
+        if resolved_ids.is_empty() && custom.is_none() {
+            bail!("an answer must select at least one option or provide custom text");
+        }
+
+        let answer = QuestionAnswer {
+            selected_ids: resolved_ids,
+            selected_labels: resolved_labels,
+            custom_text: custom,
+        };
+        let now = Utc::now().timestamp();
+        if !self.bus.store.resolve_question(
+            &q.id,
+            QuestionStatus::Answered,
+            Some(&answer),
+            now,
+        )? {
+            bail!("question {question_id} was already resolved");
+        }
+        q.status = QuestionStatus::Answered;
+        q.answer = Some(answer);
+        q.answered_at = Some(now);
+        self.bus.questions.notify(&q);
+        self.bus.ctx.request_repaint();
+        Ok(q)
+    }
+
+    /// Dismisses a pending question without an answer and wakes any waiter.
+    pub fn dismiss_question(&self, question_id: &str) -> Result<Question> {
+        let Some(mut q) = self.bus.store.get_question(question_id)? else {
+            bail!("question not found: {question_id}");
+        };
+        if q.status != QuestionStatus::Pending {
+            bail!(
+                "question {question_id} is already {}",
+                q.status.as_str()
+            );
+        }
+        let now = Utc::now().timestamp();
+        if !self
+            .bus
+            .store
+            .resolve_question(&q.id, QuestionStatus::Dismissed, None, now)?
+        {
+            bail!("question {question_id} was already resolved");
+        }
+        q.status = QuestionStatus::Dismissed;
+        q.answered_at = Some(now);
+        self.bus.questions.notify(&q);
+        self.bus.ctx.request_repaint();
+        Ok(q)
+    }
+
+    async fn resolve_session_control_sock(&self, host: &Host) -> Option<PathBuf> {
+        let local_sock = self.control_socket()?;
+        match host.kind {
+            HostKind::Local => Some(local_sock),
+            HostKind::Ssh => match self.ssh_forwards.ensure(host, &local_sock).await {
+                Ok(remote) => Some(remote),
+                Err(e) => {
+                    tracing::warn!(
+                        "couldn't forward Loom control socket to {}: {e:#}",
+                        host.name
+                    );
+                    None
+                }
+            },
+        }
     }
 
     /// Session ids of clicked notifications. Only the first call gets them.
@@ -354,11 +485,8 @@ impl SessionManager {
         let sid = session.id.clone();
         self.end_previous_run(session, host).await;
 
-        let local_sock = match host.kind {
-            HostKind::Local => self.control_socket(),
-            HostKind::Ssh => None,
-        };
-        let spec = shell_spec_with(session, argv, local_sock.as_deref());
+        let control_sock = self.resolve_session_control_sock(host).await;
+        let spec = shell_spec_with(session, argv, control_sock.as_deref());
 
         match rex::link::server_socket(host).await {
             Ok(sock) => {
@@ -407,6 +535,9 @@ impl SessionManager {
             let sock = rex::link::server_socket(host).await?;
             if !rex::session_exists(&sock, rex_sid).await? {
                 return Ok(false);
+            }
+            if host.kind == HostKind::Ssh {
+                let _ = self.resolve_session_control_sock(host).await;
             }
             self.attach_rex(&sid, host, sock, target).await?;
             Ok::<_, anyhow::Error>(true)

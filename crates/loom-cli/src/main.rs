@@ -1,17 +1,21 @@
 //! `loom` — CLI for inspecting and orchestrating Loom workstreams and sessions over
 //! the local control socket (`$LOOM_CONTROL_SOCK`).
 
+mod mcp;
+
 use anyhow::{Context, Result, bail};
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
-    ENV_SESSION_ID, ENV_WORKSTREAM_ID, SessionCreateParams, SessionIdParams, SessionLaunchParams,
-    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionUpdateParams,
-    SessionView, SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult,
-    WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams,
-    WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
-    WorkstreamView, WhoamiParams, WhoamiResult, resolve_socket_path,
+    ENV_SESSION_ID, ENV_WORKSTREAM_ID, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
+    QuestionIdParams, QuestionListParams, QuestionOptionInput, SessionCreateParams,
+    SessionIdParams, SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
+    SessionSendParams, SessionUpdateParams, SessionView, SessionWaitParams, SessionWaitResult,
+    WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamDetail,
+    WorkstreamGetParams, WorkstreamLinkParams, WorkstreamListParams, WorkstreamTicketParams,
+    WorkstreamUnlinkParams, WorkstreamUpdateParams, WorkstreamView, WhoamiParams, WhoamiResult,
+    resolve_socket_path,
 };
-use loom_core::models::{Host, SessionStatus, WorkstreamLinkKind};
+use loom_core::models::{Host, Question, QuestionStatus, SessionStatus, WorkstreamLinkKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -65,6 +69,17 @@ COMMANDS:
   session wait <session-id>... [--for <st,...>] [--any] [--timeout <secs>] [--lines <n>]
                                               Wait until session(s) reach target status
 
+  ask <prompt> [--context <text>] [--context-stdin] [--option <label[::desc]>]...
+               [--recommended <label>] [--multi] [--no-custom] [--no-wait]
+               [--session <id>] [--timeout <secs>]
+                                              Queue a question in Loom's Inbox and wait for an answer
+  question list [--status <st>] [--session <id>]
+                                              List queued/past questions
+  question answer <question-id> [--option <id-or-label>]... [--text <custom>]
+                                              Answer a pending question
+  question dismiss <question-id>              Dismiss a pending question
+  mcp                                         Run the stdio MCP server (exposes `ask_user`)
+
 KEYS (--key):
   enter, ctrl-c, ctrl-d, esc, tab, up, down, left, right
 
@@ -105,6 +120,11 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode> {
     }
 
     let sock = opts.socket.clone().unwrap_or_else(resolve_socket_path);
+    if cmd == "mcp" {
+        mcp::run_stdio(&sock)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let mut client = ControlClient::connect(&sock)?;
 
     match cmd {
@@ -142,6 +162,8 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode> {
         "host" => run_host(&mut client, &opts, &args[1..]),
         "workstream" | "ws" => run_workstream(&mut client, &opts, &args[1..]),
         "session" => run_session(&mut client, &opts, &args[1..]),
+        "ask" => run_ask(&mut client, &opts, &args[1..]),
+        "question" => run_question(&mut client, &opts, &args[1..]),
         other => bail!("unknown command '{other}' (run `loom --help`)"),
     }
 }
@@ -917,6 +939,250 @@ fn print_session_detail(s: &SessionView) {
     println!("  cwd:    {}", s.cwd);
     if let Some(wt) = &s.worktree_path {
         println!("  wt:     {wt}");
+    }
+}
+
+fn parse_question_status(s: &str) -> Result<QuestionStatus> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pending" => Ok(QuestionStatus::Pending),
+        "answered" => Ok(QuestionStatus::Answered),
+        "dismissed" => Ok(QuestionStatus::Dismissed),
+        "expired" => Ok(QuestionStatus::Expired),
+        other => bail!("unknown question status '{other}' (expected: pending, answered, dismissed, expired)"),
+    }
+}
+
+fn run_ask(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
+    let mut prompt: Option<String> = None;
+    let mut context = String::new();
+    let mut context_stdin = false;
+    let mut options: Vec<QuestionOptionInput> = Vec::new();
+    let mut recommended: Option<String> = None;
+    let mut multi_select = false;
+    let mut allow_custom = true;
+    let mut wait = true;
+    let mut session_id: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--context" | "-c" => context = next_arg(args, &mut i, "--context")?,
+            "--context-stdin" => context_stdin = true,
+            "--option" | "-o" => {
+                let raw = next_arg(args, &mut i, "--option")?;
+                let (label, description) = match raw.split_once("::") {
+                    Some((l, d)) => (l.trim().to_string(), d.trim().to_string()),
+                    None => (raw.trim().to_string(), String::new()),
+                };
+                options.push(QuestionOptionInput {
+                    id: None,
+                    label,
+                    description,
+                    recommended: false,
+                });
+            }
+            "--recommended" | "-r" => {
+                recommended = Some(next_arg(args, &mut i, "--recommended")?);
+            }
+            "--multi" => multi_select = true,
+            "--no-custom" => allow_custom = false,
+            "--no-wait" => wait = false,
+            "--session" | "-s" => session_id = Some(next_arg(args, &mut i, "--session")?),
+            "--timeout" => {
+                let secs: u64 = next_arg(args, &mut i, "--timeout")?
+                    .parse()
+                    .context("--timeout expects a non-negative integer (seconds)")?;
+                timeout_ms = Some(secs.saturating_mul(1000));
+            }
+            flag if flag.starts_with('-') => bail!("unknown flag for `ask`: {flag}"),
+            val if prompt.is_none() => prompt = Some(val.to_string()),
+            extra => bail!("unexpected argument for `ask`: {extra}"),
+        }
+        i += 1;
+    }
+
+    if context_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("read --context-stdin")?;
+        if !context.is_empty() && !buf.is_empty() {
+            context.push('\n');
+        }
+        context.push_str(&buf);
+    }
+
+    if let Some(rec) = recommended {
+        let mut matched = false;
+        for opt in &mut options {
+            if opt.label.eq_ignore_ascii_case(rec.trim()) {
+                opt.recommended = true;
+                matched = true;
+            }
+        }
+        if !matched {
+            bail!("--recommended '{rec}' did not match any --option label");
+        }
+    }
+
+    let prompt = prompt.context("usage: loom ask <prompt> [--context <text>] [--option <label[::desc]>]...")?;
+    let session_id = session_id
+        .or_else(|| std::env::var(ENV_SESSION_ID).ok().filter(|s| !s.is_empty()))
+        .context("missing session id: pass --session <id> or run inside a Loom session ($LOOM_SESSION_ID)")?;
+
+    let res: QuestionAskResult = client.call(
+        "question.ask",
+        &QuestionAskParams {
+            session_id: Some(session_id),
+            prompt,
+            context,
+            options,
+            multi_select,
+            allow_custom,
+            wait,
+            timeout_ms,
+        },
+    )?;
+
+    if opts.json {
+        print_json(&res)?;
+        return Ok(if res.timed_out {
+            ExitCode::from(2)
+        } else if matches!(
+            res.question.status,
+            QuestionStatus::Dismissed | QuestionStatus::Expired
+        ) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+
+    if !wait {
+        println!("{}", res.question.id);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if res.timed_out {
+        eprintln!("timed out waiting for answer to {}", res.question.id);
+        return Ok(ExitCode::from(2));
+    }
+    match res.question.status {
+        QuestionStatus::Answered => {
+            if let Some(ans) = &res.question.answer {
+                for label in &ans.selected_labels {
+                    println!("{label}");
+                }
+                if let Some(custom) = &ans.custom_text {
+                    println!("{custom}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        QuestionStatus::Dismissed => {
+            eprintln!("question {} was dismissed", res.question.id);
+            Ok(ExitCode::FAILURE)
+        }
+        QuestionStatus::Expired => {
+            eprintln!("question {} expired", res.question.id);
+            Ok(ExitCode::FAILURE)
+        }
+        QuestionStatus::Pending => Ok(ExitCode::SUCCESS),
+    }
+}
+
+fn run_question(
+    client: &mut ControlClient,
+    opts: &GlobalOpts,
+    args: &[String],
+) -> Result<ExitCode> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: loom question <list|answer|dismiss>");
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            let mut status = None;
+            let mut session_id = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--status" => {
+                        status = Some(parse_question_status(&next_arg(rest, &mut i, "--status")?)?);
+                    }
+                    "--session" | "-s" => {
+                        session_id = Some(next_arg(rest, &mut i, "--session")?);
+                    }
+                    other => bail!("unknown flag for `question list`: {other}"),
+                }
+                i += 1;
+            }
+            let list: Vec<Question> = client.call(
+                "question.list",
+                &QuestionListParams { status, session_id },
+            )?;
+            if opts.json {
+                print_json(&list)?;
+            } else if list.is_empty() {
+                println!("(no questions)");
+            } else {
+                for q in list {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        q.id,
+                        q.status.as_str(),
+                        q.session_id,
+                        q.prompt
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "answer" => {
+            let question_id = rest
+                .first()
+                .context("usage: loom question answer <question-id> [--option <id-or-label>]... [--text <custom>]")?
+                .clone();
+            let mut selected_ids = Vec::new();
+            let mut custom_text = None;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--option" | "-o" => selected_ids.push(next_arg(rest, &mut i, "--option")?),
+                    "--text" | "-t" => custom_text = Some(next_arg(rest, &mut i, "--text")?),
+                    other => bail!("unknown flag for `question answer`: {other}"),
+                }
+                i += 1;
+            }
+            let q: Question = client.call(
+                "question.answer",
+                &QuestionAnswerParams {
+                    question_id,
+                    selected_ids,
+                    custom_text,
+                },
+            )?;
+            if opts.json {
+                print_json(&q)?;
+            } else {
+                println!("answered {}", q.id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "dismiss" => {
+            let question_id = rest
+                .first()
+                .context("usage: loom question dismiss <question-id>")?
+                .clone();
+            let q: Question = client.call("question.dismiss", &QuestionIdParams { question_id })?;
+            if opts.json {
+                print_json(&q)?;
+            } else {
+                println!("dismissed {}", q.id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        other => bail!("unknown `question` subcommand '{other}' (expected: list, answer, dismiss)"),
     }
 }
 

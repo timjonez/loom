@@ -5,7 +5,9 @@
 //! newline-delimited JSON requests and responses to inspect and manage Loom
 //! workstreams and sessions.
 
-use crate::models::{SessionStatus, WorkstreamLinkKind, WorkstreamStatus};
+use crate::models::{
+    Question, QuestionStatus, SessionStatus, WorkstreamLinkKind, WorkstreamStatus,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
@@ -306,6 +308,65 @@ pub struct WhoamiResult {
     pub socket: String,
     pub session: Option<SessionView>,
     pub workstream: Option<WorkstreamView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionOptionInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAskParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOptionInput>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true")]
+    pub allow_custom: bool,
+    #[serde(default = "default_true")]
+    pub wait: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAskResult {
+    pub question: Question,
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuestionListParams {
+    #[serde(default)]
+    pub status: Option<QuestionStatus>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionIdParams {
+    pub question_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAnswerParams {
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default)]
+    pub custom_text: Option<String>,
 }
 
 /// Default statuses waited on by `session.wait` when the caller omits them:

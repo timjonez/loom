@@ -219,6 +219,33 @@ impl Notifier {
         });
         true
     }
+
+    /// Sends a desktop notification for a newly queued agent question, using
+    /// the `NeedsYou` notification preference.
+    pub fn notify_question(&self, target: NotifyTarget<'_>, prompt: &str) -> bool {
+        let settings = self.settings();
+        if target.muted || !settings.allows(NotifyKind::NeedsYou) {
+            return false;
+        }
+        if settings.skip_visible {
+            let att = self.attention.read().expect("notify attention");
+            if att.window_focused && att.visible_session.as_deref() == Some(target.session_id) {
+                return false;
+            }
+        }
+        let body = if target.workstream_title.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{} — {prompt}", target.workstream_title)
+        };
+        (self.sink)(DesktopNotification {
+            session_id: target.session_id.to_string(),
+            kind: NotifyKind::NeedsYou,
+            summary: format!("Question: {}", target.session_title),
+            body,
+        });
+        true
+    }
 }
 
 /// Shows `n` and blocks until it's closed. True when the user clicked it.

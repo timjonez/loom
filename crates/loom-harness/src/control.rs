@@ -5,18 +5,24 @@
 //! [`SqliteStore`] and [`SessionManager`].
 
 use crate::manager::SessionManager;
+use crate::notify::NotifyTarget;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use loom_core::control::{
-    ControlRequest, ControlResponse, SessionCreateParams, SessionIdParams, SessionLaunchParams,
-    SessionListParams, SessionReadParams, SessionReadResult, SessionSendParams, SessionUpdateParams,
-    SessionView, SessionWaitEntry, SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams,
-    WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams,
-    WorkstreamLinkParams, WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams,
-    WorkstreamUpdateParams, WorkstreamView, WhoamiParams, WhoamiResult, default_wait_statuses,
+    ControlRequest, ControlResponse, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
+    QuestionIdParams, QuestionListParams, SessionCreateParams, SessionIdParams,
+    SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
+    SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry, SessionWaitParams,
+    SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams,
+    WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams, WorkstreamListParams,
+    WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams, WorkstreamView,
+    WhoamiParams, WhoamiResult, default_wait_statuses,
 };
 use loom_core::hosts::local_host;
-use loom_core::models::{Host, Session, SessionStatus, Workstream, WorkstreamLink, WorkstreamStatus};
+use loom_core::models::{
+    Host, Question, QuestionOption, QuestionStatus, Session, SessionStatus, Workstream,
+    WorkstreamLink, WorkstreamStatus,
+};
 use loom_core::worktree::{create_session_worktree, inspect_session_worktree, remove_session_worktree};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -273,6 +279,37 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
             let p: SessionWaitParams = parse_params(params)?;
             let res = handle_session_wait(state, p).await?;
             Ok(serde_json::to_value(res)?)
+        }
+        "question.ask" => {
+            let p: QuestionAskParams = parse_params(params)?;
+            let res = handle_question_ask(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "question.list" => {
+            let p: QuestionListParams = parse_params(params)?;
+            let res = handle_question_list(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "question.get" => {
+            let p: QuestionIdParams = parse_params(params)?;
+            let Some(q) = state.manager.store().get_question(&p.question_id)? else {
+                bail!("question not found: {}", p.question_id);
+            };
+            Ok(serde_json::to_value(q)?)
+        }
+        "question.answer" => {
+            let p: QuestionAnswerParams = parse_params(params)?;
+            let q = state
+                .manager
+                .answer_question(&p.question_id, p.selected_ids, p.custom_text)?;
+            (state.on_change)();
+            Ok(serde_json::to_value(q)?)
+        }
+        "question.dismiss" => {
+            let p: QuestionIdParams = parse_params(params)?;
+            let q = state.manager.dismiss_question(&p.question_id)?;
+            (state.on_change)();
+            Ok(serde_json::to_value(q)?)
         }
         other => bail!("unknown method: {other}"),
     }
@@ -850,4 +887,137 @@ fn wait_entry(state: &ServerState, s: &Session, include_lines: Option<usize>) ->
         session: session_view(state, s),
         text,
     }
+}
+
+async fn handle_question_ask(state: &ServerState, p: QuestionAskParams) -> Result<QuestionAskResult> {
+    let sid = p
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("session_id is required (set $LOOM_SESSION_ID or pass --session)")?;
+    let sess = require_session(state, sid)?;
+
+    let prompt = p.prompt.trim().to_string();
+    if prompt.is_empty() {
+        bail!("question prompt cannot be empty");
+    }
+
+    let mut seen_ids = HashSet::new();
+    let mut options = Vec::with_capacity(p.options.len());
+    for (idx, raw) in p.options.into_iter().enumerate() {
+        let label = raw.label.trim().to_string();
+        if label.is_empty() {
+            bail!("option label cannot be empty");
+        }
+        let mut id = raw
+            .id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("opt-{}", idx + 1));
+        if !seen_ids.insert(id.clone()) {
+            id = format!("{id}-{}", idx + 1);
+            seen_ids.insert(id.clone());
+        }
+        options.push(QuestionOption {
+            id,
+            label,
+            description: raw.description.trim().to_string(),
+            recommended: raw.recommended,
+        });
+    }
+    if options.is_empty() && !p.allow_custom {
+        bail!("question must provide at least one option or set allow_custom = true");
+    }
+
+    let now = Utc::now().timestamp();
+    let q = Question {
+        id: format!("q-{}", uuid::Uuid::new_v4()),
+        session_id: sess.id.clone(),
+        workstream_id: sess.workstream_id.clone(),
+        prompt: prompt.clone(),
+        context: p.context.trim().to_string(),
+        options,
+        multi_select: p.multi_select,
+        allow_custom: p.allow_custom,
+        status: QuestionStatus::Pending,
+        answer: None,
+        created_at: now,
+        answered_at: None,
+    };
+
+    let rx = if p.wait {
+        Some(state.manager.questions().register(&q.id))
+    } else {
+        None
+    };
+
+    state.manager.store().insert_question(&q)?;
+    (state.on_change)();
+
+    let workstream = state
+        .manager
+        .store()
+        .get_workstream(&sess.workstream_id)
+        .ok()
+        .flatten();
+    state.manager.notifier().notify_question(
+        NotifyTarget {
+            session_id: &sess.id,
+            session_title: &sess.title,
+            workstream_title: workstream.as_ref().map_or("", |w| w.title.as_str()),
+            muted: sess.muted || workstream.as_ref().is_some_and(|w| w.muted),
+        },
+        &prompt,
+    );
+
+    let Some(rx) = rx else {
+        return Ok(QuestionAskResult {
+            question: q,
+            timed_out: false,
+        });
+    };
+
+    let resolved = match p.timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), rx).await {
+            Ok(Ok(resolved)) => Some(resolved),
+            Ok(Err(_)) => state.manager.store().get_question(&q.id)?,
+            Err(_) => {
+                let expired_at = Utc::now().timestamp();
+                let _ = state.manager.store().resolve_question(
+                    &q.id,
+                    QuestionStatus::Expired,
+                    None,
+                    expired_at,
+                );
+                let updated = state
+                    .manager
+                    .store()
+                    .get_question(&q.id)?
+                    .unwrap_or(q);
+                state.manager.questions().notify(&updated);
+                (state.on_change)();
+                return Ok(QuestionAskResult {
+                    question: updated,
+                    timed_out: true,
+                });
+            }
+        },
+        None => match rx.await {
+            Ok(resolved) => Some(resolved),
+            Err(_) => state.manager.store().get_question(&q.id)?,
+        },
+    };
+
+    Ok(QuestionAskResult {
+        question: resolved.unwrap_or(q),
+        timed_out: false,
+    })
+}
+
+fn handle_question_list(state: &ServerState, p: QuestionListParams) -> Result<Vec<Question>> {
+    state
+        .manager
+        .store()
+        .list_questions(p.status, p.session_id.as_deref())
 }
