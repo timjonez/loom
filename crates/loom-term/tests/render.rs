@@ -82,6 +82,62 @@ fn shift_enter_is_distinct_from_enter() {
     assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1b\r\r");
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn every_key_reaches_the_program() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+    let cases: Vec<(egui::Modifiers, Vec<egui::Event>, &[u8])> = vec![
+        (egui::Modifiers::NONE, vec![key(egui::Key::Escape, egui::Modifiers::NONE)], b"\x1b"),
+        (egui::Modifiers::NONE, vec![key(egui::Key::F11, egui::Modifiers::NONE)], b"\x1b[23~"),
+        (egui::Modifiers::CTRL, vec![key(egui::Key::Space, egui::Modifiers::CTRL)], b"\x00"),
+        // The input layer delivers Ctrl+X as Cut, with no key event.
+        (egui::Modifiers::CTRL, vec![egui::Event::Cut], b"\x18"),
+        (
+            egui::Modifiers::ALT,
+            vec![key(egui::Key::X, egui::Modifiers::ALT), egui::Event::Text("x".into())],
+            b"\x1bx",
+        ),
+        (
+            egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            vec![
+                key(egui::Key::X, egui::Modifiers::ALT | egui::Modifiers::SHIFT),
+                egui::Event::Text("X".into()),
+            ],
+            b"\x1bX",
+        ),
+        (egui::Modifiers::ALT, vec![key(egui::Key::Enter, egui::Modifiers::ALT)], b"\x1b\r"),
+        (ctrl_alt, vec![key(egui::Key::A, ctrl_alt)], b"\x1b\x01"),
+        // Alt combinations with their own sequence keep it.
+        (egui::Modifiers::ALT, vec![key(egui::Key::ArrowLeft, egui::Modifiers::ALT)], b"\x1b[1;3D"),
+    ];
+    for (modifiers, events, expected) in cases {
+        io.writes.lock().unwrap().clear();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            modifiers,
+            events: events.clone(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let view = TerminalView::new(ui, &mut backend).set_focus(true);
+                ui.add(view);
+            });
+        });
+        assert_eq!(io.writes.lock().unwrap().as_slice(), expected, "{events:?}");
+    }
+}
+
 #[test]
 fn format_paste_bytes_respects_bracketed_paste() {
     assert_eq!(

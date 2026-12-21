@@ -538,10 +538,6 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
     };
 
     let has_sub_modal = app.has_sub_modal() || app.open_workstream_id.is_some();
-    if !has_sub_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.selected_ticket_id = None;
-        return;
-    }
 
     let workstream = app.workstream_for_ticket(&ticket.id).cloned();
     let details = app.ticket_details_cache.get(&ticket.id).cloned();

@@ -1,4 +1,5 @@
 use crate::app::{HISTORY_VISIBLE_LIMIT, HistoryRow, LoomApp};
+use crate::keys::LeaderAction;
 use crate::theme::Palette;
 use crate::widgets::secondary_button;
 use chrono::Utc;
@@ -23,6 +24,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
         .map(|h| (h.id.clone(), h.name.clone()))
         .collect();
     let now_ms = Utc::now().timestamp_millis();
+    let leader_hint = app.leader_hint(LeaderAction::Close);
 
     let mut close = false;
     let mut refresh = false;
@@ -30,18 +32,20 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
     let mut pick: Option<(String, HistorySession)> = None;
     let mut scroll_to_selected = false;
 
-    // Keyboard navigation works whether the search box or dialog has focus.
-    let (esc, up, down, enter) = ctx.input_mut(|i| {
-        (
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-        )
-    });
-    if esc {
-        close = true;
-    }
+    // Keys belong to whatever has focus: the search box drives the list.
+    let search_id = egui::Id::new("session_history_search_input");
+    let search_focused = ctx.memory(|m| m.has_focus(search_id));
+    let (up, down, enter) = if search_focused {
+        ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        })
+    } else {
+        (false, false, false)
+    };
     if !rows.is_empty() {
         let max_idx = rows.len() - 1;
         app.session_history.selected = app.session_history.selected.min(max_idx);
@@ -53,7 +57,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
             app.session_history.selected = app.session_history.selected.saturating_sub(1);
             scroll_to_selected = true;
         }
-        if enter && !close {
+        if enter {
             let row = &rows[app.session_history.selected];
             pick = Some((row.host_id.clone(), row.session.clone()));
         }
@@ -112,16 +116,16 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
                         .color(p.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let esc_btn = ui
+                    let close_btn = ui
                         .add(
-                            egui::Button::new(RichText::new("Esc").size(11.0).color(p.text_muted))
+                            egui::Button::new(RichText::new("Close").size(11.0).color(p.text_muted))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Close (Esc)");
-                    if esc_btn.clicked() {
+                        .on_hover_text(format!("Close ({})", leader_hint));
+                    if close_btn.clicked() {
                         close = true;
                     }
                 });
@@ -130,7 +134,6 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
             ui.add_space(10.0);
 
             // ── Search input ───────────────────────────────────────────
-            let search_id = egui::Id::new("session_history_search_input");
             let has_focus = ui.memory(|m| m.has_focus(search_id));
             let border_color = if has_focus { p.accent } else { p.border };
             let border_w = if has_focus { 1.4_f32 } else { 1.0_f32 };

@@ -1,4 +1,5 @@
 use crate::app::LoomApp;
+use crate::keys::LeaderAction;
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
     danger_button, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
@@ -322,11 +323,15 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, hint) = if app.session_fullscreen {
-                        ("Exit Fullscreen", "Back to the workstream view (F11)")
+                        ("Exit Fullscreen", "Back to the workstream view")
                     } else {
-                        ("Fullscreen", "Fill the window with this session (F11)")
+                        ("Fullscreen", "Fill the window with this session")
                     };
-                    if secondary_button(ui, label, p).on_hover_text(hint).clicked() {
+                    let keys = app.leader_hint(LeaderAction::ToggleFullscreen);
+                    if secondary_button(ui, label, p)
+                        .on_hover_text(format!("{hint} ({keys})"))
+                        .clicked()
+                    {
                         app.toggle_session_fullscreen();
                     }
                     let (label, hint) = if sess.muted {

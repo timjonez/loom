@@ -269,7 +269,8 @@ impl<'a> TerminalView<'a> {
                 },
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
-                | egui::Event::Copy => {
+                | egui::Event::Copy
+                | egui::Event::Cut => {
                     if has_focus {
                         input_actions.push(process_keyboard_event(
                             event,
@@ -527,6 +528,18 @@ fn process_keyboard_event(
                 InputAction::WriteToClipboard(content)
             }
         },
+        // The input layer turns Ctrl+X into Cut and drops the key, so send
+        // the ^X it would have been.
+        egui::Event::Cut => {
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            {
+                InputAction::BackendCall(BackendCommand::Write([0x18].to_vec()))
+            }
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            {
+                InputAction::Ignore
+            }
+        },
         egui::Event::Key {
             key,
             pressed,
@@ -543,30 +556,72 @@ fn process_keyboard_event(
     }
 }
 
+/// Alt sends ESC before the key, as xterm and most Linux terminals do. On
+/// macOS, Option types characters (ø, å) instead.
+fn alt_is_meta(modifiers: Modifiers) -> bool {
+    cfg!(not(any(target_os = "ios", target_os = "macos"))) && modifiers.alt
+}
+
 fn process_text_event(
     text: &str,
     modifiers: Modifiers,
     backend: &TerminalBackend,
     bindings_layout: &BindingsLayout,
 ) -> InputAction {
-    if let Some(key) = Key::from_name(text) {
-        if bindings_layout.get_action(
-            InputKind::KeyCode(key),
+    // The key event already sent this one.
+    if let Some(key) = Key::from_name(text)
+        && key_bytes(
+            bindings_layout,
+            key,
             modifiers,
             backend.last_content().terminal_mode,
-        ) == BindingAction::Ignore
-        {
-            InputAction::BackendCall(BackendCommand::Write(
-                text.as_bytes().to_vec(),
-            ))
-        } else {
-            InputAction::Ignore
-        }
-    } else {
-        InputAction::BackendCall(BackendCommand::Write(
-            text.as_bytes().to_vec(),
-        ))
+        )
+        .is_some()
+    {
+        return InputAction::Ignore;
     }
+    let mut bytes = Vec::with_capacity(text.len() + 1);
+    if alt_is_meta(modifiers) {
+        bytes.push(0x1b);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    InputAction::BackendCall(BackendCommand::Write(bytes))
+}
+
+/// What a key sends, if it has a binding. An Alt combination without its own
+/// binding sends ESC and then the key without Alt.
+fn key_bytes(
+    bindings_layout: &BindingsLayout,
+    key: Key,
+    modifiers: Modifiers,
+    terminal_mode: TermMode,
+) -> Option<Vec<u8>> {
+    let encode = |action: BindingAction| match action {
+        BindingAction::Char(c) => {
+            let mut buf = [0, 0, 0, 0];
+            Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
+        },
+        BindingAction::Esc(seq) => Some(seq.into_bytes()),
+        _ => None,
+    };
+    let lookup = |modifiers| {
+        bindings_layout.get_action(
+            InputKind::KeyCode(key),
+            modifiers,
+            terminal_mode,
+        )
+    };
+    encode(lookup(modifiers)).or_else(|| {
+        if !alt_is_meta(modifiers) {
+            return None;
+        }
+        let mut bytes = encode(lookup(Modifiers {
+            alt: false,
+            ..modifiers
+        }))?;
+        bytes.insert(0, 0x1b);
+        Some(bytes)
+    })
 }
 
 fn process_keyboard_key(
@@ -579,26 +634,14 @@ fn process_keyboard_key(
     if !pressed {
         return InputAction::Ignore;
     }
-
-    let terminal_mode = backend.last_content().terminal_mode;
-    let binding_action = bindings_layout.get_action(
-        InputKind::KeyCode(key),
+    match key_bytes(
+        bindings_layout,
+        key,
         modifiers,
-        terminal_mode,
-    );
-
-    match binding_action {
-        BindingAction::Char(c) => {
-            let mut buf = [0, 0, 0, 0];
-            let str = c.encode_utf8(&mut buf);
-            InputAction::BackendCall(BackendCommand::Write(
-                str.as_bytes().to_vec(),
-            ))
-        },
-        BindingAction::Esc(seq) => InputAction::BackendCall(
-            BackendCommand::Write(seq.as_bytes().to_vec()),
-        ),
-        _ => InputAction::Ignore,
+        backend.last_content().terminal_mode,
+    ) {
+        Some(bytes) => InputAction::BackendCall(BackendCommand::Write(bytes)),
+        None => InputAction::Ignore,
     }
 }
 

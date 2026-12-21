@@ -1,4 +1,5 @@
 use crate::app::{LoomApp, Tab};
+use crate::keys::LeaderAction;
 use crate::theme::{Palette, ThemeMode};
 use crate::views::history::paint_history_icon;
 use crate::widgets::primary_button;
@@ -37,8 +38,9 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             ui.add_space(5.0);
             ui.label(RichText::new("Loom").size(16.0).strong().color(p.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let keys = app.leader_hint(LeaderAction::NewWorkstream);
                 if primary_button(ui, "+ Workstream", p)
-                    .on_hover_text("New workstream of work (Ctrl+N)")
+                    .on_hover_text(format!("New workstream of work ({keys})"))
                     .clicked()
                 {
                     app.open_new_workstream(None);
@@ -261,6 +263,7 @@ fn nav_row(
 
 fn history_nav_row(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
     let active = app.session_history.open;
+    let keys = app.leader_hint(LeaderAction::SessionHistory);
     let resp = egui::Frame::NONE
         .fill(if active { p.elevated } else { p.card })
         .stroke(Stroke::new(
@@ -287,14 +290,16 @@ fn history_nav_row(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
                         .color(if active { p.text } else { p.text_secondary }),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Ctrl+H").size(10.5).color(p.text_muted));
+                    ui.label(RichText::new(&keys).size(10.5).color(p.text_muted));
                 });
             });
         })
         .response
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Search and reopen past Claude Code, OpenCode, and Antigravity sessions (Ctrl+H)");
+        .on_hover_text(format!(
+            "Search and reopen past Claude Code, OpenCode, and Antigravity sessions ({keys})"
+        ));
     if resp.clicked() {
         app.open_session_history();
     }
