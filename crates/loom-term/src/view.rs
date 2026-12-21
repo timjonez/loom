@@ -26,6 +26,7 @@ const EGUI_TERM_WIDGET_ID_PREFIX: &str = "egui_term::instance::";
 enum InputAction {
     BackendCall(BackendCommand),
     WriteToClipboard(String),
+    RequestPaste(Modifiers),
     Ignore,
 }
 
@@ -41,6 +42,12 @@ pub struct TerminalViewState {
     /// observed for the current key press, so we can detect when `egui-winit`
     /// swallowed a paste shortcut because the clipboard held no text (e.g. an image).
     paste_or_v_pressed: bool,
+    /// Tracks an in-flight `ViewportCommand::RequestPaste` triggered by a
+    /// terminal paste binding (`Ctrl+Shift+V` or `Shift+Insert`). Carries
+    /// `(frame_nr, triggering_modifiers)` so the next frame pastes any
+    /// resulting `Event::Paste` unconditionally or falls back to
+    /// `on_empty_paste` (image paste) if the clipboard held no text.
+    pending_paste: Option<(u64, Modifiers)>,
 }
 
 /// Formats pasted text for the terminal, wrapping it in bracketed-paste escape
@@ -189,12 +196,16 @@ impl<'a> TerminalView<'a> {
     ) -> Self {
         let has_focus = layout.has_focus();
         let pointer_inside = layout.contains_pointer();
+        if !has_focus {
+            state.pending_paste = None;
+        }
         // Keys need focus, but the wheel scrolls whatever terminal the
         // pointer is over, like any other scrollable area.
         if !has_focus && !pointer_inside {
             return self;
         }
         let mut empty_paste = self.empty_paste.take();
+        let current_frame = layout.ctx.cumulative_frame_nr();
 
         if let Some(pos) = layout.hover_pos() {
             let content = self.backend.last_content();
@@ -213,15 +224,29 @@ impl<'a> TerminalView<'a> {
             let mut input_actions = vec![];
 
             match event {
-                egui::Event::Paste(_) => {
+                egui::Event::Paste(text) => {
                     if has_focus {
                         state.paste_or_v_pressed = true;
-                        input_actions.push(process_keyboard_event(
-                            event,
+                        let requested = state.pending_paste.take().is_some();
+                        input_actions.push(process_paste_event(
+                            &text,
                             self.backend,
-                            &self.bindings_layout,
                             modifiers,
+                            requested,
                         ));
+                    }
+                },
+                egui::Event::PasteImage(_) => {
+                    if has_focus {
+                        state.paste_or_v_pressed = true;
+                        let paste_mods = state
+                            .pending_paste
+                            .take()
+                            .map(|(_, m)| m)
+                            .unwrap_or(modifiers);
+                        if let Some(out) = empty_paste.as_deref_mut() {
+                            *out = Some(paste_mods);
+                        }
                     }
                 },
                 egui::Event::Key {
@@ -350,8 +375,25 @@ impl<'a> TerminalView<'a> {
                     InputAction::WriteToClipboard(data) => {
                         layout.ctx.copy_text(data);
                     },
+                    InputAction::RequestPaste(paste_mods) => {
+                        state.pending_paste = Some((current_frame, paste_mods));
+                        layout
+                            .ctx
+                            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        layout.ctx.request_repaint();
+                    },
                     InputAction::Ignore => {},
                 }
+            }
+        }
+
+        if has_focus
+            && let Some((req_frame, paste_mods)) = state.pending_paste
+            && req_frame < current_frame
+        {
+            state.pending_paste = None;
+            if let Some(out) = empty_paste.as_deref_mut() {
+                *out = Some(paste_mods);
             }
         }
 
@@ -487,6 +529,34 @@ impl<'a> TerminalView<'a> {
     }
 }
 
+fn process_paste_event(
+    text: &str,
+    backend: &TerminalBackend,
+    modifiers: Modifiers,
+    requested: bool,
+) -> InputAction {
+    InputAction::BackendCall(
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        if requested || modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
+            BackendCommand::Write(format_paste_bytes(
+                text,
+                backend.last_content().terminal_mode,
+            ))
+        } else {
+            // Hotfix - Send ^V when there's not selection on view.
+            BackendCommand::Write([0x16].to_vec())
+        },
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            let _ = (modifiers, requested);
+            BackendCommand::Write(format_paste_bytes(
+                text,
+                backend.last_content().terminal_mode,
+            ))
+        },
+    )
+}
+
 fn process_keyboard_event(
     event: egui::Event,
     backend: &TerminalBackend,
@@ -497,25 +567,9 @@ fn process_keyboard_event(
         egui::Event::Text(text) => {
             process_text_event(&text, modifiers, backend, bindings_layout)
         },
-        egui::Event::Paste(text) => InputAction::BackendCall(
-            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-                BackendCommand::Write(format_paste_bytes(
-                    &text,
-                    backend.last_content().terminal_mode,
-                ))
-            } else {
-                // Hotfix - Send ^V when there's not selection on view.
-                BackendCommand::Write([0x16].to_vec())
-            },
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
-            {
-                BackendCommand::Write(format_paste_bytes(
-                    &text,
-                    backend.last_content().terminal_mode,
-                ))
-            },
-        ),
+        egui::Event::Paste(text) => {
+            process_paste_event(&text, backend, modifiers, false)
+        },
         egui::Event::Copy => {
             #[cfg(not(any(target_os = "ios", target_os = "macos")))]
             if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
@@ -637,14 +691,22 @@ fn process_keyboard_key(
     if !pressed {
         return InputAction::Ignore;
     }
-    match key_bytes(
-        bindings_layout,
-        key,
+    let terminal_mode = backend.last_content().terminal_mode;
+    match bindings_layout.get_action(
+        InputKind::KeyCode(key),
         modifiers,
-        backend.last_content().terminal_mode,
+        terminal_mode,
     ) {
-        Some(bytes) => InputAction::BackendCall(BackendCommand::Write(bytes)),
-        None => InputAction::Ignore,
+        BindingAction::Copy => {
+            InputAction::WriteToClipboard(backend.selectable_content())
+        },
+        BindingAction::Paste => InputAction::RequestPaste(modifiers),
+        _ => match key_bytes(bindings_layout, key, modifiers, terminal_mode) {
+            Some(bytes) => {
+                InputAction::BackendCall(BackendCommand::Write(bytes))
+            },
+            None => InputAction::Ignore,
+        },
     }
 }
 

@@ -335,8 +335,10 @@ fn platform_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
 fn platform_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
     generate_bindings!(
         KeyboardBinding;
-        C, Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Copy;
-        V, Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Paste;
+        C,      Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Copy;
+        V,      Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Paste;
+        Insert, Modifiers::COMMAND;                    BindingAction::Copy;
+        Insert, Modifiers::SHIFT;                      BindingAction::Paste;
     )
 }
 
