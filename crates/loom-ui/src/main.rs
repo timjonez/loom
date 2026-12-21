@@ -27,7 +27,8 @@ fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
-        .with_title("Loom");
+        .with_title("Loom")
+        .with_app_id("Loom");
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }

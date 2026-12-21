@@ -245,12 +245,12 @@ pub(crate) fn render_session_card(
         card_resp.context_menu(|ui| {
             if ui.button("Rename…").clicked() {
                 action = Some(SessionListAction::Rename(sess.id.clone()));
-                ui.close_menu();
+                ui.close();
             }
             let mute = if sess.muted { "Unmute Notifications" } else { "Mute Notifications" };
             if ui.button(mute).clicked() {
                 action = Some(SessionListAction::ToggleMute(sess.id.clone()));
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             let (label, act) = if is_archived {
@@ -260,7 +260,7 @@ pub(crate) fn render_session_card(
             };
             if ui.button(label).clicked() {
                 action = Some(act);
-                ui.close_menu();
+                ui.close();
             }
         });
     });

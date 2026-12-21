@@ -78,20 +78,20 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 resp.context_menu(|ui| {
                                     if ui.button("Open").clicked() {
                                         open = Some(workstream.id.clone());
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if workstream.status == WorkstreamStatus::Active {
                                         if ui.button("+ Add Session").clicked() {
                                             add_session = Some(workstream.id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui.button("Edit…").clicked() {
                                             edit = Some(workstream.id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui.button("Link to Workstream…").clicked() {
                                             link = Some(workstream.id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         let mute_label = if workstream.muted {
                                             "Unmute Notifications"
@@ -100,20 +100,20 @@ pub fn render_board(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                         };
                                         if ui.button(mute_label).clicked() {
                                             toggle_mute = Some(workstream.id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if ui.button("Archive…").clicked() {
                                             archive = Some(workstream.id.clone());
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     } else if ui.button("Unarchive").clicked() {
                                         unarchive = Some(workstream.id.clone());
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui.button("Delete…").clicked() {
                                         delete = Some(workstream.id.clone());
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 });
                             }
@@ -393,7 +393,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
     }
 
     let has_sub_modal = app.has_sub_modal();
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let margin_x = (screen.width() * 0.055).clamp(20.0, 64.0);
     let margin_y = (screen.height() * 0.055).clamp(20.0, 48.0);
     let modal_w = (screen.width() - margin_x * 2.0).clamp(320.0, 1200.0);
@@ -494,7 +494,7 @@ fn render_workstream_detail(
         })
         .collect();
 
-    egui::TopBottomPanel::top("workstream_header")
+    egui::Panel::top("workstream_header")
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
@@ -507,7 +507,7 @@ fn render_workstream_detail(
                 })
                 .inner_margin(Margin::symmetric(18, 12)),
         )
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             egui::Sides::new().show(
                 ui,
                 |ui| {
@@ -633,8 +633,8 @@ fn render_workstream_detail(
 
     let mut session_action = None;
     let rail_width = (ui.available_width() * 0.28).clamp(220.0, 280.0);
-    egui::SidePanel::left("workstream_sessions_rail")
-        .exact_width(rail_width)
+    egui::Panel::left("workstream_sessions_rail")
+        .exact_size(rail_width)
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
@@ -647,7 +647,7 @@ fn render_workstream_detail(
                 })
                 .inner_margin(Margin::same(12)),
         )
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Sessions").size(13.5).strong().color(p.text));
                 ui.label(

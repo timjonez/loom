@@ -140,7 +140,7 @@ pub fn search_bar(
                 let resp = ui.add(
                     egui::TextEdit::singleline(value)
                         .id(id)
-                        .frame(false)
+                        .frame(egui::Frame::NONE)
                         .font(egui::FontId::proportional(13.0))
                         .text_color(p.text)
                         .hint_text(
@@ -346,7 +346,7 @@ pub fn searchable_filter_dropdown(
             if show_search {
                 if picked {
                     ui.data_mut(|d| d.remove::<String>(query_id));
-                    ui.memory_mut(|m| m.close_popup());
+                    egui::Popup::close_all(ui.ctx());
                 } else {
                     ui.data_mut(|d| d.insert_temp(query_id, query));
                 }

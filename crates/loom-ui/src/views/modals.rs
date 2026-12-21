@@ -30,7 +30,7 @@ pub fn render_modals(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
 }
 
 fn modal_width(ctx: &egui::Context, preferred: f32) -> f32 {
-    let max_viewport = (ctx.screen_rect().width() - 48.0).max(240.0);
+    let max_viewport = (ctx.content_rect().width() - 48.0).max(240.0);
     preferred.min(max_viewport)
 }
 

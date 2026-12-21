@@ -29,4 +29,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 vte = "0.15"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
-eframe = "0.31"
+eframe = "0.38"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }

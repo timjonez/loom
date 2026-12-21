@@ -354,20 +354,20 @@ fn apply_actions(app: &mut LoomApp, a: Actions) {
 fn workstream_menu(ui: &mut egui::Ui, workstream: &Workstream, a: &mut Actions) {
     if ui.button("Open Workstream").clicked() {
         a.open_workstream = Some((workstream.id.clone(), None));
-        ui.close_menu();
+        ui.close();
     }
     if ui.button("+ Add Session").clicked() {
         a.add_session = Some(workstream.id.clone());
-        ui.close_menu();
+        ui.close();
     }
     if ui.button("Link to Workstream…").clicked() {
         a.link = Some((workstream.id.clone(), None));
-        ui.close_menu();
+        ui.close();
     }
     ui.separator();
     if ui.button("Archive…").clicked() {
         a.archive = Some(workstream.id.clone());
-        ui.close_menu();
+        ui.close();
     }
 }
 
@@ -378,22 +378,22 @@ fn is_running(s: &Session) -> bool {
 fn session_menu(ui: &mut egui::Ui, sess: &Session, a: &mut Actions) {
     if ui.button("Open in Workstream").clicked() {
         a.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
-        ui.close_menu();
+        ui.close();
     }
     if is_running(sess) {
         if ui.button("Stop Session").clicked() {
             a.stop = Some(sess.id.clone());
-            ui.close_menu();
+            ui.close();
         }
     } else {
         if ui.button("Launch Session").clicked() {
             a.launch = Some(sess.id.clone());
-            ui.close_menu();
+            ui.close();
         }
         ui.separator();
         if ui.button("Delete Session…").clicked() {
             a.delete = Some(sess.id.clone());
-            ui.close_menu();
+            ui.close();
         }
     }
 }

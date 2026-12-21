@@ -289,6 +289,7 @@ impl<'a> TerminalView<'a> {
                     unit,
                     delta,
                     modifiers,
+                    ..
                 } => input_actions.push(process_mouse_wheel(
                     state,
                     self.font.font_type().size,
@@ -466,17 +467,19 @@ impl<'a> TerminalView<'a> {
                     std::mem::swap(&mut fg, &mut bg);
                 }
 
-                shapes.push(Shape::text(
-                    &painter.fonts(|c| c.clone()),
-                    Pos2 {
-                        x: x + (cell_width / 2.0),
-                        y,
-                    },
-                    Align2::CENTER_TOP,
-                    indexed.c,
-                    self.font.font_type(),
-                    fg,
-                ));
+                painter.fonts_mut(|fonts| {
+                    shapes.push(Shape::text(
+                        fonts,
+                        Pos2 {
+                            x: x + (cell_width / 2.0),
+                            y,
+                        },
+                        Align2::CENTER_TOP,
+                        indexed.c,
+                        self.font.font_type(),
+                        fg,
+                    ));
+                });
             }
         }
 
