@@ -103,14 +103,19 @@ fn ring_offset(n: usize, link_dirs: &[f32]) -> f32 {
 }
 
 /// Orders workstreams so that linked workstreams are adjacent: connected components in
-/// input order, breadth-first within each component.
+/// creation order (`created_at ASC, id ASC`), breadth-first within each component.
+/// Sorting by creation order keeps existing workstreams in stable grid slots when
+/// new workstreams are added or existing ones are updated.
 fn order_workstreams<'a>(workstreams: &'a [Workstream], links: &[WorkstreamLink]) -> Vec<&'a Workstream> {
-    let index: HashMap<&str, usize> = workstreams
+    let mut sorted: Vec<&'a Workstream> = workstreams.iter().collect();
+    sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+
+    let index: HashMap<&str, usize> = sorted
         .iter()
         .enumerate()
         .map(|(i, u)| (u.id.as_str(), i))
         .collect();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); workstreams.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); sorted.len()];
     for l in links {
         if let (Some(&a), Some(&b)) = (
             index.get(l.from_workstream_id.as_str()),
@@ -125,14 +130,14 @@ fn order_workstreams<'a>(workstreams: &'a [Workstream], links: &[WorkstreamLink]
     }
 
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(workstreams.len());
-    for start in 0..workstreams.len() {
+    let mut out = Vec::with_capacity(sorted.len());
+    for start in 0..sorted.len() {
         if !seen.insert(start) {
             continue;
         }
         let mut q = VecDeque::from([start]);
         while let Some(u) = q.pop_front() {
-            out.push(&workstreams[u]);
+            out.push(sorted[u]);
             for &v in &adj[u] {
                 if seen.insert(v) {
                     q.push_back(v);
@@ -141,6 +146,11 @@ fn order_workstreams<'a>(workstreams: &'a [Workstream], links: &[WorkstreamLink]
         }
     }
     out
+}
+
+fn boxes_collide(a: [f32; 2], aw: f32, ah: f32, b: [f32; 2], bw: f32, bh: f32) -> bool {
+    (a[0] - b[0]).abs() < (aw + bw) * 0.5 + CLEARANCE
+        && (a[1] - b[1]).abs() < (ah + bh) * 0.5 + CLEARANCE
 }
 
 pub fn layout(
@@ -178,68 +188,154 @@ pub fn layout_with_positions(
     let ordered = order_workstreams(workstreams, links);
     let cols = (ordered.len() as f32).sqrt().ceil().max(1.0) as usize;
     let rows = ordered.len().div_ceil(cols);
+    let grid_center = |slot: usize| -> [f32; 2] {
+        let (row, col) = (slot / cols, slot % cols);
+        [
+            col as f32 * cell + cell * 0.5,
+            row as f32 * cell + cell * 0.5,
+        ]
+    };
+
+    let mut default_centers: HashMap<&str, [f32; 2]> = HashMap::with_capacity(ordered.len());
+    for (i, workstream) in ordered.iter().enumerate() {
+        default_centers.insert(workstream.id.as_str(), grid_center(i));
+    }
+
+    // Compute each workstream's satellite offsets relative to its hub center first,
+    // using default grid centers for ring rotation so dragging a linked hub moves
+    // its satellite cluster rigidly instead of spinning it mid-drag.
+    let sat_offsets: HashMap<&str, Vec<(&Session, [f32; 2])>> = ordered
+        .iter()
+        .map(|workstream| {
+            let default_center = default_centers[workstream.id.as_str()];
+            let link_dirs: Vec<f32> = links
+                .iter()
+                .filter_map(|l| {
+                    let other = if l.from_workstream_id == workstream.id {
+                        &l.to_workstream_id
+                    } else if l.to_workstream_id == workstream.id {
+                        &l.from_workstream_id
+                    } else {
+                        return None;
+                    };
+                    let o = default_centers.get(other.as_str())?;
+                    Some((o[1] - default_center[1]).atan2(o[0] - default_center[0]))
+                })
+                .collect();
+
+            let sats = by_workstream
+                .get(workstream.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let n = sats.len();
+            let r = ring_radius(n);
+            let offset = ring_offset(n, &link_dirs);
+            let offsets = sats
+                .iter()
+                .enumerate()
+                .map(|(k, &s)| {
+                    let off = positions
+                        .satellites
+                        .get(&s.id)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let angle = offset + TAU * k as f32 / n as f32;
+                            [r * angle.cos(), r * angle.sin()]
+                        });
+                    (s, off)
+                })
+                .collect();
+            (workstream.id.as_str(), offsets)
+        })
+        .collect();
+
+    // Place pinned hubs first, then keep unpositioned hubs in their natural grid
+    // slots whenever clear, and move any blocked unpositioned hubs to the first
+    // free grid slot so they never overlap a custom-positioned hub or its sessions.
+    let mut placed_boxes: Vec<([f32; 2], f32, f32)> = Vec::new();
+    let cluster_collides = |center: [f32; 2],
+                            sats: &[(&Session, [f32; 2])],
+                            placed: &[([f32; 2], f32, f32)]|
+     -> bool {
+        placed.iter().any(|&(pc, pw, ph)| {
+            if boxes_collide(center, HUB_W, HUB_H, pc, pw, ph) {
+                return true;
+            }
+            sats.iter().any(|&(_, off)| {
+                boxes_collide(
+                    [center[0] + off[0], center[1] + off[1]],
+                    SAT_W,
+                    SAT_H,
+                    pc,
+                    pw,
+                    ph,
+                )
+            })
+        })
+    };
+    let record_cluster = |center: [f32; 2],
+                          sats: &[(&Session, [f32; 2])],
+                          placed: &mut Vec<([f32; 2], f32, f32)>| {
+        placed.push((center, HUB_W, HUB_H));
+        for &(_, off) in sats {
+            placed.push(([center[0] + off[0], center[1] + off[1]], SAT_W, SAT_H));
+        }
+    };
+
+    let mut centers: HashMap<&str, [f32; 2]> = HashMap::with_capacity(ordered.len());
+    for workstream in &ordered {
+        if let Some(&center) = positions.hubs.get(&workstream.id) {
+            centers.insert(workstream.id.as_str(), center);
+            record_cluster(center, &sat_offsets[workstream.id.as_str()], &mut placed_boxes);
+        }
+    }
+
+    let mut deferred: Vec<(usize, &Workstream)> = Vec::new();
+    for (i, workstream) in ordered.iter().enumerate() {
+        if centers.contains_key(workstream.id.as_str()) {
+            continue;
+        }
+        let default_center = default_centers[workstream.id.as_str()];
+        let sats = &sat_offsets[workstream.id.as_str()];
+        if cluster_collides(default_center, sats, &placed_boxes) {
+            deferred.push((i, workstream));
+        } else {
+            centers.insert(workstream.id.as_str(), default_center);
+            record_cluster(default_center, sats, &mut placed_boxes);
+        }
+    }
+
+    let mut max_slot = ordered.len().saturating_sub(1);
+    for (natural_slot, workstream) in deferred {
+        let sats = &sat_offsets[workstream.id.as_str()];
+        let mut slot = 0usize;
+        let center = loop {
+            if slot != natural_slot {
+                let cand = grid_center(slot);
+                if !cluster_collides(cand, sats, &placed_boxes) {
+                    max_slot = max_slot.max(slot);
+                    break cand;
+                }
+            }
+            slot += 1;
+        };
+        centers.insert(workstream.id.as_str(), center);
+        record_cluster(center, sats, &mut placed_boxes);
+    }
 
     let mut hubs = Vec::with_capacity(ordered.len());
     let mut satellites = Vec::new();
-    let mut default_centers: HashMap<&str, [f32; 2]> = HashMap::new();
-    let mut centers: HashMap<&str, [f32; 2]> = HashMap::new();
-
-    for (i, workstream) in ordered.iter().enumerate() {
-        let (row, col) = (i / cols, i % cols);
-        let default_center = [
-            col as f32 * cell + cell * 0.5,
-            row as f32 * cell + cell * 0.5,
-        ];
-        default_centers.insert(workstream.id.as_str(), default_center);
-        let center = positions
-            .hubs
-            .get(&workstream.id)
-            .copied()
-            .unwrap_or(default_center);
-        centers.insert(workstream.id.as_str(), center);
+    for workstream in &ordered {
+        let center = centers[workstream.id.as_str()];
         hubs.push(HubNode {
             workstream_id: workstream.id.clone(),
             center,
         });
-    }
-
-    for workstream in &ordered {
-        let default_center = default_centers[workstream.id.as_str()];
-        let center = centers[workstream.id.as_str()];
-        // Use default grid centers for ring rotation so dragging a linked hub
-        // moves its satellite cluster rigidly instead of spinning it mid-drag.
-        let link_dirs: Vec<f32> = links
-            .iter()
-            .filter_map(|l| {
-                let other = if l.from_workstream_id == workstream.id {
-                    &l.to_workstream_id
-                } else if l.to_workstream_id == workstream.id {
-                    &l.from_workstream_id
-                } else {
-                    return None;
-                };
-                let o = default_centers.get(other.as_str())?;
-                Some((o[1] - default_center[1]).atan2(o[0] - default_center[0]))
-            })
-            .collect();
-
-        let sats = by_workstream.get(workstream.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-        let n = sats.len();
-        let r = ring_radius(n);
-        let offset = ring_offset(n, &link_dirs);
-        for (k, s) in sats.iter().enumerate() {
-            let sat_center = positions
-                .satellites
-                .get(&s.id)
-                .map(|off| [center[0] + off[0], center[1] + off[1]])
-                .unwrap_or_else(|| {
-                    let angle = offset + TAU * k as f32 / n as f32;
-                    [center[0] + r * angle.cos(), center[1] + r * angle.sin()]
-                });
+        for &(s, off) in &sat_offsets[workstream.id.as_str()] {
             satellites.push(SatelliteNode {
                 session_id: s.id.clone(),
                 workstream_id: workstream.id.clone(),
-                center: sat_center,
+                center: [center[0] + off[0], center[1] + off[1]],
             });
         }
     }
@@ -259,12 +355,14 @@ pub fn layout_with_positions(
         })
         .collect();
 
+    let final_rows = (max_slot / cols + 1).max(rows);
+
     GraphLayout {
         hubs,
         satellites,
         links,
         width: cols as f32 * cell,
-        height: rows as f32 * cell,
+        height: final_rows as f32 * cell,
     }
 }
 
@@ -273,7 +371,7 @@ mod tests {
     use super::*;
     use crate::models::{SessionStatus, WorkstreamStatus};
 
-    fn workstream(id: &str) -> Workstream {
+    fn workstream_at(id: &str, created_at: i64) -> Workstream {
         Workstream {
             id: id.into(),
             title: id.into(),
@@ -282,9 +380,14 @@ mod tests {
             default_cwd: "/tmp".into(),
             status: WorkstreamStatus::Active,
             muted: false,
-            created_at: 0,
-            updated_at: 0,
+            details: String::new(),
+            created_at,
+            updated_at: created_at,
         }
+    }
+
+    fn workstream(id: &str) -> Workstream {
+        workstream_at(id, 0)
     }
 
     fn session(id: &str, workstream_id: &str, created_at: i64) -> Session {
@@ -382,7 +485,11 @@ mod tests {
     #[test]
     fn diagonal_links_avoid_satellites() {
         // Three workstreams in a 2x2 grid: "a" links to both others, one of them diagonally.
-        let workstreams = vec![workstream("x"), workstream("a"), workstream("b")];
+        let workstreams = vec![
+            workstream_at("x", 0),
+            workstream_at("a", 1),
+            workstream_at("b", 2),
+        ];
         let links = vec![
             WorkstreamLink {
                 from_workstream_id: "x".into(),
@@ -482,5 +589,102 @@ mod tests {
         let g = layout_with_positions(&workstreams, &sessions, &[], &pos);
         assert_eq!(g.hubs[0].center, [400.0, 300.0]);
         assert_eq!(g.satellites[0].center, [520.0, 240.0]);
+    }
+
+    #[test]
+    fn newest_first_input_keeps_existing_workstream_in_slot_zero() {
+        // Store returns workstreams ordered by updated_at DESC, so a newly created
+        // workstream arrives before older ones. Layout should keep creation order.
+        let loom = workstream_at("loom", 100);
+        let trinity = workstream_at("trinity", 200);
+        let g = layout(&[trinity, loom], &[], &[]);
+        let order: Vec<_> = g.hubs.iter().map(|h| h.workstream_id.as_str()).collect();
+        assert_eq!(order, ["loom", "trinity"]);
+        assert!(g.hubs[0].center[0] < g.hubs[1].center[0]);
+    }
+
+    #[test]
+    fn unpositioned_hub_avoids_custom_positioned_hub_in_its_natural_slot() {
+        // Even when an unpositioned hub's natural slot (0, 0) is occupied by a
+        // custom-positioned hub (e.g. dragged slightly from slot 0), it is placed
+        // in a free slot instead of overlapping.
+        let trinity = workstream_at("trinity", 100);
+        let loom = workstream_at("loom", 200);
+        let sessions = vec![session("s9", "loom", 1)];
+        let base = layout(&[trinity.clone(), loom.clone()], &sessions, &[]);
+        let slot0 = base.hubs[0].center;
+
+        let mut pos = GraphPositions::default();
+        // Pin "loom" slightly offset from slot 0, directly over trinity's natural slot.
+        pos.hubs.insert("loom".into(), [slot0[0] + 40.0, slot0[1] - 30.0]);
+
+        let g = layout_with_positions(&[loom, trinity], &sessions, &[], &pos);
+        let t_hub = g.hubs.iter().find(|h| h.workstream_id == "trinity").unwrap();
+        let l_hub = g.hubs.iter().find(|h| h.workstream_id == "loom").unwrap();
+        assert_eq!(l_hub.center, [slot0[0] + 40.0, slot0[1] - 30.0]);
+        assert!(
+            !overlaps(t_hub.center, l_hub.center, HUB_W, HUB_H),
+            "trinity {:?} overlaps pinned loom {:?}",
+            t_hub.center,
+            l_hub.center
+        );
+        for s in &g.satellites {
+            assert!(
+                !overlaps(t_hub.center, s.center, (HUB_W + SAT_W) * 0.5, (HUB_H + SAT_H) * 0.5),
+                "trinity {:?} overlaps satellite {:?}",
+                t_hub.center,
+                s.center
+            );
+        }
+    }
+
+    #[test]
+    fn unpositioned_hub_avoids_custom_positioned_hub_satellite() {
+        // Pin "loom" so its hub doesn't touch slot 0, but its satellite lands on slot 0.
+        let trinity = workstream_at("trinity", 100);
+        let loom = workstream_at("loom", 200);
+        let sessions = vec![session("s9", "loom", 1)];
+        let base = layout(&[trinity.clone(), loom.clone()], &sessions, &[]);
+        let slot0 = base.hubs[0].center;
+        let l_base = base.hubs.iter().find(|h| h.workstream_id == "loom").unwrap().center;
+        let s_base = base.satellites[0].center;
+        let sat_off = [s_base[0] - l_base[0], s_base[1] - l_base[1]];
+
+        let mut pos = GraphPositions::default();
+        pos.hubs.insert("loom".into(), [slot0[0] - sat_off[0], slot0[1] - sat_off[1]]);
+
+        let g = layout_with_positions(&[trinity, loom], &sessions, &[], &pos);
+        let t_hub = g.hubs.iter().find(|h| h.workstream_id == "trinity").unwrap();
+        let sat = &g.satellites[0];
+        assert!(
+            !overlaps(t_hub.center, sat.center, (HUB_W + SAT_W) * 0.5, (HUB_H + SAT_H) * 0.5),
+            "trinity {:?} overlaps loom's satellite {:?}",
+            t_hub.center,
+            sat.center
+        );
+    }
+
+    #[test]
+    fn blocked_slot_does_not_displace_other_unpositioned_hubs() {
+        // "c" is pinned on "a"'s slot (0). "b" should keep its natural slot (1)
+        // while "a" moves to the next free slot (2).
+        let workstreams = vec![
+            workstream_at("a", 1),
+            workstream_at("b", 2),
+            workstream_at("c", 3),
+        ];
+        let base = layout(&workstreams, &[], &[]);
+        let slot0 = base.hubs[0].center;
+        let slot1 = base.hubs[1].center;
+        let slot2 = base.hubs[2].center;
+
+        let mut pos = GraphPositions::default();
+        pos.hubs.insert("c".into(), slot0);
+
+        let g = layout_with_positions(&workstreams, &[], &[], &pos);
+        let pos_of = |id: &str| g.hubs.iter().find(|h| h.workstream_id == id).unwrap().center;
+        assert_eq!(pos_of("c"), slot0);
+        assert_eq!(pos_of("b"), slot1);
+        assert_eq!(pos_of("a"), slot2);
     }
 }

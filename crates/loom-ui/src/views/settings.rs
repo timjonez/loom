@@ -12,6 +12,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let hosts = app.hosts.clone();
     let rex_map = app.rex_status.lock().expect("rex map").clone();
     let mut check_rex = false;
+    let mut open_add_host = false;
     let mut install_target: Option<Host> = None;
     let mut confirm_remove_host: Option<String> = None;
 
@@ -76,6 +77,9 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if primary_button(ui, "+ Add SSH Host", p).clicked() {
+                                            open_add_host = true;
+                                        }
                                         if secondary_button(ui, "Check Rex", p).clicked() {
                                             check_rex = true;
                                         }
@@ -85,7 +89,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                             ui.add_space(12.0);
 
-                            for h in &hosts {
+                            for (idx, h) in hosts.iter().enumerate() {
                                 let pending_remove =
                                     app.pending_remove_host_id.as_deref() == Some(h.id.as_str());
                                 let uri = h.ssh_uri.as_deref().unwrap_or("local");
@@ -176,79 +180,9 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                             );
                                         });
                                     });
-                                ui.add_space(6.0);
-                            }
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-
-                            ui.label(
-                                RichText::new("Add SSH Host")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            ui.add_space(6.0);
-
-                            egui::Grid::new("add_ssh_host_grid")
-                                .num_columns(2)
-                                .spacing([14.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("Name / Alias")
-                                            .size(12.5)
-                                            .color(p.text_secondary),
-                                    );
-                                    text_input(
-                                        ui,
-                                        &mut app.new_host_name,
-                                        "e.g. devbox",
-                                        340.0,
-                                        false,
-                                        p,
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(
-                                        RichText::new("SSH Target")
-                                            .size(12.5)
-                                            .color(p.text_secondary),
-                                    );
-                                    text_input(
-                                        ui,
-                                        &mut app.new_host_uri,
-                                        "user@host or ssh://user@host",
-                                        340.0,
-                                        false,
-                                        p,
-                                    );
-                                    ui.end_row();
-
-                                    ui.label(
-                                        RichText::new("Repo Root (optional)")
-                                            .size(12.5)
-                                            .color(p.text_secondary),
-                                    );
-                                    text_input(
-                                        ui,
-                                        &mut app.new_host_repo_root,
-                                        "/home/tim/Projects",
-                                        340.0,
-                                        false,
-                                        p,
-                                    );
-                                    ui.end_row();
-                                });
-
-                            if let Some(err) = &app.ssh_host_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).size(12.0).color(p.failed));
-                            }
-
-                            ui.add_space(10.0);
-                            if primary_button(ui, "+ Add SSH Host", p).clicked() {
-                                app.add_ssh_host();
+                                if idx + 1 < hosts.len() {
+                                    ui.add_space(6.0);
+                                }
                             }
                         });
 
@@ -388,6 +322,9 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             });
     });
 
+    if open_add_host {
+        app.open_add_host();
+    }
     if check_rex {
         app.check_rex_hosts();
     }

@@ -30,10 +30,10 @@ COMMANDS:
 
   workstream list [--all]                     List workstreams (active by default)
   workstream get <workstream-id>              Show workstream details and its sessions
-  workstream create <title> [--cwd <dir>] [--host <id>]
+  workstream create <title> [--cwd <dir>] [--host <id>] [--details <text>]
                                               Create a new workstream
-  workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>]
-                                              Rename or change default host/directory
+  workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>] [--details <text>]
+                                              Rename or change default host/directory/details
   workstream ticket <workstream-id> <ticket-id-or-key> | --detach
                                               Attach a synced ticket (e.g. ENG-12) or detach it
   workstream link <workstream-id> <other-id> [--blocks | --blocked-by | --related]
@@ -213,6 +213,12 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                 let u = &detail.workstream;
                 println!("{}  \"{}\"", u.id, u.title);
                 println!("  status: {}  host: {}  cwd: {}", u.status.as_str(), u.default_host_id, u.default_cwd);
+                if !u.details.is_empty() {
+                    println!("  details:");
+                    for line in u.details.lines() {
+                        println!("    {line}");
+                    }
+                }
                 if detail.sessions.is_empty() {
                     println!("  sessions: (none)");
                 } else {
@@ -228,6 +234,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
             let mut title: Option<String> = None;
             let mut cwd: Option<String> = None;
             let mut host_id: Option<String> = None;
+            let mut details: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -236,6 +243,9 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     }
                     "--host" => {
                         host_id = Some(next_arg(rest, &mut i, "--host")?);
+                    }
+                    "--details" | "-d" => {
+                        details = Some(next_arg(rest, &mut i, "--details")?);
                     }
                     flag if flag.starts_with('-') => {
                         bail!("unknown flag for `workstream create`: {flag}");
@@ -250,7 +260,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                 }
                 i += 1;
             }
-            let title = title.context("usage: loom workstream create <title> [--cwd <dir>] [--host <id>]")?;
+            let title = title.context("usage: loom workstream create <title> [--cwd <dir>] [--host <id>] [--details <text>]")?;
             let cwd = match cwd {
                 Some(c) => c,
                 None => std::env::current_dir()
@@ -264,6 +274,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     title,
                     host_id,
                     cwd,
+                    details,
                 },
             )?;
             if opts.json {
@@ -276,7 +287,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
         "update" | "edit" => {
             let workstream_id = rest
                 .first()
-                .context("usage: loom workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>]")?
+                .context("usage: loom workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>] [--details <text>]")?
                 .clone();
             let mut params = WorkstreamUpdateParams {
                 workstream_id,
@@ -288,12 +299,13 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     "--title" | "-t" => params.title = Some(next_arg(rest, &mut i, "--title")?),
                     "--cwd" => params.cwd = Some(next_arg(rest, &mut i, "--cwd")?),
                     "--host" => params.host_id = Some(next_arg(rest, &mut i, "--host")?),
+                    "--details" | "-d" => params.details = Some(next_arg(rest, &mut i, "--details")?),
                     other => bail!("unknown argument for `workstream update`: {other}"),
                 }
                 i += 1;
             }
-            if params.title.is_none() && params.cwd.is_none() && params.host_id.is_none() {
-                bail!("nothing to change: pass --title, --cwd or --host");
+            if params.title.is_none() && params.cwd.is_none() && params.host_id.is_none() && params.details.is_none() {
+                bail!("nothing to change: pass --title, --cwd, --host or --details");
             }
             let w: WorkstreamView = client.call("workstream.update", &params)?;
             print_workstream_line(opts, &w)

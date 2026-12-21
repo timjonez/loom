@@ -259,6 +259,7 @@ pub struct NewWorkstreamForm {
     pub title: String,
     pub host_id: String,
     pub cwd: String,
+    pub details: String,
 }
 
 #[derive(Default)]
@@ -268,6 +269,7 @@ pub struct EditWorkstreamForm {
     pub title: String,
     pub host_id: String,
     pub cwd: String,
+    pub details: String,
     pub muted: bool,
 }
 
@@ -346,6 +348,16 @@ pub struct ArchiveForm {
     pub force: bool,
 }
 
+#[derive(Default)]
+pub struct AddHostForm {
+    pub open: bool,
+    pub focus_name: bool,
+    pub name: String,
+    pub uri: String,
+    pub repo_root: String,
+    pub error: Option<String>,
+}
+
 pub struct LoomApp {
     pub tab: Tab,
     pub store: SqliteStore,
@@ -387,10 +399,7 @@ pub struct LoomApp {
     pub link_form: LinkWorkstreamForm,
     pub attach_form: AttachTicketForm,
     pub archive_form: ArchiveForm,
-    pub new_host_name: String,
-    pub new_host_uri: String,
-    pub new_host_repo_root: String,
-    pub ssh_host_error: Option<String>,
+    pub add_host: AddHostForm,
     pub pending_remove_host_id: Option<String>,
     /// Id of the tracker plugin selected in Settings; `None` disables syncing.
     pub active_tracker: Option<String>,
@@ -550,10 +559,7 @@ impl LoomApp {
             link_form: LinkWorkstreamForm::default(),
             attach_form: AttachTicketForm::default(),
             archive_form: ArchiveForm::default(),
-            new_host_name: String::new(),
-            new_host_uri: String::new(),
-            new_host_repo_root: String::new(),
-            ssh_host_error: None,
+            add_host: AddHostForm::default(),
             pending_remove_host_id: None,
             active_tracker: tracker_cfg
                 .resolved_provider(trackers::registry())
@@ -1253,6 +1259,7 @@ impl LoomApp {
             || self.link_form.open
             || self.attach_form.open
             || self.archive_form.workstream_id.is_some()
+            || self.add_host.open
             || self.pending_delete_session_id.is_some()
             || self.pending_archive_session_id.is_some()
     }
@@ -1477,6 +1484,7 @@ impl LoomApp {
                     default_cwd: ws_cwd,
                     status: WorkstreamStatus::Active,
                     muted: false,
+                    details: String::new(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -1575,6 +1583,7 @@ impl LoomApp {
             ticket_id,
             cwd: self.default_cwd_for_host(&host_id).unwrap_or_default(),
             host_id,
+            details: String::new(),
         };
     }
 
@@ -1610,6 +1619,7 @@ impl LoomApp {
             default_cwd: cwd,
             status: WorkstreamStatus::Active,
             muted: false,
+            details: form.details.trim().to_string(),
             created_at: now,
             updated_at: now,
         };
@@ -1657,6 +1667,7 @@ impl LoomApp {
             title: w.title,
             host_id: w.default_host_id,
             cwd: w.default_cwd,
+            details: w.details,
             muted: w.muted,
         };
     }
@@ -1689,6 +1700,7 @@ impl LoomApp {
         w.title = title;
         w.default_host_id = form.host_id.clone();
         w.default_cwd = cwd;
+        w.details = form.details.trim().to_string();
         w.updated_at = Utc::now().timestamp();
         let muted = form.muted;
         let saved = self
@@ -2368,15 +2380,23 @@ impl LoomApp {
         }
     }
 
+    pub fn open_add_host(&mut self) {
+        self.add_host = AddHostForm {
+            open: true,
+            focus_name: true,
+            ..Default::default()
+        };
+    }
+
     pub fn add_ssh_host(&mut self) {
-        let name = self.new_host_name.trim().to_string();
-        let raw_uri = self.new_host_uri.trim().to_string();
+        let name = self.add_host.name.trim().to_string();
+        let raw_uri = self.add_host.uri.trim().to_string();
         if name.is_empty() {
-            self.ssh_host_error = Some("Please enter a host name or alias.".into());
+            self.add_host.error = Some("Please enter a host name or alias.".into());
             return;
         }
         if raw_uri.is_empty() {
-            self.ssh_host_error = Some("Please enter an SSH target (e.g. user@host).".into());
+            self.add_host.error = Some("Please enter an SSH target (e.g. user@host).".into());
             return;
         }
         let uri = if raw_uri.starts_with("ssh://") {
@@ -2384,7 +2404,7 @@ impl LoomApp {
         } else {
             format!("ssh://{raw_uri}")
         };
-        let repo_root = self.new_host_repo_root.trim();
+        let repo_root = self.add_host.repo_root.trim();
         let host = Host {
             id: format!("ssh:{name}"),
             name: name.clone(),
@@ -2394,13 +2414,10 @@ impl LoomApp {
             default_repo_root: (!repo_root.is_empty()).then(|| repo_root.to_string()),
         };
         if let Err(e) = self.store.upsert_host(&host) {
-            self.ssh_host_error = Some(format!("Failed to save host: {e:#}"));
+            self.add_host.error = Some(format!("Failed to save host: {e:#}"));
             return;
         }
-        self.ssh_host_error = None;
-        self.new_host_name.clear();
-        self.new_host_uri.clear();
-        self.new_host_repo_root.clear();
+        self.add_host = AddHostForm::default();
         self.reload();
         self.check_rex_hosts();
         self.status_banner = Some(format!("Added SSH host '{name}'."));
@@ -2731,6 +2748,9 @@ impl LoomApp {
             self.pending_archive_session_id = None;
         } else if self.pending_delete_session_id.is_some() {
             self.pending_delete_session_id = None;
+        } else if self.add_host.open {
+            self.add_host.open = false;
+            self.add_host.error = None;
         } else if self.archive_form.workstream_id.is_some() {
             self.archive_form = ArchiveForm::default();
         } else if self.attach_form.open {
@@ -2857,15 +2877,21 @@ mod tests {
         assert_eq!(app.hosts.len(), 1);
         assert_eq!(app.hosts[0].id, "local");
 
-        app.new_host_name = "devbox".into();
-        app.add_ssh_host();
-        assert!(app.ssh_host_error.is_some());
-        assert_eq!(app.new_host_name, "devbox");
+        app.open_add_host();
+        assert!(app.add_host.open);
+        assert!(app.has_sub_modal());
 
-        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_host.name = "devbox".into();
         app.add_ssh_host();
-        assert!(app.ssh_host_error.is_none());
-        assert!(app.new_host_name.is_empty());
+        assert!(app.add_host.error.is_some());
+        assert!(app.add_host.open);
+        assert_eq!(app.add_host.name, "devbox");
+
+        app.add_host.uri = "tim@10.0.0.42".into();
+        app.add_ssh_host();
+        assert!(app.add_host.error.is_none());
+        assert!(!app.add_host.open);
+        assert!(app.add_host.name.is_empty());
         assert_eq!(app.hosts.len(), 2);
 
         app.remove_ssh_host("ssh:devbox");
@@ -2875,8 +2901,8 @@ mod tests {
     #[test]
     fn picked_directory_fills_matching_open_form_only() {
         let mut app = app_with_data();
-        app.new_host_name = "devbox".into();
-        app.new_host_uri = "tim@10.0.0.42".into();
+        app.add_host.name = "devbox".into();
+        app.add_host.uri = "tim@10.0.0.42".into();
         app.add_ssh_host();
         assert!(app.is_local_host("local"));
         assert!(!app.is_local_host("ssh:devbox"));
@@ -3086,15 +3112,18 @@ mod tests {
 
         app.edit_workstream.title = "Renamed".into();
         app.edit_workstream.cwd = " /var/tmp ".into();
+        app.edit_workstream.details = " Why it matters \n".into();
         app.edit_workstream.muted = true;
         app.save_edit_workstream();
         assert!(!app.edit_workstream.open);
         let w = app.workstream(&wid).unwrap();
         assert_eq!((w.title.as_str(), w.default_cwd.as_str(), w.muted), ("Renamed", "/var/tmp", true));
+        assert_eq!(w.details, "Why it matters");
         assert_eq!(app.session(&sid).unwrap().cwd, "/tmp", "existing sessions keep their directory");
 
         // A picked directory lands in the edit form while it's open.
         app.open_edit_workstream(&wid);
+        assert_eq!(app.edit_workstream.details, "Why it matters");
         app.apply_picked_directory(DirPickTarget::EditWorkstream, "local", "/srv".into());
         assert_eq!(app.edit_workstream.cwd, "/srv");
 
@@ -3289,6 +3318,124 @@ mod tests {
     }
 
     #[test]
+    fn creating_workstream_keeps_add_session_above_workstream_overlay() {
+        let mut app = app_with_data();
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+
+        let run_frame = |app: &mut LoomApp, input: egui::RawInput| {
+            ctx.run(input, |ctx| app.render(ctx))
+        };
+
+        let add_sess_layer = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("Add Session"),
+        );
+        let ws_layer = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("workstream_detail_overlay"),
+        );
+
+        // Open the New Workstream modal and render a frame.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "My Workstream".into();
+        app.new_workstream.cwd = "/tmp".into();
+        let _ = run_frame(&mut app, egui::RawInput::default());
+
+        // Case 1: Creating a workstream opens both the workstream overlay and Add Session;
+        // Add Session must be on top of workstream_detail_overlay immediately.
+        app.create_workstream_from_form();
+        assert!(app.open_workstream_id.is_some());
+        assert!(app.add_session.open);
+        let _ = run_frame(&mut app, egui::RawInput::default());
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(add_sess_layer),
+            "Add Session should be above workstream_detail_overlay on the first frame"
+        );
+
+        // Once Add Session closes, workstream_detail_overlay becomes the top Order::Middle layer
+        // and clicking outside its modal card dismisses it.
+        app.add_session.open = false;
+        let _ = run_frame(&mut app, egui::RawInput::default());
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(ws_layer),
+        );
+
+        // Click in the top-left scrim outside the centered modal card.
+        let scrim_pos = egui::pos2(4.0, 4.0);
+        let mut press = egui::RawInput::default();
+        press.events.push(egui::Event::PointerMoved(scrim_pos));
+        press.events.push(egui::Event::PointerButton {
+            pos: scrim_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_frame(&mut app, press);
+        let mut release = egui::RawInput::default();
+        release.events.push(egui::Event::PointerMoved(scrim_pos));
+        release.events.push(egui::Event::PointerButton {
+            pos: scrim_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_frame(&mut app, release);
+        assert!(
+            app.open_workstream_id.is_none(),
+            "clicking the scrim after closing Add Session should close the workstream modal"
+        );
+
+        // Case 2: Even if Add Session renders on Frame N before workstream_detail_overlay
+        // appears on Frame N+1, Add Session requests a repaint and moves above
+        // workstream_detail_overlay instead of staying trapped behind it.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Second Workstream".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.take().expect("workstream opened");
+        let _ = run_frame(&mut app, egui::RawInput::default());
+
+        app.open_workstream_id = Some(wid);
+        let out = run_frame(&mut app, egui::RawInput::default());
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(add_sess_layer) {
+            assert!(
+                out.viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero()),
+                "should request an immediate repaint when sub-modal is not yet on top"
+            );
+            let _ = run_frame(&mut app, egui::RawInput::default());
+        }
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(add_sess_layer),
+            "Add Session should stay above a previously-seen workstream_detail_overlay"
+        );
+
+        // Case 3: Workstream detail overlay stays above ticket detail overlay when no sub-modal is open.
+        app.add_session.open = false;
+        app.selected_ticket_id = Some("linear:1".into());
+        let out = run_frame(&mut app, egui::RawInput::default());
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(ws_layer) {
+            assert!(
+                out.viewport_output
+                    .values()
+                    .any(|v| v.repaint_delay.is_zero()),
+                "should request an immediate repaint when workstream_detail_overlay is not yet on top"
+            );
+            let _ = run_frame(&mut app, egui::RawInput::default());
+        }
+        assert_eq!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)),
+            Some(ws_layer),
+            "workstream_detail_overlay should stay above ticket_detail_overlay"
+        );
+    }
+
+    #[test]
     fn session_fullscreen_toggles_and_falls_back() {
         let mut app = app_with_data();
         let ctx = egui::Context::default();
@@ -3411,6 +3558,36 @@ mod tests {
         app.attach_form.workstream_id = "workstream-1".into();
         assert_stable_width(&mut app, "Attach Ticket", 520.0, 1600.0);
         app.attach_form.open = false;
+
+        // Add SSH Host (preferred inner width 480 + 34 = 514).
+        app.open_add_host();
+        assert_stable_width(&mut app, "Add SSH Host", 520.0, 1600.0);
+        assert_stable_width(&mut app, "Add SSH Host", 400.0, 400.0);
+        app.add_host.open = false;
+    }
+
+    #[test]
+    fn add_ssh_host_modal_closes_with_the_leader_and_resets_on_reopen() {
+        let mut app = app_with_data();
+        app.open_add_host();
+        app.add_host.name = "devbox".into();
+        app.add_ssh_host();
+        assert!(app.add_host.open);
+        assert!(app.add_host.error.is_some());
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+        let _ = ctx.run(input_with(vec![press(egui::Key::Escape)]), |ctx| app.render(ctx));
+        assert!(app.add_host.open, "Escape means nothing to Loom");
+        let _ = ctx.run(input_with(leader_then(egui::Key::Q)), |ctx| app.render(ctx));
+        assert!(!app.add_host.open);
+        assert!(app.add_host.error.is_none());
+
+        app.open_add_host();
+        assert!(app.add_host.open);
+        assert!(app.add_host.name.is_empty());
+        assert!(app.add_host.uri.is_empty());
+        assert!(app.add_host.repo_root.is_empty());
     }
 
     #[test]
@@ -4061,8 +4238,8 @@ magenta = "#ea76cb"
         app.skip_launch = true;
         app.skip_history_fetch = true;
 
-        app.new_host_name = "devbox".into();
-        app.new_host_uri = "tim@agent-server".into();
+        app.add_host.name = "devbox".into();
+        app.add_host.uri = "tim@agent-server".into();
         app.add_ssh_host();
 
         app.open_session_history();

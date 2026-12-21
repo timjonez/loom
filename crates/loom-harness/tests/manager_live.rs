@@ -20,6 +20,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
             default_cwd: dir.into(),
             status: WorkstreamStatus::Active,
             muted: false,
+            details: String::new(),
             created_at: 0,
             updated_at: 0,
         })

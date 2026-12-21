@@ -402,7 +402,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
 
     let mut close = false;
 
-    egui::Area::new(egui::Id::new("workstream_detail_overlay"))
+    let overlay_resp = egui::Area::new(egui::Id::new("workstream_detail_overlay"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .constrain(false)
@@ -441,6 +441,14 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
                     });
             });
         });
+
+    if !has_sub_modal {
+        let layer_id = overlay_resp.response.layer_id;
+        ctx.move_to_top(layer_id);
+        if ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) != Some(layer_id) {
+            ctx.request_repaint();
+        }
+    }
 
     if close {
         app.close_workstream();
@@ -606,6 +614,21 @@ fn render_workstream_detail(
                     app.open_workstream(&uid, None);
                 }
             });
+            if !workstream.details.is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("workstream_details")
+                    .max_height(96.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&workstream.details).size(12.5).color(p.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
         });
 
     let mut session_action = None;

@@ -60,10 +60,12 @@ async fn control_server_workstream_session_crud_and_whoami() {
                     title: "Orchestration".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
+                    details: Some("  Coordinate the agents.\n".into()),
                 },
             )
             .unwrap();
         assert_eq!(workstream.title, "Orchestration");
+        assert_eq!(workstream.details, "Coordinate the agents.");
         assert_eq!(workstream.default_host_id, "local");
         assert_eq!(workstream.session_count, 0);
 
@@ -215,7 +217,7 @@ async fn control_server_edits_links_archives_and_deletes_workstreams() {
             client
                 .call(
                     "workstream.create",
-                    &WorkstreamCreateParams { title: title.into(), host_id: None, cwd: repo_s.clone() },
+                    &WorkstreamCreateParams { title: title.into(), host_id: None, cwd: repo_s.clone(), details: None },
                 )
                 .unwrap()
         };
@@ -237,6 +239,16 @@ async fn control_server_edits_links_archives_and_deletes_workstreams() {
         assert_eq!(a2.title, "Renamed");
         assert_eq!(a2.default_cwd, a.default_cwd);
         assert!(a2.muted);
+        assert!(a2.details.is_empty());
+        let set_details = |details: &str| WorkstreamUpdateParams {
+            workstream_id: a.id.clone(),
+            details: Some(details.into()),
+            ..Default::default()
+        };
+        let d: WorkstreamView = client.call("workstream.update", &set_details(" Why and how ")).unwrap();
+        assert_eq!((d.title.as_str(), d.details.as_str()), ("Renamed", "Why and how"));
+        let d: WorkstreamView = client.call("workstream.update", &set_details("")).unwrap();
+        assert!(d.details.is_empty(), "an empty string clears the details");
         let empty = WorkstreamUpdateParams {
             workstream_id: a.id.clone(),
             title: Some(" ".into()),
@@ -348,6 +360,7 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
                     title: "Wait test".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
+                    details: None,
                 },
             )
             .unwrap();
@@ -457,6 +470,7 @@ async fn control_server_send_and_read_on_live_session() {
                     title: "IO test".into(),
                     host_id: None,
                     cwd: "/tmp".into(),
+                    details: None,
                 },
             )
             .unwrap();

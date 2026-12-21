@@ -96,6 +96,8 @@ pub struct WorkstreamView {
     pub status: WorkstreamStatus,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub details: String,
     pub session_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
@@ -124,6 +126,8 @@ pub struct WorkstreamCreateParams {
     #[serde(default)]
     pub host_id: Option<String>,
     pub cwd: String,
+    #[serde(default)]
+    pub details: Option<String>,
 }
 
 /// Changes only the fields that are set.
@@ -138,6 +142,9 @@ pub struct WorkstreamUpdateParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub muted: Option<bool>,
+    /// An empty string clears the details.
+    #[serde(default)]
+    pub details: Option<String>,
 }
 
 /// Attaches a ticket (by id or key, e.g. `ENG-12`), or detaches when `None`.
