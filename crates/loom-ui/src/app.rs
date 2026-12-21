@@ -256,6 +256,7 @@ pub struct NewWorkstreamForm {
     pub title: String,
     pub host_id: String,
     pub cwd: String,
+    pub details: String,
 }
 
 #[derive(Default)]
@@ -265,6 +266,7 @@ pub struct EditWorkstreamForm {
     pub title: String,
     pub host_id: String,
     pub cwd: String,
+    pub details: String,
     pub muted: bool,
 }
 
@@ -1446,6 +1448,7 @@ impl LoomApp {
                     default_cwd: ws_cwd,
                     status: WorkstreamStatus::Active,
                     muted: false,
+                    details: String::new(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -1544,6 +1547,7 @@ impl LoomApp {
             ticket_id,
             cwd: self.default_cwd_for_host(&host_id).unwrap_or_default(),
             host_id,
+            details: String::new(),
         };
     }
 
@@ -1579,6 +1583,7 @@ impl LoomApp {
             default_cwd: cwd,
             status: WorkstreamStatus::Active,
             muted: false,
+            details: form.details.trim().to_string(),
             created_at: now,
             updated_at: now,
         };
@@ -1626,6 +1631,7 @@ impl LoomApp {
             title: w.title,
             host_id: w.default_host_id,
             cwd: w.default_cwd,
+            details: w.details,
             muted: w.muted,
         };
     }
@@ -1658,6 +1664,7 @@ impl LoomApp {
         w.title = title;
         w.default_host_id = form.host_id.clone();
         w.default_cwd = cwd;
+        w.details = form.details.trim().to_string();
         w.updated_at = Utc::now().timestamp();
         let muted = form.muted;
         let saved = self
@@ -3013,15 +3020,18 @@ mod tests {
 
         app.edit_workstream.title = "Renamed".into();
         app.edit_workstream.cwd = " /var/tmp ".into();
+        app.edit_workstream.details = " Why it matters \n".into();
         app.edit_workstream.muted = true;
         app.save_edit_workstream();
         assert!(!app.edit_workstream.open);
         let w = app.workstream(&wid).unwrap();
         assert_eq!((w.title.as_str(), w.default_cwd.as_str(), w.muted), ("Renamed", "/var/tmp", true));
+        assert_eq!(w.details, "Why it matters");
         assert_eq!(app.session(&sid).unwrap().cwd, "/tmp", "existing sessions keep their directory");
 
         // A picked directory lands in the edit form while it's open.
         app.open_edit_workstream(&wid);
+        assert_eq!(app.edit_workstream.details, "Why it matters");
         app.apply_picked_directory(DirPickTarget::EditWorkstream, "local", "/srv".into());
         assert_eq!(app.edit_workstream.cwd, "/srv");
 

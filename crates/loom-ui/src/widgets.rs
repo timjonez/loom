@@ -204,6 +204,28 @@ pub fn text_input(
     ui.add(edit)
 }
 
+/// Multi-line counterpart of `text_input` for free-form notes.
+pub fn text_area(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    rows: usize,
+    p: &Palette,
+) -> egui::Response {
+    let mut edit = egui::TextEdit::multiline(value)
+        .margin(Margin::symmetric(10, 6))
+        .font(egui::FontId::proportional(13.0))
+        .text_color(p.text)
+        .background_color(p.card)
+        .desired_width(width)
+        .desired_rows(rows);
+    if !hint.is_empty() {
+        edit = edit.hint_text(RichText::new(hint).size(12.5).color(p.text_muted));
+    }
+    ui.add(edit)
+}
+
 /// Directory path field with a "Browse…" button. The text stays editable for
 /// typing or pasting a path. Returns `true` when Browse was clicked.
 pub fn directory_input(ui: &mut egui::Ui, value: &mut String, width: f32, p: &Palette) -> bool {

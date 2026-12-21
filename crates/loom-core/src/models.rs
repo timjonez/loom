@@ -92,6 +92,9 @@ pub struct Workstream {
     /// Desktop notifications are off for every session in this workstream.
     #[serde(default)]
     pub muted: bool,
+    /// Free-form notes about the effort; empty when unset.
+    #[serde(default)]
+    pub details: String,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -4,7 +4,8 @@ use crate::views::board::{provider_badge, render_workstream_detail_modal};
 use crate::views::history::render_session_history_modal;
 use crate::views::tracker::render_ticket_detail_modal;
 use crate::widgets::{
-    danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_input,
+    danger_button, directory_input, pill_badge, primary_button, search_bar, secondary_button, text_area,
+    text_input,
 };
 use eframe::egui::{self, RichText, Stroke};
 use loom_core::dirs::join_dir;
@@ -243,6 +244,10 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
                     browse = true;
                 }
                 ui.end_row();
+
+                field_label(ui, "Details (optional)", p);
+                text_area(ui, &mut app.new_workstream.details, "Notes, goals, links…", field_w, 3, p);
+                ui.end_row();
             });
 
         ui.add_space(10.0);
@@ -324,6 +329,10 @@ fn render_edit_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pale
                         ui.label(RichText::new("Set a directory for new sessions.").size(11.5).color(p.failed));
                     }
                 });
+                ui.end_row();
+
+                field_label(ui, "Details (optional)", p);
+                text_area(ui, &mut form.details, "Notes, goals, links…", field_w, 3, p);
                 ui.end_row();
             });
         ui.add_space(4.0);

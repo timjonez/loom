@@ -306,6 +306,7 @@ fn workstream_view(state: &ServerState, u: &Workstream) -> Result<WorkstreamView
         default_cwd: u.default_cwd.clone(),
         status: u.status,
         muted: u.muted,
+        details: u.details.clone(),
         session_count: count,
         created_at: u.created_at,
         updated_at: u.updated_at,
@@ -402,6 +403,7 @@ fn handle_workstream_create(state: &ServerState, p: WorkstreamCreateParams) -> R
         default_cwd: cwd,
         status: WorkstreamStatus::Active,
         muted: false,
+        details: p.details.as_deref().map(str::trim).unwrap_or_default().to_string(),
         created_at: now,
         updated_at: now,
     };
@@ -429,6 +431,9 @@ fn handle_workstream_update(state: &ServerState, p: WorkstreamUpdateParams) -> R
             bail!("workstream cwd cannot be empty");
         }
         w.default_cwd = cwd.to_string();
+    }
+    if let Some(details) = p.details {
+        w.details = details.trim().to_string();
     }
     w.updated_at = Utc::now().timestamp();
     store.upsert_workstream(&w)?;
