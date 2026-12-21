@@ -8,22 +8,19 @@ use loom_core::models::SessionStatus;
 
 pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let active_sessions = app.active_sessions();
-    let needs_you_count = active_sessions
+    let question_session_ids: std::collections::HashSet<&str> = app
+        .pending_questions
         .iter()
-        .filter(|s| s.status == SessionStatus::NeedsYou)
-        .count();
-    let inbox_count = active_sessions
+        .map(|q| q.session_id.as_str())
+        .collect();
+    let needs_you_only = active_sessions
         .iter()
         .filter(|s| {
-            matches!(
-                s.status,
-                SessionStatus::NeedsYou
-                    | SessionStatus::Idle
-                    | SessionStatus::Ready
-                    | SessionStatus::Failed
-            )
+            s.status == SessionStatus::NeedsYou && !question_session_ids.contains(s.id.as_str())
         })
         .count();
+    let inbox_count = app.pending_questions.len() + needs_you_only;
+    let needs_you_count = inbox_count;
     let active_workstreams = app.active_workstreams();
     let workstream_count = active_workstreams.len();
 

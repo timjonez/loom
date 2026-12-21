@@ -216,3 +216,80 @@ impl Session {
         self.archived_at.is_some()
     }
 }
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    Pending,
+    Answered,
+    Dismissed,
+    Expired,
+}
+
+impl QuestionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QuestionStatus::Pending => "pending",
+            QuestionStatus::Answered => "answered",
+            QuestionStatus::Dismissed => "dismissed",
+            QuestionStatus::Expired => "expired",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "answered" => QuestionStatus::Answered,
+            "dismissed" => QuestionStatus::Dismissed,
+            "expired" => QuestionStatus::Expired,
+            _ => QuestionStatus::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default)]
+    pub selected_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
+}
+
+/// A structured question queued by an agent session for the user to answer in
+/// the Inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub session_id: String,
+    pub workstream_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true")]
+    pub allow_custom: bool,
+    pub status: QuestionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<QuestionAnswer>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<i64>,
+}

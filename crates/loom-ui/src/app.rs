@@ -19,8 +19,8 @@ use loom_core::history::{
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
-    Host, HostKind, Session, SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind,
-    WorkstreamStatus,
+    Host, HostKind, Question, QuestionStatus, Session, SessionStatus, Ticket, Workstream,
+    WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus,
 };
 use loom_core::store::SqliteStore;
 use loom_core::worktree::{
@@ -358,6 +358,13 @@ pub struct AddHostForm {
     pub error: Option<String>,
 }
 
+#[derive(Default, Clone)]
+pub struct QuestionDraft {
+    pub selected_ids: Vec<String>,
+    pub custom_text: String,
+    pub error: Option<String>,
+}
+
 pub struct LoomApp {
     pub tab: Tab,
     pub store: SqliteStore,
@@ -372,6 +379,8 @@ pub struct LoomApp {
     pub workstreams: Vec<Workstream>,
     pub workstream_links: Vec<WorkstreamLink>,
     pub sessions: Vec<Session>,
+    pub pending_questions: Vec<Question>,
+    pub question_drafts: HashMap<String, QuestionDraft>,
     pub open_workstream_id: Option<String>,
     pub selected_session_id: Option<String>,
     pub graph_selection: GraphSelection,
@@ -472,6 +481,8 @@ impl LoomApp {
         app.load_notification_settings();
         app.key_cfg_path = Some(dirs_key_cfg_path());
         app.load_key_settings();
+        let _ = app.store.expire_all_pending_questions(Utc::now().timestamp());
+        app.reload();
         app.start_control_server(ctx);
         app.start_background_sync();
         app.reattach_running_sessions();
@@ -536,6 +547,8 @@ impl LoomApp {
             workstreams: Vec::new(),
             workstream_links: Vec::new(),
             sessions: Vec::new(),
+            pending_questions: Vec::new(),
+            question_drafts: HashMap::new(),
             open_workstream_id: None,
             selected_session_id: None,
             graph_selection: GraphSelection::None,
@@ -1151,6 +1164,17 @@ impl LoomApp {
         self.workstreams = self.store.list_workstreams(true).unwrap_or_default();
         self.workstream_links = self.store.list_workstream_links().unwrap_or_default();
         self.sessions = self.store.list_sessions(None).unwrap_or_default();
+        self.pending_questions = self
+            .store
+            .list_questions(Some(QuestionStatus::Pending), None)
+            .unwrap_or_default();
+        let live_qids: HashSet<&str> = self
+            .pending_questions
+            .iter()
+            .map(|q| q.id.as_str())
+            .collect();
+        self.question_drafts
+            .retain(|qid, _| live_qids.contains(qid.as_str()));
         if self.graph_node_drag.is_none() {
             self.graph_positions = self.store.load_graph_positions().unwrap_or_default();
         }
@@ -1197,6 +1221,44 @@ impl LoomApp {
     pub fn close_workstream(&mut self) {
         self.open_workstream_id = None;
         self.session_fullscreen = false;
+    }
+
+    pub fn submit_question_answer(
+        &mut self,
+        question_id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+    ) {
+        match self
+            .manager
+            .answer_question(question_id, selected_ids, custom_text)
+        {
+            Ok(_) => {
+                self.question_drafts.remove(question_id);
+                self.reload();
+            }
+            Err(e) => {
+                self.question_drafts
+                    .entry(question_id.to_string())
+                    .or_default()
+                    .error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    pub fn dismiss_question(&mut self, question_id: &str) {
+        match self.manager.dismiss_question(question_id) {
+            Ok(_) => {
+                self.question_drafts.remove(question_id);
+                self.reload();
+            }
+            Err(e) => {
+                self.question_drafts
+                    .entry(question_id.to_string())
+                    .or_default()
+                    .error = Some(format!("{e:#}"));
+            }
+        }
     }
 
     pub fn save_hub_position(&self, workstream_id: &str) {

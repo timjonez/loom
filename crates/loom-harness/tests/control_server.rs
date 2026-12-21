@@ -537,3 +537,211 @@ async fn control_server_send_and_read_on_live_session() {
         out.0
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_server_question_ask_blocks_until_answered_or_dismissed() {
+    use loom_core::control::{
+        QuestionAnswerParams, QuestionAskParams, QuestionAskResult, QuestionIdParams,
+        QuestionListParams, QuestionOptionInput,
+    };
+    use loom_core::models::{Question, QuestionStatus};
+
+    let mgr = setup_manager();
+    let sock = temp_socket_path("questions");
+    let _handle = start_control_server(sock.clone(), mgr.clone(), Arc::new(|| {})).unwrap();
+
+    // Seed a workstream + session.
+    let sock_setup = sock.clone();
+    let sess_id = tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_setup).unwrap();
+        let ws: WorkstreamView = client
+            .call(
+                "workstream.create",
+                &WorkstreamCreateParams {
+                    title: "Question WS".into(),
+                    host_id: None,
+                    cwd: "/tmp".into(),
+                    details: None,
+                },
+            )
+            .unwrap();
+        let s: SessionView = client
+            .call(
+                "session.create",
+                &SessionCreateParams {
+                    workstream_id: ws.id,
+                    title: Some("Agent".into()),
+                    host_id: None,
+                    cwd: Some("/tmp".into()),
+                    use_worktree: false,
+                    command: Vec::new(),
+                    launch: false,
+                },
+            )
+            .unwrap();
+        s.id
+    })
+    .await
+    .unwrap();
+
+    // 1. Blocking ask -> answered by another client.
+    let sock_ask = sock.clone();
+    let sid_ask = sess_id.clone();
+    let ask_task = tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_ask).unwrap();
+        let res: QuestionAskResult = client
+            .call(
+                "question.ask",
+                &QuestionAskParams {
+                    session_id: Some(sid_ask),
+                    prompt: "Which storage backend?".into(),
+                    context: "Need fast local queries.".into(),
+                    options: vec![
+                        QuestionOptionInput {
+                            id: Some("sqlite".into()),
+                            label: "SQLite".into(),
+                            description: "Embedded".into(),
+                            recommended: true,
+                        },
+                        QuestionOptionInput {
+                            id: Some("pg".into()),
+                            label: "Postgres".into(),
+                            description: "External server".into(),
+                            recommended: false,
+                        },
+                    ],
+                    multi_select: false,
+                    allow_custom: true,
+                    wait: true,
+                    timeout_ms: Some(5000),
+                },
+            )
+            .unwrap();
+        res
+    });
+
+    // Wait until the question appears as pending, then answer it.
+    let sock_ans = sock.clone();
+    let answered_qid = tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_ans).unwrap();
+        let mut qid = None;
+        for _ in 0..40 {
+            let pending: Vec<Question> = client
+                .call(
+                    "question.list",
+                    &QuestionListParams {
+                        status: Some(QuestionStatus::Pending),
+                        session_id: None,
+                    },
+                )
+                .unwrap();
+            if let Some(q) = pending.first() {
+                qid = Some(q.id.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let qid = qid.expect("pending question should appear");
+        let _: Question = client
+            .call(
+                "question.answer",
+                &QuestionAnswerParams {
+                    question_id: qid.clone(),
+                    selected_ids: vec!["sqlite".into()],
+                    custom_text: Some("with WAL mode".into()),
+                },
+            )
+            .unwrap();
+        qid
+    })
+    .await
+    .unwrap();
+
+    let ask_res = ask_task.await.unwrap();
+    assert!(!ask_res.timed_out);
+    assert_eq!(ask_res.question.id, answered_qid);
+    assert_eq!(ask_res.question.status, QuestionStatus::Answered);
+    let ans = ask_res.question.answer.unwrap();
+    assert_eq!(ans.selected_ids, vec!["sqlite"]);
+    assert_eq!(ans.selected_labels, vec!["SQLite"]);
+    assert_eq!(ans.custom_text.as_deref(), Some("with WAL mode"));
+
+    // 2. Blocking ask -> dismissed.
+    let sock_d1 = sock.clone();
+    let sid_d = sess_id.clone();
+    let dismiss_task = tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_d1).unwrap();
+        let res: QuestionAskResult = client
+            .call(
+                "question.ask",
+                &QuestionAskParams {
+                    session_id: Some(sid_d),
+                    prompt: "Proceed with refactor?".into(),
+                    context: String::new(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_custom: true,
+                    wait: true,
+                    timeout_ms: Some(5000),
+                },
+            )
+            .unwrap();
+        res
+    });
+
+    let sock_d2 = sock.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_d2).unwrap();
+        for _ in 0..40 {
+            let pending: Vec<Question> = client
+                .call(
+                    "question.list",
+                    &QuestionListParams {
+                        status: Some(QuestionStatus::Pending),
+                        session_id: None,
+                    },
+                )
+                .unwrap();
+            if let Some(q) = pending.first() {
+                let _: Question = client
+                    .call("question.dismiss", &QuestionIdParams { question_id: q.id.clone() })
+                    .unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("pending question never appeared");
+    })
+    .await
+    .unwrap();
+
+    let dismiss_res = dismiss_task.await.unwrap();
+    assert!(!dismiss_res.timed_out);
+    assert_eq!(dismiss_res.question.status, QuestionStatus::Dismissed);
+
+    // 3. Blocking ask -> timeout.
+    let sock_t = sock.clone();
+    let timeout_res = tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock_t).unwrap();
+        let res: QuestionAskResult = client
+            .call(
+                "question.ask",
+                &QuestionAskParams {
+                    session_id: Some(sess_id),
+                    prompt: "Will timeout".into(),
+                    context: String::new(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_custom: true,
+                    wait: true,
+                    timeout_ms: Some(60),
+                },
+            )
+            .unwrap();
+        res
+    })
+    .await
+    .unwrap();
+    assert!(timeout_res.timed_out);
+    assert_eq!(timeout_res.question.status, QuestionStatus::Expired);
+}
