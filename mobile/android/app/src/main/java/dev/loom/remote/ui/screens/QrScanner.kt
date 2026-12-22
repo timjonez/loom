@@ -23,54 +23,86 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** A camera preview that reports the first QR code [accept] takes. */
 @Composable
-fun QrScanner(accept: (String) -> Boolean, modifier: Modifier = Modifier) {
+fun QrScanner(
+    accept: (String) -> Boolean,
+    modifier: Modifier = Modifier,
+    onError: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
-    val done = remember { AtomicBoolean(false) }
-    val executor = remember { Executors.newSingleThreadExecutor() }
-    val scanner = remember {
-        BarcodeScanning.getClient(
-            BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build(),
-        )
-    }
 
     DisposableEffect(lifecycleOwner) {
+        val done = AtomicBoolean(false)
+        val executor = Executors.newSingleThreadExecutor()
+        val scanner = try {
+            BarcodeScanning.getClient(
+                BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build(),
+            )
+        } catch (e: Exception) {
+            executor.shutdown()
+            onError(e.message ?: "Could not initialize QR scanner.")
+            return@DisposableEffect onDispose {}
+        }
+
         val future = ProcessCameraProvider.getInstance(context)
         val mainExecutor = ContextCompat.getMainExecutor(context)
+        var disposed = false
+
         future.addListener({
-            val provider = future.get()
-            val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-            analysis.setAnalyzer(executor) { proxy ->
-                @SuppressLint("UnsafeOptInUsageError")
-                val media = proxy.image
-                if (media == null || done.get()) {
-                    proxy.close()
-                    return@setAnalyzer
-                }
-                val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-                scanner.process(image)
-                    .addOnSuccessListener(mainExecutor) { codes ->
-                        if (done.get()) return@addOnSuccessListener
-                        for (code in codes) {
-                            val raw = code.rawValue ?: continue
-                            if (accept(raw)) {
-                                done.set(true)
-                                break
-                            }
-                        }
+            if (disposed) return@addListener
+            try {
+                val provider = future.get()
+                val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(executor) { proxy ->
+                    @SuppressLint("UnsafeOptInUsageError")
+                    val media = proxy.image
+                    if (media == null || done.get()) {
+                        proxy.close()
+                        return@setAnalyzer
                     }
-                    .addOnCompleteListener { proxy.close() }
+                    try {
+                        val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
+                        scanner.process(image)
+                            .addOnSuccessListener(mainExecutor) { codes ->
+                                if (disposed || done.get()) return@addOnSuccessListener
+                                for (code in codes) {
+                                    val raw = code.rawValue ?: continue
+                                    if (accept(raw)) {
+                                        done.set(true)
+                                        break
+                                    }
+                                }
+                            }
+                            .addOnCompleteListener { proxy.close() }
+                    } catch (_: Exception) {
+                        proxy.close()
+                    }
+                }
+                provider.unbindAll()
+                val selector = when {
+                    provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                    provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    else -> throw IllegalStateException("No camera available on this device.")
+                }
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            } catch (e: Exception) {
+                if (!disposed) {
+                    onError(e.message ?: "Could not open the camera.")
+                }
             }
-            provider.unbindAll()
-            provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
         }, mainExecutor)
+
         onDispose {
-            runCatching { future.get().unbindAll() }
-            scanner.close()
+            disposed = true
+            done.set(true)
+            if (future.isDone) {
+                runCatching { future.get().unbindAll() }
+            }
+            runCatching { scanner.close() }
             executor.shutdown()
         }
     }
