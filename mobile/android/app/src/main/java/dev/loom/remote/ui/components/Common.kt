@@ -28,12 +28,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle as ComposeSpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import dev.loom.remote.data.ConnectionState
 import dev.loom.remote.data.SessionStatus
 import dev.loom.remote.ui.LocalStatusColors
+
+/** [text] with its `backticked` parts set in monospace, for commands in UI copy. */
+fun codeText(text: String): AnnotatedString = buildAnnotatedString {
+    text.split('`').forEachIndexed { i, part ->
+        if (i % 2 == 1) withStyle(ComposeSpanStyle(fontFamily = FontFamily.Monospace)) { append(part) } else append(part)
+    }
+}
 
 /** Widest a content column gets on tablets; content stays centered. */
 val MaxContentWidth = 720.dp
@@ -134,7 +146,7 @@ fun EmptyState(
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))
         Text(
-            body,
+            codeText(body),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

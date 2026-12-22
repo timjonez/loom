@@ -56,6 +56,7 @@ import dev.loom.remote.data.shortFingerprint
 import dev.loom.remote.ui.components.CenteredColumn
 import dev.loom.remote.ui.components.ConfirmDialog
 import dev.loom.remote.ui.components.LoomMark
+import dev.loom.remote.ui.components.codeText
 import kotlinx.coroutines.launch
 
 private enum class PairMode { Welcome, Scan, Manual }
@@ -151,7 +152,7 @@ private fun WelcomePane(error: String?, onScan: () -> Unit, onManual: () -> Unit
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("On your computer", style = MaterialTheme.typography.titleSmall)
                 Text("1. Open Loom → Settings → Remote Control and turn it on.", style = MaterialTheme.typography.bodyMedium)
-                Text("2. Click Pair a phone (or run `loom remote pair`).", style = MaterialTheme.typography.bodyMedium)
+                Text(codeText("2. Click Pair a phone (or run `loom remote pair`)."), style = MaterialTheme.typography.bodyMedium)
                 Text("3. Scan the code it shows.", style = MaterialTheme.typography.bodyMedium)
             }
         }

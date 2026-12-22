@@ -38,7 +38,21 @@ async fn main() -> anyhow::Result<()> {
     let ws = call("workstream.create", json!({"title": "Remote Control", "cwd": cwd})).await?;
     let wid = ws["id"].as_str().unwrap_or_default().to_string();
     call("workstream.update", json!({"workstream_id": wid, "details": "Phone app and gateway"})).await?;
-    call("session.create", json!({"workstream_id": wid, "title": "shell"})).await?;
+    let shell = call("session.create", json!({"workstream_id": wid, "title": "shell"})).await?;
+    call(
+        "question.ask",
+        json!({
+            "session_id": shell["id"],
+            "prompt": "Which port should the gateway listen on by default?",
+            "context": "7520 is free on most machines. 443 needs root and clashes with web servers.",
+            "options": [
+                {"id": "7520", "label": "7520", "description": "Unprivileged and rarely used", "recommended": true},
+                {"id": "8443", "label": "8443", "description": "Common alternative HTTPS port"},
+            ],
+            "wait": false,
+        }),
+    )
+    .await?;
     call(
         "session.create",
         json!({
