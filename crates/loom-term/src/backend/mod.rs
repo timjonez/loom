@@ -9,13 +9,14 @@ use alacritty_terminal::selection::{
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
-    self, cell::Cell, test::TermSize, viewport_to_point, Term, TermMode,
+    self, cell::Cell, test::TermSize, viewport_to_point, ClipboardType, Term,
+    TermMode,
 };
 use alacritty_terminal::Grid;
 use egui::Modifiers;
 use std::cmp::min;
 use std::ops::{Index, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub type TerminalMode = TermMode;
 
@@ -147,6 +148,7 @@ pub struct TerminalBackend {
     io: Arc<dyn TermIo>,
     last_content: RenderableContent,
     size_override: Option<SizeOverride>,
+    pending_clipboard: Arc<Mutex<Vec<(ClipboardType, String)>>>,
 }
 
 /// A size set by a remote viewer, such as a paired phone. While it's held the
@@ -200,8 +202,10 @@ impl TerminalBackend {
             ..term::Config::default()
         };
         let terminal_size = TerminalSize::default();
+        let pending_clipboard = Arc::new(Mutex::new(Vec::new()));
         let event_proxy = EventProxy {
             io: answer_queries.then(|| io.clone()),
+            pending_clipboard: pending_clipboard.clone(),
         };
         let mut term = Term::new(config, &terminal_size, event_proxy);
         let initial_content = RenderableContent {
@@ -228,6 +232,7 @@ impl TerminalBackend {
                 io,
                 last_content: initial_content,
                 size_override: None,
+                pending_clipboard,
             },
             feeder,
         )
@@ -359,16 +364,16 @@ impl TerminalBackend {
     }
 
     pub fn selectable_content(&self) -> String {
-        let content = self.last_content();
-        let mut result = String::new();
-        if let Some(range) = content.selectable_range {
-            for indexed in content.grid.display_iter() {
-                if range.contains(indexed.point) {
-                    result.push(indexed.c);
-                }
-            }
-        }
-        result
+        self.term
+            .lock()
+            .selection_to_string()
+            .unwrap_or_default()
+    }
+
+    /// Drains any clipboard writes requested by the program via OSC 52.
+    pub fn take_clipboard_stores(&self) -> Vec<(ClipboardType, String)> {
+        let mut pending = self.pending_clipboard.lock().unwrap();
+        std::mem::take(&mut *pending)
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
@@ -747,17 +752,30 @@ impl Default for RenderableContent {
 #[derive(Clone)]
 pub struct EventProxy {
     io: Option<Arc<dyn TermIo>>,
+    pending_clipboard: Arc<Mutex<Vec<(ClipboardType, String)>>>,
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        let Some(io) = &self.io else { return };
         match event {
-            Event::PtyWrite(text) => io.write(text.into_bytes()),
+            // OSC 52 clipboard store: always honor, even when an upstream
+            // terminal answers queries (answer_queries == false).
+            Event::ClipboardStore(ty, text) => {
+                self.pending_clipboard.lock().unwrap().push((ty, text));
+            },
+            Event::PtyWrite(text) => {
+                if let Some(io) = &self.io {
+                    io.write(text.into_bytes());
+                }
+            },
             // OSC 4/10/11/12 queries: reply with the active theme's color so
             // programs pick a light or dark look that matches the terminal.
             Event::ColorRequest(index, format) => {
-                io.write(format(crate::theme::query_color(index)).into_bytes());
+                if let Some(io) = &self.io {
+                    io.write(
+                        format(crate::theme::query_color(index)).into_bytes(),
+                    );
+                }
             },
             _ => {},
         }
