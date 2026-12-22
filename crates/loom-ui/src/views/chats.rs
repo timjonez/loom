@@ -1,5 +1,6 @@
 use crate::app::LoomApp;
 use crate::keys::LeaderAction;
+use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
     danger_button, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
@@ -132,12 +133,29 @@ pub(crate) fn render_session_card(
             ("×", "Archive session", p.text, p.card_hover)
         };
 
+        let base_fill = if active { p.card_hover } else { p.card };
+        let card_fill = if is_archived {
+            base_fill
+        } else {
+            let tint = match (p.is_light, active) {
+                (true, true) => 0.14,
+                (true, false) => 0.08,
+                (false, true) => 0.18,
+                (false, false) => 0.12,
+            };
+            mix_color(base_fill, dot_col, tint)
+        };
+        let card_border = if active {
+            Stroke::new(1.4_f32, p.accent)
+        } else if is_archived {
+            Stroke::new(1.0_f32, p.border_subtle)
+        } else {
+            Stroke::new(1.1_f32, mix_color(p.border_subtle, dot_col, 0.50))
+        };
+
         let frame_resp = egui::Frame::NONE
-            .fill(if active { p.card_hover } else { p.card })
-            .stroke(Stroke::new(
-                if active { 1.4 } else { 1.0_f32 },
-                if active { p.accent } else { p.border_subtle },
-            ))
+            .fill(card_fill)
+            .stroke(card_border)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {

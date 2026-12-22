@@ -1,4 +1,5 @@
 use crate::app::{GraphNodeDrag, GraphSelection, LoomApp};
+use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::trackers;
 use crate::widgets::{
@@ -507,13 +508,22 @@ fn paint_satellite(
     p: &Palette,
 ) {
     let status_col = status_color(sess.status, p);
-    let fill = if selected || hovered { p.card_hover } else { p.card };
+    let base_fill = if selected || hovered { p.card_hover } else { p.card };
+    let fill_tint = match (p.is_light, selected || hovered) {
+        (true, true) => 0.16,
+        (true, false) => 0.10,
+        (false, true) => 0.22,
+        (false, false) => 0.15,
+    };
+    let fill = mix_color(base_fill, status_col, fill_tint);
     let border = if selected {
         Stroke::new(1.8_f32, p.accent)
     } else if sess.status == SessionStatus::NeedsYou {
         Stroke::new(1.5_f32, p.needs_you)
+    } else if hovered {
+        Stroke::new(1.4_f32, mix_color(p.border, status_col, 0.85))
     } else {
-        Stroke::new(1.0_f32, p.border)
+        Stroke::new(1.2_f32, mix_color(p.border, status_col, 0.60))
     };
     painter.rect(
         rect,
@@ -524,8 +534,8 @@ fn paint_satellite(
     );
     painter.rect_filled(
         Rect::from_min_max(
-            Pos2::new(rect.left() + 1.5, rect.top() + 8.0 * zoom),
-            Pos2::new(rect.left() + 4.0 * zoom, rect.bottom() - 8.0 * zoom),
+            Pos2::new(rect.left() + 1.5, rect.top() + 6.0 * zoom),
+            Pos2::new(rect.left() + 4.8 * zoom, rect.bottom() - 6.0 * zoom),
         ),
         CornerRadius::same(2),
         status_col,
@@ -534,7 +544,7 @@ fn paint_satellite(
         return;
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0));
-    let x = rect.left() + 11.0 * zoom;
+    let x = rect.left() + 12.0 * zoom;
     let max_w = rect.right() - x - 8.0 * zoom;
     text_elided(
         &clip,
