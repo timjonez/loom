@@ -1,10 +1,11 @@
 //! A Remote Control gateway for working on the phone app without the desktop
 //! GUI: an in-memory store, plain PTYs, and a couple of seeded workstreams.
 //!
-//!     cargo run -p loom-remote --example dev_server -- [bind address, default 127.0.0.1:7520]
+//!     cargo run -p loom-remote --example dev_server -- [bind address, default 127.0.0.1:7520] [name, default dev-server]
 //!
 //! From the Android emulator, pair by hand with address `10.0.2.2:7520` and the
-//! printed code.
+//! printed code. Run a second one on another port, with another name, to try
+//! switching between computers.
 
 use loom_core::hosts::local_host;
 use loom_core::store::SqliteStore;
@@ -21,6 +22,7 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let bind = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:7520".into());
+    let name = std::env::args().nth(2).unwrap_or_else(|| "dev-server".into());
     let store = SqliteStore::open_in_memory()?;
     let mut host = local_host();
     host.rex_enabled = false;
@@ -72,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
         bind.parse()?,
         &identity,
         pairing.clone(),
-        "dev-server".into(),
+        name.clone(),
         Arc::new(|| {}),
     )?;
     let addr = server.local_addr();
@@ -83,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         println!("Pairing code {} (5 minutes)", offer.code);
         println!(
             "{}",
-            pairing_uri(&addr.ip().to_string(), addr.port(), &identity.fingerprint, &offer.code, "dev-server")
+            pairing_uri(&addr.ip().to_string(), addr.port(), &identity.fingerprint, &offer.code, &name)
         );
         tokio::time::sleep(Duration::from_secs(290)).await;
     }
