@@ -246,7 +246,7 @@ pub(crate) fn render_session_card(
         let card_resp = ui
             .interact(
                 click_rect,
-                ui.id().with("session_row_click"),
+                ui.scope_id().with("session_row_click"),
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);

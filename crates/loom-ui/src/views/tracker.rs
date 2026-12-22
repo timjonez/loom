@@ -485,7 +485,7 @@ pub fn render_tracker(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                             if ui
                                 .interact(
                                     click_rect,
-                                    ui.id().with(("ticket_row_click", &t.id)),
+                                    ui.scope_id().with(("ticket_row_click", &t.id)),
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -557,7 +557,7 @@ pub fn render_ticket_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pa
 
     let mut detail_action: Option<DetailAction> = None;
 
-    egui::Area::new(egui::Id::new("ticket_detail_overlay"))
+    egui::Area::new(egui::Id::unique("ticket_detail_overlay"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .constrain(false)

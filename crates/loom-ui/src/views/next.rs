@@ -503,7 +503,7 @@ fn render_action_card(app: &mut LoomApp, ui: &mut egui::Ui, sess: &Session, p: &
     if ui
         .interact(
             click_rect,
-            ui.id().with(("next_card_click", &sess.id)),
+            ui.scope_id().with(("next_card_click", &sess.id)),
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)

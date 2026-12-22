@@ -33,7 +33,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
     let mut scroll_to_selected = false;
 
     // Keys belong to whatever has focus: the search box drives the list.
-    let search_id = egui::Id::new("session_history_search_input");
+    let search_id = egui::Id::unique("session_history_search_input");
     let search_focused = ctx.memory(|m| m.has_focus(search_id));
     let (up, down, enter) = if search_focused {
         ctx.input_mut(|i| {
@@ -66,7 +66,7 @@ pub fn render_session_history_modal(app: &mut LoomApp, ctx: &egui::Context, p: &
     }
 
     // Dimming backdrop scrim behind the dialog; clicking outside closes it.
-    egui::Area::new(egui::Id::new("session_history_scrim"))
+    egui::Area::new(egui::Id::unique("session_history_scrim"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {

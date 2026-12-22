@@ -3455,7 +3455,7 @@ mod tests {
         );
         let ws_layer = egui::LayerId::new(
             egui::Order::Middle,
-            egui::Id::new("workstream_detail_overlay"),
+            egui::Id::unique("workstream_detail_overlay"),
         );
 
         // Open the New Workstream modal and render a frame.
@@ -3585,7 +3585,7 @@ mod tests {
         assert_eq!(app.fullscreen_session().map(|s| s.id.as_str()), Some(sid.as_str()));
         frame(&mut app, Vec::new());
         assert!(
-            ctx.memory(|m| m.area_rect(egui::Id::new("workstream_detail_overlay"))).is_none(),
+            ctx.memory(|m| m.area_rect(egui::Id::unique("workstream_detail_overlay"))).is_none(),
             "workstream modal is hidden while a session is fullscreen"
         );
 
