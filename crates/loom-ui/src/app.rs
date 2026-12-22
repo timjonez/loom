@@ -386,6 +386,8 @@ pub struct LoomApp {
     pub graph_selection: GraphSelection,
     pub graph_link_drag: Option<String>,
     pub graph_node_drag: Option<GraphNodeDrag>,
+    /// Unsnapped hub offset of the session being dragged.
+    pub graph_drag_raw: Option<[f32; 2]>,
     pub graph_positions: GraphPositions,
     /// Cleared to make the graph fit itself to the viewport on next render.
     pub graph_fitted: bool,
@@ -554,6 +556,7 @@ impl LoomApp {
             graph_selection: GraphSelection::None,
             graph_link_drag: None,
             graph_node_drag: None,
+            graph_drag_raw: None,
             graph_positions: GraphPositions::default(),
             graph_fitted: false,
             tracker_cfg_path: cfg_path,

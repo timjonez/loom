@@ -5,6 +5,7 @@ use crate::widgets::{
     centered_column, danger_button, empty_state_card, pill_badge, primary_button,
     secondary_button, status_pill,
 };
+use eframe::egui::epaint::CubicBezierShape;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, PointerButton, Pos2, Rect,
     RichText, Sense, Shape, Stroke, Vec2,
@@ -15,6 +16,8 @@ use std::collections::HashMap;
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 2.0;
+/// Screen distance within which a dragged session snaps into a column.
+const SNAP_PX: f32 = 12.0;
 
 #[derive(Default)]
 struct Actions {
@@ -108,27 +111,25 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let hub_half = Vec2::new(HUB_W, HUB_H) * 0.5 * zoom;
     let sat_half = Vec2::new(SAT_W, SAT_H) * 0.5 * zoom;
 
-    // Spokes from each hub to its sessions.
-    for sat in &g.satellites {
-        if let Some(&hc) = hub_centers.get(sat.workstream_id.as_str()) {
-            let sc = to_screen(sat.center);
-            painter.line_segment(
-                [rect_edge(hc, sc, hub_half), rect_edge(sc, hc, sat_half)],
-                Stroke::new(1.0_f32, p.border),
-            );
-        }
+    // Connectors from each hub to its sessions.
+    for &[a, b] in &g.connectors {
+        painter.line_segment([to_screen(a), to_screen(b)], Stroke::new(1.0_f32, p.border));
     }
 
     // Workstream links: related = dashed, blocks = solid with arrowhead.
     for l in &g.links {
-        let a = to_screen(l.from);
-        let b = to_screen(l.to);
-        let start = rect_edge(a, b, hub_half);
-        let end = rect_edge(b, a, hub_half);
+        let [p0, c1, c2, p3] = layout::link_route(l.from, l.to).map(to_screen);
+        let curve = CubicBezierShape::from_points_stroke(
+            [p0, c1, c2, p3],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::NONE,
+        )
+        .flatten(Some(0.5));
         match l.kind {
             WorkstreamLinkKind::Related => {
                 painter.extend(Shape::dashed_line(
-                    &[start, end],
+                    &curve,
                     Stroke::new(1.6_f32, p.text_muted),
                     8.0 * zoom,
                     6.0 * zoom,
@@ -136,15 +137,18 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             }
             WorkstreamLinkKind::Blocks => {
                 let stroke = Stroke::new(2.2_f32, p.failed);
-                painter.line_segment([start, end], stroke);
-                arrowhead(&painter, start, end, 10.0 * zoom.max(0.6), p.failed);
+                painter.add(Shape::line(curve, stroke));
+                arrowhead(&painter, c2, p3, 10.0 * zoom.max(0.6), p.failed);
             }
         }
     }
 
-    // Satellites (sessions). Draggable to arrange around their hub.
+    // Satellites (sessions). Freely draggable; they snap into line with their
+    // siblings' columns unless Alt is held.
     let shift_held = ui.input(|i| i.modifiers.shift);
+    let alt_held = ui.input(|i| i.modifiers.alt);
     let primary_down = ui.input(|i| i.pointer.primary_down());
+    let mut snap_guide: Option<(Pos2, Pos2)> = None;
     for sat in &g.satellites {
         let Some(sess) = sess_by_id.get(sat.session_id.as_str()) else {
             continue;
@@ -159,28 +163,50 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             egui::Id::new(("graph_sat", &sess.id)),
             Sense::click_and_drag(),
         );
+        let hc_world = hub_world_centers
+            .get(sess.workstream_id.as_str())
+            .copied()
+            .unwrap_or(sat.center);
         if resp.drag_started_by(PointerButton::Primary) {
             app.graph_node_drag = Some(GraphNodeDrag::Session(sess.id.clone()));
+            app.graph_drag_raw = Some([sat.center[0] - hc_world[0], sat.center[1] - hc_world[1]]);
         }
         let dragging_this = app.graph_node_drag == Some(GraphNodeDrag::Session(sess.id.clone()));
-        if dragging_this && resp.dragged_by(PointerButton::Primary) {
+        if dragging_this
+            && resp.dragged_by(PointerButton::Primary)
+            && let Some(raw) = app.graph_drag_raw.as_mut()
+        {
             let delta = resp.drag_delta() / zoom;
-            if delta != Vec2::ZERO
-                && let Some(&hc_world) = hub_world_centers.get(sess.workstream_id.as_str())
-            {
-                let entry = app
-                    .graph_positions
-                    .satellites
-                    .entry(sess.id.clone())
-                    .or_insert([sat.center[0] - hc_world[0], sat.center[1] - hc_world[1]]);
-                entry[0] += delta.x;
-                entry[1] += delta.y;
+            raw[0] += delta.x;
+            raw[1] += delta.y;
+            let raw = *raw;
+            let siblings: Vec<layout::Sibling> = g
+                .satellites
+                .iter()
+                .filter(|o| o.workstream_id == sess.workstream_id && o.session_id != sess.id)
+                .map(|o| layout::Sibling {
+                    offset: [o.center[0] - hc_world[0], o.center[1] - hc_world[1]],
+                    pinned: app.graph_positions.satellites.contains_key(&o.session_id),
+                })
+                .collect();
+            let snap = if alt_held {
+                layout::Snap { offset: raw, guide: None }
+            } else {
+                layout::snap_satellite(raw, &siblings, SNAP_PX / zoom)
+            };
+            snap_guide = snap.guide.map(|(a, b)| {
+                let at = |o: [f32; 2]| to_screen([hc_world[0] + o[0], hc_world[1] + o[1]]);
+                (at(a), at(b))
+            });
+            app.graph_positions.satellites.insert(sess.id.clone(), snap.offset);
+            if delta != Vec2::ZERO {
                 ui.ctx().request_repaint();
             }
         }
         if dragging_this && (resp.drag_stopped() || !primary_down) {
             app.save_satellite_offset(&sess.id);
             app.graph_node_drag = None;
+            app.graph_drag_raw = None;
         }
         if dragging_this {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -201,6 +227,15 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             zoom,
             p,
         );
+    }
+
+    if let Some((a, b)) = snap_guide {
+        painter.extend(Shape::dashed_line(
+            &[a, b],
+            Stroke::new(1.5_f32, p.accent),
+            5.0,
+            4.0,
+        ));
     }
 
     // Hubs (workstreams). Dragging moves the workstream (and its sessions);
@@ -280,6 +315,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     if !primary_down
         && let Some(drag) = app.graph_node_drag.take()
     {
+        app.graph_drag_raw = None;
         match drag {
             GraphNodeDrag::Workstream(wid) => app.save_hub_position(&wid),
             GraphNodeDrag::Session(sid) => app.save_satellite_offset(&sid),
@@ -669,7 +705,7 @@ fn render_hud(app: &mut LoomApp, ui: &mut egui::Ui, avail_rect: Rect, g: &GraphL
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Drag to arrange · Shift+drag workstream to link")
+                    RichText::new("Drag to arrange · Alt to skip snapping · Shift+drag workstream to link")
                         .size(11.0)
                         .color(p.text_muted),
                 );
