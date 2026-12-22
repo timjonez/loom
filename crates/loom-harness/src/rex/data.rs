@@ -33,10 +33,11 @@ pub enum Frame {
 pub async fn open(sock: &Path, ticket: &str) -> Result<mpsc::UnboundedReceiver<Frame>> {
     let mut conn = ws::connect(sock, "/api/data", SUBPROTOCOL).await?;
     conn.send(Message::Binary(hello(ticket)?.into())).await?;
+    let deadline = tokio::time::Instant::now() + ws::CONNECT_TIMEOUT;
     let nonce = loop {
-        match conn
-            .next()
+        match tokio::time::timeout_at(deadline, conn.next())
             .await
+            .map_err(|_| anyhow!("timed out waiting for data stream handshake"))?
             .ok_or_else(|| anyhow!("data stream closed during handshake"))??
         {
             Message::Binary(b) => break welcome_nonce(&b)?,

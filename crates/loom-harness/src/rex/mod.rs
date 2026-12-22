@@ -45,7 +45,10 @@ pub enum RexEvent {
     /// The terminal's foreground process name, `None` when it has none.
     Foreground(Option<String>),
     Exited(i32),
+    /// The Rex session or terminal block itself ended.
     Closed(String),
+    /// The transport connection to the Rex server was lost (e.g. SSH tunnel dropped).
+    Disconnected(String),
 }
 
 /// Creates a Rex session whose one terminal runs `spec` (or the user's default
@@ -180,14 +183,27 @@ pub async fn attach(
                         // in the repaint; drawing it again would duplicate it.
                         while let Ok(f) = frames.try_recv() {
                             if let Frame::Closed(r) = f {
-                                let _ = events.send(RexEvent::Closed(r));
+                                let reason = if r.is_empty() {
+                                    "connection to Rex lost".into()
+                                } else {
+                                    r
+                                };
+                                let _ = events.send(RexEvent::Disconnected(reason));
                                 return;
                             }
                         }
                         let _ = events.send(RexEvent::Repaint { content, size });
                     }
                     Some(Frame::Output(b)) => { let _ = events.send(RexEvent::Output(b)); }
-                    Some(Frame::Closed(r)) => { let _ = events.send(RexEvent::Closed(r)); return; }
+                    Some(Frame::Closed(r)) => {
+                        let reason = if r.is_empty() {
+                            "connection to Rex lost".into()
+                        } else {
+                            r
+                        };
+                        let _ = events.send(RexEvent::Disconnected(reason));
+                        return;
+                    }
                     None => break,
                 },
                 ev = ctl_events.recv() => match ev {
@@ -205,7 +221,7 @@ pub async fn attach(
                 _ = events.closed() => return,
             }
         }
-        let _ = events.send(RexEvent::Closed("connection to Rex lost".into()));
+        let _ = events.send(RexEvent::Disconnected("connection to Rex lost".into()));
     });
 
     let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();

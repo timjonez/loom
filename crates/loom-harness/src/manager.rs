@@ -15,6 +15,7 @@ use loom_core::models::{
 use loom_core::store::SqliteStore;
 use loom_term::{BackendCommand, PtyChild, PtyCommand, TermFeeder, TermIo, TerminalBackend, spawn_pty};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,14 @@ use tokio::sync::{broadcast, mpsc};
 
 /// Erases the screen, scrollback and modes before a repaint.
 const FULL_RESET: &[u8] = b"\x1bc";
+
+/// Delays before each automatic reconnect attempt when a live Rex connection
+/// drops (e.g. after an SSH tunnel failure or wake from sleep).
+const RECONNECT_DELAYS: &[Duration] = &[
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
 
 /// Least time between two background agent-session probes of one terminal.
 const AGENT_PROBE_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -44,7 +53,7 @@ pub enum HarnessEvent {
 }
 
 struct RexLink {
-    sock: PathBuf,
+    sock: Mutex<PathBuf>,
     target: RexTarget,
 }
 
@@ -102,6 +111,8 @@ struct EventBus {
     store: SqliteStore,
     ctx: egui::Context,
     live: Arc<Mutex<HashMap<String, Arc<LiveTerminal>>>>,
+    control_sock: Mutex<Option<PathBuf>>,
+    ssh_forwards: SshControlForwards,
     event_tx: mpsc::UnboundedSender<(String, HarnessEvent)>,
     broadcast_tx: broadcast::Sender<(String, HarnessEvent)>,
     notifier: Notifier,
@@ -109,6 +120,62 @@ struct EventBus {
 }
 
 impl EventBus {
+    fn control_socket(&self) -> Option<PathBuf> {
+        self.control_sock.lock().expect("control_sock lock").clone()
+    }
+
+    async fn resolve_session_control_sock(&self, host: &Host) -> Option<PathBuf> {
+        let local_sock = self.control_socket()?;
+        match host.kind {
+            HostKind::Local => Some(local_sock),
+            HostKind::Ssh => match self.ssh_forwards.ensure(host, &local_sock).await {
+                Ok(remote) => Some(remote),
+                Err(e) => {
+                    tracing::warn!(
+                        "couldn't forward Loom control socket to {}: {e:#}",
+                        host.name
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    /// Rebuilds the Rex tunnel and socket forward for `host`, and re-establishes
+    /// the reverse Loom control socket forward on the fresh SSH master.
+    async fn rebuild_rex_link(
+        &self,
+        host: &Host,
+        failed_gen: Option<u64>,
+    ) -> Result<PathBuf, LinkError> {
+        let sock = rex::link::rebuild_server_socket(host, failed_gen).await?;
+        if host.kind == HostKind::Ssh {
+            self.ssh_forwards.invalidate(&host.id).await;
+            let _ = self.resolve_session_control_sock(host).await;
+        }
+        Ok(sock)
+    }
+
+    /// Runs a Rex operation against `host`, rebuilding the SSH tunnel and
+    /// socket forward once if connecting or executing the operation fails.
+    async fn run_rex_with_recovery<T, F, Fut>(
+        &self,
+        host: &Host,
+        op: F,
+    ) -> Result<(PathBuf, T), LinkError>
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let generation = rex::link::current_generation(host);
+        run_with_recovery_using(
+            || rex::link::server_socket(host),
+            || self.rebuild_rex_link(host, Some(generation)),
+            op,
+            &host.name,
+        )
+        .await
+    }
     /// Records which agent session runs in `sid`'s terminal. Keeps the last
     /// known one when no agent is running (it exited, or hasn't started).
     fn capture_agent(&self, sid: &str, host: &Host) {
@@ -228,8 +295,6 @@ impl EventBus {
 
 pub struct SessionManager {
     bus: Arc<EventBus>,
-    control_sock: Mutex<Option<PathBuf>>,
-    ssh_forwards: SshControlForwards,
     next_term_id: AtomicU64,
     notification_clicks: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
@@ -259,6 +324,8 @@ impl SessionManager {
             store,
             ctx,
             live,
+            control_sock: Mutex::new(None),
+            ssh_forwards: SshControlForwards::new(),
             event_tx,
             broadcast_tx,
             notifier,
@@ -267,8 +334,6 @@ impl SessionManager {
         (
             Self {
                 bus,
-                control_sock: Mutex::new(None),
-                ssh_forwards: SshControlForwards::new(),
                 next_term_id: AtomicU64::new(1),
                 notification_clicks: Mutex::new(None),
             },
@@ -388,20 +453,7 @@ impl SessionManager {
     }
 
     async fn resolve_session_control_sock(&self, host: &Host) -> Option<PathBuf> {
-        let local_sock = self.control_socket()?;
-        match host.kind {
-            HostKind::Local => Some(local_sock),
-            HostKind::Ssh => match self.ssh_forwards.ensure(host, &local_sock).await {
-                Ok(remote) => Some(remote),
-                Err(e) => {
-                    tracing::warn!(
-                        "couldn't forward Loom control socket to {}: {e:#}",
-                        host.name
-                    );
-                    None
-                }
-            },
-        }
+        self.bus.resolve_session_control_sock(host).await
     }
 
     /// Session ids of clicked notifications. Only the first call gets them.
@@ -410,11 +462,11 @@ impl SessionManager {
     }
 
     pub fn set_control_socket(&self, path: Option<PathBuf>) {
-        *self.control_sock.lock().expect("control_sock lock") = path;
+        *self.bus.control_sock.lock().expect("control_sock lock") = path;
     }
 
     pub fn control_socket(&self) -> Option<PathBuf> {
-        self.control_sock.lock().expect("control_sock lock").clone()
+        self.bus.control_socket()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, HarnessEvent)> {
@@ -522,15 +574,26 @@ impl SessionManager {
 
         let control_sock = self.resolve_session_control_sock(host).await;
         let spec = shell_spec_with(session, argv, control_sock.as_deref());
+        let label = format!("loom {}", session.title);
 
-        match rex::link::server_socket(host).await {
-            Ok(sock) => {
-                let target = rex::create_session(&sock, &format!("loom {}", session.title), &spec, (120, 40))
-                    .await
-                    .context("create Rex session")?;
+        let created = self
+            .bus
+            .run_rex_with_recovery(host, |sock| {
+                let label = label.clone();
+                let spec = spec.clone();
+                async move {
+                    rex::create_session(&sock, &label, &spec, (120, 40))
+                        .await
+                        .context("create Rex session")
+                }
+            })
+            .await;
+
+        match created {
+            Ok((sock, target)) => {
                 self.emit(&sid, HarnessEvent::RexAssigned(target.clone()));
                 self.emit(&sid, HarnessEvent::Launched);
-                self.attach_rex(&sid, host, sock, target).await
+                self.attach_rex_with_recovery(&sid, host, sock, target).await
             }
             Err(LinkError::NotInstalled) => {
                 tracing::info!("rex isn't installed on {}; the session won't survive Loom closing", host.name);
@@ -546,11 +609,19 @@ impl SessionManager {
         if let Some(t) = &old {
             t.kill_pty();
         }
-        if let Some(rex_sid) = &session.rex_session_id
-            && let Ok(sock) = rex::link::server_socket(host).await
-            && let Err(e) = rex::destroy_session(&sock, rex_sid).await
-        {
-            tracing::warn!("couldn't end previous Rex session {rex_sid}: {e:#}");
+        if let Some(rex_sid) = &session.rex_session_id {
+            let rex_sid = rex_sid.clone();
+            if let Err(e) = self
+                .bus
+                .run_rex_with_recovery(host, |sock| {
+                    let rex_sid = rex_sid.clone();
+                    async move { rex::destroy_session(&sock, &rex_sid).await }
+                })
+                .await
+                && !matches!(e, LinkError::NotInstalled)
+            {
+                tracing::warn!("couldn't end previous Rex session {rex_sid}: {e:#}");
+            }
         }
     }
 
@@ -567,14 +638,21 @@ impl SessionManager {
             block_id: bid.clone(),
         };
         let result = async {
-            let sock = rex::link::server_socket(host).await?;
-            if !rex::session_exists(&sock, rex_sid).await? {
+            let rex_sid = rex_sid.clone();
+            let (sock, exists) = self
+                .bus
+                .run_rex_with_recovery(host, |sock| {
+                    let rex_sid = rex_sid.clone();
+                    async move { rex::session_exists(&sock, &rex_sid).await }
+                })
+                .await?;
+            if !exists {
                 return Ok(false);
             }
             if host.kind == HostKind::Ssh {
                 let _ = self.resolve_session_control_sock(host).await;
             }
-            self.attach_rex(&sid, host, sock, target).await?;
+            self.attach_rex_with_recovery(&sid, host, sock, target).await?;
             Ok::<_, anyhow::Error>(true)
         }
         .await;
@@ -585,10 +663,39 @@ impl SessionManager {
         }
     }
 
+    async fn attach_rex_with_recovery(
+        &self,
+        sid: &str,
+        host: &Host,
+        sock: PathBuf,
+        target: RexTarget,
+    ) -> Result<()> {
+        let generation = rex::link::current_generation(host);
+        match self.attach_rex(sid, host, sock, target.clone()).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                tracing::warn!(
+                    "attaching to Rex session {sid} on {} failed ({first_err:#}); rebuilding tunnel and retrying",
+                    host.name
+                );
+                let new_sock = self.bus.rebuild_rex_link(host, Some(generation)).await?;
+                self.attach_rex(sid, host, new_sock, target).await
+            }
+        }
+    }
+
     async fn attach_rex(&self, sid: &str, host: &Host, sock: PathBuf, target: RexTarget) -> Result<()> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let attachment = rex::attach(sock.clone(), target.clone(), tx).await?;
-        let (live, mut feeder) = self.new_terminal(attachment.io, false, Some(RexLink { sock, target }));
+        let swap_io = Arc::new(SwapIo::new(attachment.io));
+        let (live, mut feeder) = self.new_terminal(
+            swap_io.clone(),
+            false,
+            Some(RexLink {
+                sock: Mutex::new(sock),
+                target: target.clone(),
+            }),
+        );
         self.bus
             .live
             .lock()
@@ -598,62 +705,146 @@ impl SessionManager {
         let bus = self.bus.clone();
         let sid = sid.to_string();
         let host = host.clone();
+        let mut sock_gen = rex::link::current_generation(&host);
         tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                let out = match ev {
-                    RexEvent::Repaint { content, size } => {
-                        if let Some((cols, rows)) = size {
-                            feeder.resize(cols, rows);
-                        }
-                        feeder.feed(FULL_RESET);
-                        feeder.feed(content.as_bytes());
-                        continue;
-                    }
-                    RexEvent::Output(bytes) => {
-                        feeder.feed(&bytes);
-                        continue;
-                    }
-                    RexEvent::App(app) => {
-                        let reported = app.is_some();
-                        if live.update_program(|p| p.app = app) {
-                            bus.ctx.request_repaint();
-                        }
-                        if reported {
-                            live.agent_seen.store(true, Ordering::Release);
-                            bus.request_agent_capture(&sid, &host, &live);
-                        }
-                        continue;
-                    }
-                    RexEvent::Foreground(name) => {
-                        if live.update_program(|p| p.foreground = name) {
-                            bus.ctx.request_repaint();
-                        }
-                        continue;
-                    }
-                    RexEvent::Status(s) => {
-                        if live.stopped.load(Ordering::Acquire) {
+            'events: loop {
+                while let Some(ev) = rx.recv().await {
+                    let out = match ev {
+                        RexEvent::Repaint { content, size } => {
+                            if let Some((cols, rows)) = size {
+                                feeder.resize(cols, rows);
+                            }
+                            feeder.feed(FULL_RESET);
+                            feeder.feed(content.as_bytes());
                             continue;
                         }
-                        if s == SessionStatus::Idle && live.agent_seen.load(Ordering::Acquire) {
-                            bus.request_agent_capture(&sid, &host, &live);
-                        }
-                        HarnessEvent::StatusChanged(s)
-                    }
-                    RexEvent::Exited(code) => {
-                        if live.stopped.load(Ordering::Acquire) {
+                        RexEvent::Output(bytes) => {
+                            feeder.feed(&bytes);
                             continue;
                         }
-                        HarnessEvent::Exited(code)
-                    }
-                    RexEvent::Closed(reason) => {
-                        live.attached.store(false, Ordering::Relaxed);
-                        if !live.stopped.load(Ordering::Acquire) {
-                            bus.emit(&sid, HarnessEvent::Detached(reason));
+                        RexEvent::App(app) => {
+                            let reported = app.is_some();
+                            if live.update_program(|p| p.app = app) {
+                                bus.ctx.request_repaint();
+                            }
+                            if reported {
+                                live.agent_seen.store(true, Ordering::Release);
+                                bus.request_agent_capture(&sid, &host, &live);
+                            }
+                            continue;
                         }
-                        break;
-                    }
-                };
-                bus.emit(&sid, out);
+                        RexEvent::Foreground(name) => {
+                            if live.update_program(|p| p.foreground = name) {
+                                bus.ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        RexEvent::Status(s) => {
+                            if live.stopped.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if s == SessionStatus::Idle && live.agent_seen.load(Ordering::Acquire) {
+                                bus.request_agent_capture(&sid, &host, &live);
+                            }
+                            HarnessEvent::StatusChanged(s)
+                        }
+                        RexEvent::Exited(code) => {
+                            if live.stopped.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            HarnessEvent::Exited(code)
+                        }
+                        RexEvent::Closed(reason) => {
+                            live.attached.store(false, Ordering::Relaxed);
+                            if !live.stopped.load(Ordering::Acquire) {
+                                bus.emit(&sid, HarnessEvent::Detached(reason));
+                            }
+                            break 'events;
+                        }
+                        RexEvent::Disconnected(reason) => {
+                            if live.stopped.load(Ordering::Acquire) {
+                                break 'events;
+                            }
+                            tracing::warn!(
+                                "Rex connection for session {sid} on {} dropped ({reason}); rebuilding tunnel and reattaching",
+                                host.name
+                            );
+                            let mut reconnected = None;
+                            let mut session_ended = false;
+                            for delay in RECONNECT_DELAYS {
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(*delay).await;
+                                }
+                                if live.stopped.load(Ordering::Acquire) {
+                                    break 'events;
+                                }
+                                let new_sock = match bus.rebuild_rex_link(&host, Some(sock_gen)).await {
+                                    Ok(s) => s,
+                                    Err(LinkError::NotInstalled) => break,
+                                    Err(LinkError::Other(e)) => {
+                                        tracing::warn!(
+                                            "rebuild Rex link for {sid} on {} failed: {e:#}",
+                                            host.name
+                                        );
+                                        continue;
+                                    }
+                                };
+                                sock_gen = rex::link::current_generation(&host);
+                                match rex::session_exists(&new_sock, &target.session_id).await {
+                                    Ok(false) => {
+                                        session_ended = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "check Rex session {sid} on {} after rebuild failed: {e:#}",
+                                            host.name
+                                        );
+                                        continue;
+                                    }
+                                    Ok(true) => {}
+                                }
+                                let (new_tx, new_rx) = mpsc::unbounded_channel();
+                                match rex::attach(new_sock.clone(), target.clone(), new_tx).await {
+                                    Ok(new_att) => {
+                                        reconnected = Some((new_sock, new_att, new_rx));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "reattach Rex session {sid} on {} failed: {e:#}",
+                                            host.name
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some((new_sock, new_att, new_rx)) = reconnected {
+                                swap_io.replace(new_att.io);
+                                if let Some(link) = &live.rex {
+                                    *link.sock.lock().expect("rex sock") = new_sock;
+                                }
+                                rx = new_rx;
+                                tracing::info!(
+                                    "recovered Rex connection for session {sid} on {}",
+                                    host.name
+                                );
+                                continue 'events;
+                            }
+                            live.attached.store(false, Ordering::Relaxed);
+                            if !live.stopped.load(Ordering::Acquire) {
+                                let detach_reason = if session_ended {
+                                    "the Rex session has ended".into()
+                                } else {
+                                    reason
+                                };
+                                bus.emit(&sid, HarnessEvent::Detached(detach_reason));
+                            }
+                            break 'events;
+                        }
+                    };
+                    bus.emit(&sid, out);
+                }
+                break;
             }
         });
         Ok(())
@@ -801,15 +992,36 @@ impl SessionManager {
         }
         match live.as_ref().and_then(|l| l.rex.as_ref()) {
             Some(link) => {
-                if let Err(e) = rex::destroy_session(&link.sock, &link.target.session_id).await {
-                    tracing::warn!("stop {}: {e:#}", session.id);
+                let sock = link.sock.lock().expect("rex sock").clone();
+                let generation = rex::link::current_generation(host);
+                if let Err(first_err) = rex::destroy_session(&sock, &link.target.session_id).await {
+                    tracing::warn!(
+                        "stop {} on {} failed ({first_err:#}); rebuilding tunnel and retrying",
+                        session.id,
+                        host.name
+                    );
+                    match self.bus.rebuild_rex_link(host, Some(generation)).await {
+                        Ok(new_sock) => {
+                            if let Err(e) =
+                                rex::destroy_session(&new_sock, &link.target.session_id).await
+                            {
+                                tracing::warn!("stop {}: {e:#}", session.id);
+                            }
+                        }
+                        Err(e) => tracing::warn!("stop {} rebuild: {e:#}", session.id),
+                    }
                 }
             }
             None => {
-                if let Some(rex_sid) = &session.rex_session_id
-                    && let Ok(sock) = rex::link::server_socket(host).await
-                {
-                    let _ = rex::destroy_session(&sock, rex_sid).await;
+                if let Some(rex_sid) = &session.rex_session_id {
+                    let rex_sid = rex_sid.clone();
+                    let _ = self
+                        .bus
+                        .run_rex_with_recovery(host, |sock| {
+                            let rex_sid = rex_sid.clone();
+                            async move { rex::destroy_session(&sock, &rex_sid).await }
+                        })
+                        .await;
                 }
             }
         }
@@ -819,6 +1031,76 @@ impl SessionManager {
     /// Records an event in the store.
     pub fn apply_event(&self, session_id: &str, event: &HarnessEvent) {
         self.bus.apply_event(session_id, event);
+    }
+}
+
+/// Runs `op` against a Rex socket obtained from `connect`; if obtaining the
+/// socket or running `op` fails (other than [`LinkError::NotInstalled`]),
+/// invokes `rebuild` to tear down and recreate the tunnel/forward and retries
+/// `op` once.
+async fn run_with_recovery_using<T, C, CFut, R, RFut, F, FFut>(
+    connect: C,
+    rebuild: R,
+    op: F,
+    host_name: &str,
+) -> Result<(PathBuf, T), LinkError>
+where
+    C: FnOnce() -> CFut,
+    CFut: Future<Output = Result<PathBuf, LinkError>>,
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Result<PathBuf, LinkError>>,
+    F: Fn(PathBuf) -> FFut,
+    FFut: Future<Output = Result<T>>,
+{
+    match connect().await {
+        Ok(sock) => match op(sock.clone()).await {
+            Ok(val) => Ok((sock, val)),
+            Err(first_err) => {
+                tracing::warn!(
+                    "Rex operation on {host_name} failed ({first_err:#}); rebuilding tunnel and retrying"
+                );
+                let new_sock = rebuild().await?;
+                let val = op(new_sock.clone()).await.map_err(LinkError::Other)?;
+                Ok((new_sock, val))
+            }
+        },
+        Err(LinkError::NotInstalled) => Err(LinkError::NotInstalled),
+        Err(LinkError::Other(first_err)) => {
+            tracing::warn!(
+                "reaching Rex on {host_name} failed ({first_err:#}); rebuilding tunnel and retrying"
+            );
+            let new_sock = rebuild().await?;
+            let val = op(new_sock.clone()).await.map_err(LinkError::Other)?;
+            Ok((new_sock, val))
+        }
+    }
+}
+
+/// A [`TermIo`] whose underlying transport can be swapped when a live Rex
+/// session reconnects over a rebuilt tunnel.
+struct SwapIo {
+    io: Mutex<Arc<dyn TermIo>>,
+}
+
+impl SwapIo {
+    fn new(io: Arc<dyn TermIo>) -> Self {
+        Self { io: Mutex::new(io) }
+    }
+
+    fn replace(&self, next: Arc<dyn TermIo>) {
+        *self.io.lock().expect("swap io") = next;
+    }
+}
+
+impl TermIo for SwapIo {
+    fn write(&self, data: Vec<u8>) {
+        let io = self.io.lock().expect("swap io").clone();
+        io.write(data);
+    }
+
+    fn resize(&self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
+        let io = self.io.lock().expect("swap io").clone();
+        io.resize(cols, rows, cell_width, cell_height);
     }
 }
 
@@ -1261,5 +1543,104 @@ mod tests {
         mgr.stop(&oc, &host).await;
 
         let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[tokio::test]
+    async fn rex_recovery_rebuilds_when_operation_fails_on_stale_socket() {
+        let rebuilds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rebuilds_c = rebuilds.clone();
+        let (sock, val) = run_with_recovery_using(
+            || async { Ok(PathBuf::from("/tmp/stale.sock")) },
+            || async move {
+                rebuilds_c.fetch_add(1, Ordering::AcqRel);
+                Ok(PathBuf::from("/tmp/rebuilt.sock"))
+            },
+            |sock| async move {
+                if sock == PathBuf::from("/tmp/stale.sock") {
+                    bail!("connection reset");
+                }
+                Ok("ok")
+            },
+            "devbox",
+        )
+        .await
+        .expect("should recover on rebuilt socket");
+
+        assert_eq!(sock, PathBuf::from("/tmp/rebuilt.sock"));
+        assert_eq!(val, "ok");
+        assert_eq!(rebuilds.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn rex_recovery_rebuilds_when_initial_connect_fails() {
+        let rebuilds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rebuilds_c = rebuilds.clone();
+        let (sock, val) = run_with_recovery_using(
+            || async { Err(LinkError::Other(anyhow::anyhow!("stale master"))) },
+            || async move {
+                rebuilds_c.fetch_add(1, Ordering::AcqRel);
+                Ok(PathBuf::from("/tmp/rebuilt.sock"))
+            },
+            |_sock| async move { Ok(42usize) },
+            "devbox",
+        )
+        .await
+        .expect("should recover when initial connect fails");
+
+        assert_eq!(sock, PathBuf::from("/tmp/rebuilt.sock"));
+        assert_eq!(val, 42);
+        assert_eq!(rebuilds.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn rex_recovery_does_not_rebuild_when_not_installed() {
+        let rebuilds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rebuilds_c = rebuilds.clone();
+        let err = run_with_recovery_using(
+            || async { Err(LinkError::NotInstalled) },
+            || async move {
+                rebuilds_c.fetch_add(1, Ordering::AcqRel);
+                Ok(PathBuf::from("/tmp/rebuilt.sock"))
+            },
+            |_sock| async move { Ok(()) },
+            "devbox",
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, LinkError::NotInstalled));
+        assert_eq!(rebuilds.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn swap_io_routes_writes_and_resizes_to_replaced_transport() {
+        #[derive(Default)]
+        struct RecordingIo {
+            writes: Mutex<Vec<Vec<u8>>>,
+            resizes: Mutex<Vec<(u16, u16)>>,
+        }
+        impl TermIo for RecordingIo {
+            fn write(&self, data: Vec<u8>) {
+                self.writes.lock().unwrap().push(data);
+            }
+            fn resize(&self, cols: u16, rows: u16, _cw: u16, _ch: u16) {
+                self.resizes.lock().unwrap().push((cols, rows));
+            }
+        }
+
+        let first = Arc::new(RecordingIo::default());
+        let second = Arc::new(RecordingIo::default());
+        let swap = SwapIo::new(first.clone());
+
+        swap.write(b"a".to_vec());
+        swap.resize(80, 24, 0, 0);
+        swap.replace(second.clone());
+        swap.write(b"b".to_vec());
+        swap.resize(120, 40, 0, 0);
+
+        assert_eq!(*first.writes.lock().unwrap(), vec![b"a".to_vec()]);
+        assert_eq!(*first.resizes.lock().unwrap(), vec![(80, 24)]);
+        assert_eq!(*second.writes.lock().unwrap(), vec![b"b".to_vec()]);
+        assert_eq!(*second.resizes.lock().unwrap(), vec![(120, 40)]);
     }
 }

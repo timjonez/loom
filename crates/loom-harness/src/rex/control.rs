@@ -46,10 +46,11 @@ impl Control {
             "api_revision": API_REVISION,
         });
         conn.send(Message::Text(hello.to_string().into())).await?;
+        let deadline = tokio::time::Instant::now() + ws::CONNECT_TIMEOUT;
         loop {
-            let msg = conn
-                .next()
+            let msg = tokio::time::timeout_at(deadline, conn.next())
                 .await
+                .map_err(|_| anyhow!("timed out waiting for Rex server welcome"))?
                 .ok_or_else(|| anyhow!("Rex server closed before welcome"))??;
             let Message::Text(text) = msg else { continue };
             let v: Value = serde_json::from_str(&text)?;
