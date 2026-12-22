@@ -91,7 +91,7 @@ fun BoardScreen(snackbar: SnackbarHostState, onOpenWorkstream: (String) -> Unit)
                         EmptyState(
                             title = "Can't connect to Loom",
                             body = (state as ConnectionState.Failed).reason,
-                            action = { Button(onClick = { container.unpair() }) { Text("Pair again") } },
+                            action = { Button(onClick = { container.addComputer() }) { Text("Pair again") } },
                         )
                     }
                 }

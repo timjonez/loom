@@ -44,6 +44,7 @@ import androidx.navigation.compose.rememberNavController
 import dev.loom.remote.data.SessionStatus
 import dev.loom.remote.notify.Notifications
 import dev.loom.remote.ui.LoomTheme
+import dev.loom.remote.ui.components.ComputerSwitcher
 import dev.loom.remote.ui.components.ConnectionBanner
 import dev.loom.remote.ui.screens.BoardScreen
 import dev.loom.remote.ui.screens.InboxScreen
@@ -76,8 +77,9 @@ class MainActivity : ComponentActivity() {
             LoomTheme {
                 Surface(Modifier.fillMaxSize()) {
                     val server by container.servers.server.collectAsStateWithLifecycle()
-                    if (server == null) {
-                        PairScreen()
+                    val adding by container.addingComputer.collectAsStateWithLifecycle()
+                    if (server == null || adding) {
+                        PairScreen(onCancel = if (server != null) container::cancelAddComputer else null)
                     } else {
                         AskForNotifications()
                         MainShell(deepLink)
@@ -135,7 +137,7 @@ private fun MainShell(deepLink: MutableStateFlow<DeepLink?>) {
     val state by container.client.state.collectAsStateWithLifecycle()
     val questions by container.repository.questions.collectAsStateWithLifecycle()
     val sessions by container.repository.sessions.collectAsStateWithLifecycle()
-    val serverName = container.servers.server.collectAsStateWithLifecycle().value?.serverName ?: "Loom"
+    val profiles by container.servers.profiles.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val tab = Tabs.firstOrNull { it.route == route }
@@ -157,7 +159,15 @@ private fun MainShell(deepLink: MutableStateFlow<DeepLink?>) {
         topBar = {
             if (tab != null) {
                 Column {
-                    TopAppBar(title = { Text(if (tab.route == Routes.BOARD) serverName else tab.label) })
+                    TopAppBar(
+                        title = {
+                            if (tab.route == Routes.BOARD) {
+                                ComputerSwitcher(profiles, onSwitch = container::switchTo, onAdd = container::addComputer)
+                            } else {
+                                Text(tab.label)
+                            }
+                        },
+                    )
                     ConnectionBanner(state, onRetry = { container.client.reconnectNow() })
                 }
             }

@@ -15,14 +15,18 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Keeps the paired Loom, including its device token, encrypted with a key
- * that never leaves the Android Keystore.
+ * Keeps the paired computers, including their device tokens, encrypted with a
+ * key that never leaves the Android Keystore.
  */
 class ServerStore(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("loom_server", Context.MODE_PRIVATE)
 
-    private val _server = MutableStateFlow(load())
+    private val _profiles = MutableStateFlow(load())
+    val profiles: StateFlow<Profiles> = _profiles.asStateFlow()
+
+    private val _server = MutableStateFlow(_profiles.value.current)
+    /** The computer the app is connected to, or null when nothing is paired. */
     val server: StateFlow<ServerConfig?> = _server.asStateFlow()
 
     private fun key(): SecretKey {
@@ -39,33 +43,35 @@ class ServerStore(context: Context) {
         return gen.generateKey()
     }
 
-    private fun load(): ServerConfig? {
-        val blob = prefs.getString(PREF_BLOB, null) ?: return null
+    private fun load(): Profiles {
+        val blob = prefs.getString(PREF_BLOB, null) ?: return Profiles()
         return try {
             val bytes = Base64.decode(blob, Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORM)
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, IV_LEN))
-            val json = String(cipher.doFinal(bytes, IV_LEN, bytes.size - IV_LEN), Charsets.UTF_8)
-            LoomJson.decodeFromString(ServerConfig.serializer(), json)
+            Profiles.decode(String(cipher.doFinal(bytes, IV_LEN, bytes.size - IV_LEN), Charsets.UTF_8)) ?: Profiles()
         } catch (_: Exception) {
-            null
+            Profiles()
         }
     }
 
-    fun save(config: ServerConfig) {
+    @Synchronized
+    private fun update(change: (Profiles) -> Profiles) {
+        val next = change(_profiles.value)
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        val sealed = cipher.iv + cipher.doFinal(
-            LoomJson.encodeToString(ServerConfig.serializer(), config).toByteArray(Charsets.UTF_8),
-        )
+        val sealed = cipher.iv + cipher.doFinal(Profiles.encode(next).toByteArray(Charsets.UTF_8))
         prefs.edit().putString(PREF_BLOB, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
-        _server.value = config
+        _profiles.value = next
+        _server.value = next.current
     }
 
-    fun clear() {
-        prefs.edit().remove(PREF_BLOB).apply()
-        _server.value = null
-    }
+    /** Saves a freshly paired computer and makes it current. */
+    fun add(config: ServerConfig) = update { it.added(config) }
+
+    fun switchTo(deviceId: String) = update { it.switchedTo(deviceId) }
+
+    fun remove(deviceId: String) = update { it.removed(deviceId) }
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"

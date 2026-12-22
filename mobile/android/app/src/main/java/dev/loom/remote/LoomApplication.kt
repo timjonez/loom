@@ -24,6 +24,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -57,6 +59,11 @@ class AppContainer(private val app: Application) {
     val viewingSessionId = MutableStateFlow<String?>(null)
     private val foreground = MutableStateFlow(false)
 
+    /** True while pairing another computer; pairing owns the connection until it ends. */
+    private val _addingComputer = MutableStateFlow(false)
+    val addingComputer: StateFlow<Boolean> = _addingComputer.asStateFlow()
+    private var shownComputer: String? = null
+
     fun start() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -68,11 +75,12 @@ class AppContainer(private val app: Application) {
             }
         })
 
-        // Stay connected while paired and either on screen or alerting in the background.
+        // Stay connected to the current computer while it's on screen or alerting in the background.
         scope.launch {
-            combine(servers.server, prefs.notifications, foreground) { server, p, fg ->
-                Triple(server, p.background, fg)
-            }.collect { (server, background, fg) ->
+            combine(servers.server, prefs.notifications, foreground, _addingComputer) { server, p, fg, adding ->
+                Connection(server, p.background, fg, adding)
+            }.collect { (server, background, fg, adding) ->
+                if (adding) return@collect
                 when {
                     server == null -> {
                         client.disconnect()
@@ -88,6 +96,12 @@ class AppContainer(private val app: Application) {
                         client.connect(server)
                     }
                     else -> client.disconnect()
+                }
+                if (server?.deviceId != shownComputer) {
+                    // Another computer's sessions and alerts don't belong to this one.
+                    if (shownComputer != null) Notifications.cancelAlerts(app)
+                    shownComputer = server?.deviceId
+                    repository.reset()
                 }
             }
         }
@@ -123,14 +137,28 @@ class AppContainer(private val app: Application) {
         })
     }
 
-    /** Saves a freshly paired Loom; the connection from pairing stays open. */
+    /** Saves a freshly paired Loom and makes it current; the connection from pairing stays open. */
     fun onPaired(config: ServerConfig) {
-        servers.save(config)
+        servers.add(config)
+        _addingComputer.value = false
     }
 
-    fun unpair() {
-        servers.clear()
+    /** Shows pairing on top of the current computer. */
+    fun addComputer() {
+        _addingComputer.value = true
     }
+
+    /** Leaves pairing and reconnects to the current computer. */
+    fun cancelAddComputer() {
+        _addingComputer.value = false
+    }
+
+    fun switchTo(deviceId: String) = servers.switchTo(deviceId)
+
+    /** Forgets a computer; if it was current, the app moves to the next one, or back to pairing. */
+    fun removeComputer(deviceId: String) = servers.remove(deviceId)
 
     val supportsPostNotifications: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    private data class Connection(val server: ServerConfig?, val background: Boolean, val foreground: Boolean, val adding: Boolean)
 }

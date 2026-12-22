@@ -120,6 +120,13 @@ class LoomRepository(
         _loaded.value = false
     }
 
+    /** Drops what was shown for the previous computer, and reloads if already connected to the new one. */
+    fun reset() {
+        pendingRefresh?.cancel()
+        clear()
+        if (client.state.value is ConnectionState.Connected) scope.launch { refreshQuietly() }
+    }
+
     suspend fun workstream(id: String): WorkstreamDetail =
         client.call("workstream.get", buildJsonObject { put("workstream_id", id) })
 

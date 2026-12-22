@@ -73,6 +73,12 @@ object Notifications {
             .setContentIntent(openIntent(context, null, false, 0))
             .build()
 
+    /** Clears every alert, leaving the background connection's notification. */
+    fun cancelAlerts(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.activeNotifications.filter { it.id != SERVICE_ID }.forEach { nm.cancel(it.tag, it.id) }
+    }
+
     fun postAlert(
         context: Context,
         kind: AlertKind,

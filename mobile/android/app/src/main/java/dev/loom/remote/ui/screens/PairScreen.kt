@@ -3,6 +3,7 @@ package dev.loom.remote.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -61,9 +62,12 @@ import kotlinx.coroutines.launch
 
 private enum class PairMode { Welcome, Scan, Manual }
 
-/** Shown until the phone is paired with a Loom desktop. */
+/**
+ * Pairs the phone with a Loom desktop: shown until the first one is paired,
+ * and when adding another. [onCancel] is set when there's a computer to go back to.
+ */
 @Composable
-fun PairScreen() {
+fun PairScreen(onCancel: (() -> Unit)? = null) {
     val context = LocalContext.current
     val container = context.container
     val scope = rememberCoroutineScope()
@@ -92,6 +96,9 @@ fun PairScreen() {
         if (granted) mode = PairMode.Scan else error = "Camera access is needed to scan. You can enter the code by hand instead."
     }
 
+    BackHandler(enabled = !busy && mode != PairMode.Welcome) { mode = PairMode.Welcome }
+    BackHandler(enabled = !busy && mode == PairMode.Welcome && onCancel != null) { onCancel?.invoke() }
+
     CenteredColumn(Modifier.safeDrawingPadding()) {
         when {
             busy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -110,7 +117,9 @@ fun PairScreen() {
                 onCancel = { mode = PairMode.Welcome },
             )
             else -> WelcomePane(
+                adding = onCancel != null,
                 error = error,
+                onCancel = onCancel,
                 onScan = {
                     error = null
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -129,7 +138,7 @@ fun PairScreen() {
 }
 
 @Composable
-private fun WelcomePane(error: String?, onScan: () -> Unit, onManual: () -> Unit) {
+private fun WelcomePane(adding: Boolean, error: String?, onCancel: (() -> Unit)?, onScan: () -> Unit, onManual: () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -140,10 +149,18 @@ private fun WelcomePane(error: String?, onScan: () -> Unit, onManual: () -> Unit
     ) {
         LoomMark(Modifier.size(72.dp))
         Spacer(Modifier.height(20.dp))
-        Text("Loom Remote", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        Text(
+            if (adding) "Add a computer" else "Loom Remote",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Answer agent questions, watch sessions and type into them from your phone, over Tailscale or your local network.",
+            if (adding) {
+                "Pair this phone with another computer running Loom. Switch between computers from the Board's title."
+            } else {
+                "Answer agent questions, watch sessions and type into them from your phone, over Tailscale or your local network."
+            },
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -164,6 +181,10 @@ private fun WelcomePane(error: String?, onScan: () -> Unit, onManual: () -> Unit
         Button(onClick = onScan, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Scan pairing code") }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onManual, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Enter manually") }
+        if (onCancel != null) {
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = onCancel) { Text("Cancel") }
+        }
     }
 }
 

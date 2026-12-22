@@ -9,9 +9,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,11 +39,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.loom.remote.container
 import dev.loom.remote.data.ConnectionState
 import dev.loom.remote.data.NotificationPrefs
+import dev.loom.remote.data.address
 import dev.loom.remote.data.shortFingerprint
 import dev.loom.remote.notify.Notifications
 import dev.loom.remote.ui.components.CenteredColumn
@@ -44,10 +55,10 @@ import dev.loom.remote.ui.components.ConfirmDialog
 fun SettingsScreen() {
     val context = LocalContext.current
     val container = context.container
-    val server by container.servers.server.collectAsStateWithLifecycle()
+    val profiles by container.servers.profiles.collectAsStateWithLifecycle()
     val state by container.client.state.collectAsStateWithLifecycle()
     val prefs by container.prefs.notifications.collectAsStateWithLifecycle()
-    var confirmUnpair by rememberSaveable { mutableStateOf(false) }
+    var confirmRemove by rememberSaveable { mutableStateOf<String?>(null) }
     val canNotify = Notifications.canPost(context)
 
     CenteredColumn {
@@ -58,25 +69,43 @@ fun SettingsScreen() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            SettingsCard("Loom") {
-                val s = server
-                if (s != null) {
-                    InfoRow("Computer", s.serverName)
-                    InfoRow("Address", if (s.host.contains(':')) "[${s.host}]:${s.port}" else "${s.host}:${s.port}", mono = true)
-                    InfoRow("Certificate", shortFingerprint(s.fingerprint), mono = true)
-                    InfoRow(
-                        "Status",
-                        when (val st = state) {
-                            is ConnectionState.Connected -> "Connected · Loom ${st.welcome.loomVersion}"
-                            is ConnectionState.Reconnecting -> "Reconnecting"
-                            is ConnectionState.Failed -> st.reason
-                            ConnectionState.Connecting -> "Connecting"
-                            ConnectionState.Idle -> "Not connected"
-                        },
-                    )
+            SettingsCard("Computers") {
+                val current = profiles.current
+                profiles.computers.forEach { c ->
+                    val isCurrent = c.deviceId == current?.deviceId
+                    ComputerRow(c.serverName, c.address, isCurrent) { container.switchTo(c.deviceId) }
+                    if (isCurrent) {
+                        Column(Modifier.padding(start = 40.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            InfoRow("Certificate", shortFingerprint(c.fingerprint), mono = true)
+                            InfoRow(
+                                "Status",
+                                when (val st = state) {
+                                    is ConnectionState.Connected -> "Connected · Loom ${st.welcome.loomVersion}"
+                                    is ConnectionState.Reconnecting -> "Reconnecting"
+                                    is ConnectionState.Failed -> st.reason
+                                    ConnectionState.Connecting -> "Connecting"
+                                    ConnectionState.Idle -> "Not connected"
+                                },
+                            )
+                            TextButton(
+                                onClick = { confirmRemove = c.deviceId },
+                                contentPadding = PaddingValues(0.dp),
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            ) { Text("Remove this computer") }
+                        }
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = { confirmUnpair = true }) { Text("Unpair this phone") }
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = container::addComputer) {
+                    Icon(Icons.Default.Add, contentDescription = null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add a computer")
+                }
+                Text(
+                    "The app connects to one computer at a time, and only it sends notifications.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             SettingsCard("Notifications") {
@@ -119,16 +148,21 @@ fun SettingsScreen() {
         }
     }
 
-    if (confirmUnpair) {
+    val removing = profiles.computers.firstOrNull { it.deviceId == confirmRemove }
+    if (removing != null) {
+        val next = profiles.removed(removing.deviceId).current
         ConfirmDialog(
-            title = "Unpair this phone?",
-            body = "It forgets this Loom. To also revoke its access, remove it under Remote Control in Loom's Settings.",
-            confirm = "Unpair",
-            onConfirm = {
-                confirmUnpair = false
-                container.unpair()
+            title = "Remove ${removing.serverName}?",
+            body = buildString {
+                append("This phone forgets it. To also revoke the phone's access, remove it under Remote Control in Loom's Settings on that computer.")
+                if (next != null) append(" The app switches to ${next.serverName}.")
             },
-            onDismiss = { confirmUnpair = false },
+            confirm = "Remove",
+            onConfirm = {
+                confirmRemove = null
+                container.removeComputer(removing.deviceId)
+            },
+            onDismiss = { confirmRemove = null },
         )
     }
 }
@@ -142,6 +176,31 @@ private fun SettingsCard(title: String, content: @Composable () -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             content()
+        }
+    }
+}
+
+/** One paired computer; tapping a computer that isn't current switches to it. */
+@Composable
+private fun ComputerRow(name: String, address: String, current: Boolean, onSelect: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .selectable(selected = current, enabled = !current, role = Role.RadioButton, onClick = onSelect)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = current, onClick = null)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                address,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
