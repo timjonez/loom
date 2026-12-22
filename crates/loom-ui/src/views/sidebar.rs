@@ -2,7 +2,7 @@ use crate::app::{LoomApp, Tab};
 use crate::keys::LeaderAction;
 use crate::theme::{Palette, ThemeMode};
 use crate::views::history::paint_history_icon;
-use crate::widgets::primary_button;
+use crate::widgets::{paint_unseen_bubble, primary_button, unseen_idle_summary};
 use eframe::egui::{self, CornerRadius, Margin, Pos2, RichText, Stroke};
 use loom_core::models::SessionStatus;
 
@@ -97,8 +97,10 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         .and_then(|tid| app.ticket(tid))
                         .map(|t| t.external_key.as_str());
 
-                    let resp = egui::Frame::NONE
-                        .fill(if is_open { p.card_hover } else { p.card })
+                    let unseen = app.unseen_idle_count(&u.id);
+                    let fill = if is_open { p.card_hover } else { p.card };
+                    let frame = egui::Frame::NONE
+                        .fill(fill)
                         .stroke(Stroke::new(
                             if is_open { 1.4 } else { 1.0_f32 },
                             if is_open { p.accent } else { p.border_subtle },
@@ -107,6 +109,9 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            if unseen > 0 {
+                                ui.set_max_width(ui.available_width() - 22.0);
+                            }
                             if let Some(key) = ticket_key {
                                 ui.label(
                                     RichText::new(key)
@@ -121,9 +126,12 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                                 )
                                 .truncate(),
                             );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                        });
+                    let mut resp = frame.response.interact(egui::Sense::click());
+                    if unseen > 0 {
+                        paint_unseen_bubble(ui.painter(), resp.rect, Some(unseen), fill, p);
+                        resp = resp.on_hover_text(unseen_idle_summary(unseen));
+                    }
                     if resp.clicked() {
                         open_workstream = Some(u.id.clone());
                     }

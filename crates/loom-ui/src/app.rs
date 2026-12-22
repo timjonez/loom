@@ -436,6 +436,8 @@ pub struct LoomApp {
     pub question_drafts: HashMap<String, QuestionDraft>,
     pub open_workstream_id: Option<String>,
     pub selected_session_id: Option<String>,
+    /// Sessions that finished working while off screen, until the user opens them.
+    pub unseen_idle: HashSet<String>,
     pub graph_selection: GraphSelection,
     pub graph_link_drag: Option<String>,
     pub graph_node_drag: Option<GraphNodeDrag>,
@@ -626,6 +628,7 @@ impl LoomApp {
             question_drafts: HashMap::new(),
             open_workstream_id: None,
             selected_session_id: None,
+            unseen_idle: HashSet::new(),
             graph_selection: GraphSelection::None,
             graph_link_drag: None,
             graph_node_drag: None,
@@ -1260,7 +1263,11 @@ impl LoomApp {
         self.tickets = self.store.list_tickets().unwrap_or_default();
         self.workstreams = self.store.list_workstreams(true).unwrap_or_default();
         self.workstream_links = self.store.list_workstream_links().unwrap_or_default();
-        self.sessions = self.store.list_sessions(None).unwrap_or_default();
+        let before = std::mem::replace(
+            &mut self.sessions,
+            self.store.list_sessions(None).unwrap_or_default(),
+        );
+        update_unseen_idle(&mut self.unseen_idle, &before, &self.sessions);
         self.pending_questions = self
             .store
             .list_questions(Some(QuestionStatus::Pending), None)
@@ -1284,6 +1291,7 @@ impl LoomApp {
             && !self.workstreams.iter().any(|u| &u.id == uid) {
                 self.open_workstream_id = None;
             }
+        self.mark_open_session_seen(self.egui_ctx.input(|i| i.focused));
         self.reload_remote_devices();
     }
 
@@ -1362,7 +1370,32 @@ impl LoomApp {
 
     pub fn select_session(&mut self, sid: &str) {
         self.selected_session_id = Some(sid.to_string());
+        self.unseen_idle.remove(sid);
         self.focus_terminal = true;
+    }
+
+    /// Clears the unseen-idle bubble of the session on screen while the window has focus.
+    pub fn mark_open_session_seen(&mut self, window_focused: bool) {
+        if !window_focused {
+            return;
+        }
+        if let Some(sid) = self.open_session().map(|s| s.id.clone()) {
+            self.unseen_idle.remove(&sid);
+        }
+    }
+
+    pub fn is_unseen_idle(&self, sid: &str) -> bool {
+        self.unseen_idle.contains(sid)
+    }
+
+    /// How many of a workstream's visible sessions have an unseen-idle bubble.
+    pub fn unseen_idle_count(&self, workstream_id: &str) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                s.workstream_id == workstream_id && !s.is_archived() && self.unseen_idle.contains(&s.id)
+            })
+            .count()
     }
 
     /// Opens a workstream's detail modal, selecting `session` or keeping the current
@@ -2882,6 +2915,7 @@ impl LoomApp {
             self.theme_dirty = false;
         }
         self.poll_events();
+        self.mark_open_session_seen(ctx.input(|i| i.focused));
 
         // Before anything reads input, so the leader never reaches a terminal.
         self.handle_leader(&ctx);
@@ -3077,6 +3111,26 @@ pub fn render_fullscreen_session(
         .frame(egui::Frame::NONE.fill(p.bg))
         .show(ui, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
     true
+}
+
+/// Adds sessions that went from working (or needing you) to idle between two
+/// reloads, and drops any that are no longer idle or no longer exist.
+pub(crate) fn update_unseen_idle(unseen: &mut HashSet<String>, before: &[Session], after: &[Session]) {
+    let prior: HashMap<&str, SessionStatus> = before.iter().map(|s| (s.id.as_str(), s.status)).collect();
+    unseen.retain(|sid| {
+        after
+            .iter()
+            .any(|s| &s.id == sid && s.status == SessionStatus::Idle)
+    });
+    for s in after {
+        let was_busy = matches!(
+            prior.get(s.id.as_str()),
+            Some(SessionStatus::Working | SessionStatus::NeedsYou)
+        );
+        if was_busy && s.status == SessionStatus::Idle {
+            unseen.insert(s.id.clone());
+        }
+    }
 }
 
 fn dirs_db_path() -> PathBuf {
@@ -4221,6 +4275,100 @@ mod tests {
         app.delete_session(&s2);
         assert!(app.workstream_sessions(&wid).is_empty());
         assert!(app.selected_session_id.is_none());
+    }
+
+    #[test]
+    fn unseen_idle_tracks_finished_work_until_opened() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().expect("workstream opened");
+        for title in ["Alpha", "Beta"] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let ids: Vec<String> = app.workstream_sessions(&wid).into_iter().map(|s| s.id).collect();
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        app.close_workstream();
+
+        let set_status = |app: &mut LoomApp, sid: &str, status: SessionStatus| {
+            let mut s = app.session(sid).cloned().unwrap();
+            s.status = status;
+            app.store.upsert_session(&s).unwrap();
+            app.reload();
+        };
+
+        // Idle without having worked (a fresh shell, a reattach) isn't news.
+        set_status(&mut app, &a, SessionStatus::Idle);
+        assert!(!app.is_unseen_idle(&a));
+
+        // Working -> idle off screen raises the bubble, on both sessions.
+        set_status(&mut app, &a, SessionStatus::Working);
+        set_status(&mut app, &b, SessionStatus::Working);
+        set_status(&mut app, &a, SessionStatus::Idle);
+        set_status(&mut app, &b, SessionStatus::Idle);
+        assert!(app.is_unseen_idle(&a) && app.is_unseen_idle(&b));
+        assert_eq!(app.unseen_idle_count(&wid), 2);
+        render_all(&mut app);
+
+        // Repeated idle reports keep it; working again drops it.
+        set_status(&mut app, &b, SessionStatus::Idle);
+        assert!(app.is_unseen_idle(&b));
+        set_status(&mut app, &b, SessionStatus::Working);
+        assert!(!app.is_unseen_idle(&b));
+        assert_eq!(app.unseen_idle_count(&wid), 1);
+
+        // Opening the session clears it.
+        app.open_workstream(&wid, Some(&a));
+        assert!(!app.is_unseen_idle(&a));
+        assert_eq!(app.unseen_idle_count(&wid), 0);
+        render_all(&mut app);
+
+        // The session on screen only clears while the window has focus.
+        app.unseen_idle.insert(a.clone());
+        app.mark_open_session_seen(false);
+        assert!(app.is_unseen_idle(&a));
+        app.mark_open_session_seen(true);
+        assert!(!app.is_unseen_idle(&a));
+
+        // Archived sessions don't count toward the workstream's bubble.
+        app.unseen_idle.insert(a.clone());
+        app.close_workstream();
+        app.archive_session(&a);
+        assert_eq!(app.unseen_idle_count(&wid), 0);
+    }
+
+    #[test]
+    fn update_unseen_idle_drops_deleted_and_busy_sessions() {
+        let mk = |id: &str, status: SessionStatus| Session {
+            id: id.into(),
+            workstream_id: "w".into(),
+            host_id: "local".into(),
+            title: id.into(),
+            status,
+            rex_session_id: None,
+            rex_block_id: None,
+            cwd: "/tmp".into(),
+            worktree_path: None,
+            archived_at: None,
+            muted: false,
+            agent_session: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut unseen = HashSet::new();
+        let before = vec![mk("a", SessionStatus::NeedsYou), mk("b", SessionStatus::Working), mk("c", SessionStatus::Finished)];
+        let after = vec![mk("a", SessionStatus::Idle), mk("b", SessionStatus::Idle), mk("c", SessionStatus::Idle)];
+        update_unseen_idle(&mut unseen, &before, &after);
+        assert_eq!(unseen, HashSet::from(["a".to_string(), "b".to_string()]), "only running sessions that finished work");
+
+        let gone = vec![mk("a", SessionStatus::NeedsYou)];
+        update_unseen_idle(&mut unseen, &after, &gone);
+        assert!(unseen.is_empty());
     }
 
     #[test]

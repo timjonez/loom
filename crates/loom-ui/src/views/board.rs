@@ -5,6 +5,7 @@ use crate::trackers;
 use crate::views::chats;
 use crate::widgets::{
     centered_column, empty_state_card, pill_badge, primary_button, search_bar, secondary_button,
+    unseen_bubble, unseen_idle_summary,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{
@@ -291,6 +292,7 @@ fn render_workstream_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, workstr
         .iter()
         .filter(|s| s.status == SessionStatus::NeedsYou)
         .count();
+    let unseen = app.unseen_idle_count(&workstream.id);
     let archived = workstream.status == WorkstreamStatus::Archived;
     let border = if needs_you > 0 { p.needs_you } else { p.border };
 
@@ -320,14 +322,20 @@ fn render_workstream_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, workstr
                 if workstream.muted {
                     pill_badge(ui, "Muted", p.text_muted, p.elevated);
                 }
-                if needs_you > 0 {
+                if needs_you > 0 || unseen > 0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(
-                            ui,
-                            &format!("{needs_you} needs you"),
-                            p.needs_you,
-                            p.needs_you_soft,
-                        );
+                        if unseen > 0 {
+                            unseen_bubble(ui, Some(unseen), p.card, p)
+                                .on_hover_text(unseen_idle_summary(unseen));
+                        }
+                        if needs_you > 0 {
+                            pill_badge(
+                                ui,
+                                &format!("{needs_you} needs you"),
+                                p.needs_you,
+                                p.needs_you_soft,
+                            );
+                        }
                     });
                 }
             });

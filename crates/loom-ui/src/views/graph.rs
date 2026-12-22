@@ -3,8 +3,8 @@ use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::trackers;
 use crate::widgets::{
-    centered_column, danger_button, empty_state_card, pill_badge, primary_button,
-    secondary_button, status_pill,
+    centered_column, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
+    primary_button, secondary_button, status_pill,
 };
 use eframe::egui::epaint::CubicBezierShape;
 use eframe::egui::{
@@ -225,6 +225,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             sess,
             selected || dragging_this,
             resp.hovered(),
+            app.is_unseen_idle(&sess.id),
             zoom,
             p,
         );
@@ -498,12 +499,14 @@ fn text_elided(
     painter.galley(rect.min, galley, color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_satellite(
     painter: &egui::Painter,
     rect: Rect,
     sess: &Session,
     selected: bool,
     hovered: bool,
+    unseen: bool,
     zoom: f32,
     p: &Palette,
 ) {
@@ -540,12 +543,17 @@ fn paint_satellite(
         CornerRadius::same(2),
         status_col,
     );
+    let bubble_w = if unseen {
+        paint_unseen_bubble(painter, rect, None, fill, p).width() + 8.0
+    } else {
+        0.0
+    };
     if zoom < 0.4 {
         return;
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0));
     let x = rect.left() + 12.0 * zoom;
-    let max_w = rect.right() - x - 8.0 * zoom;
+    let max_w = rect.right() - x - 8.0 * zoom - bubble_w;
     text_elided(
         &clip,
         Pos2::new(x, rect.top() + 8.0 * zoom),
