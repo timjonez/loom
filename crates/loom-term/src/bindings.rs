@@ -120,7 +120,7 @@ impl BindingsLayout {
         modifiers: Modifiers,
         terminal_mode: TerminalMode,
     ) -> BindingAction {
-        for (binding, action) in &self.layout {
+        for (binding, action) in self.layout.iter().rev() {
             let is_triggered = binding.target == input
                 && modifiers.matches_exact(binding.modifiers)
                 && terminal_mode.contains(binding.terminal_mode_include)
@@ -335,8 +335,11 @@ fn platform_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
 fn platform_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
     generate_bindings!(
         KeyboardBinding;
+        C,      Modifiers::SHIFT | Modifiers::CTRL;    BindingAction::Copy;
+        V,      Modifiers::SHIFT | Modifiers::CTRL;    BindingAction::Paste;
         C,      Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Copy;
         V,      Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Paste;
+        Insert, Modifiers::CTRL;                       BindingAction::Copy;
         Insert, Modifiers::COMMAND;                    BindingAction::Copy;
         Insert, Modifiers::SHIFT;                      BindingAction::Paste;
     )

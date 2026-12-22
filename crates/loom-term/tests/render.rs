@@ -722,3 +722,130 @@ fn html_with_visible_text_still_pastes_as_text() {
     let expected = format!("\x1b[200~{html}\x1b[201~");
     assert_eq!(io.writes.lock().unwrap().as_slice(), expected.as_bytes());
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_shift_c_with_real_winit_modifiers_copies_instead_of_sending_ctrl_c() {
+    // On Linux and Windows, egui-winit sets BOTH `ctrl` and `command` when Ctrl is held.
+    let mods = egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(
+        &ctx,
+        &mut backend,
+        egui::Modifiers::SHIFT,
+        egui::pos2(9.0, 12.0),
+        egui::pos2(400.0, 12.0),
+    );
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+        ],
+        ..Default::default()
+    };
+    let out = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    let copied = out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    });
+    assert_eq!(copied.as_deref(), Some("hello world"));
+    assert!(io.writes.lock().unwrap().is_empty(), "Ctrl+Shift+C must not send ^C");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_shift_v_with_real_winit_modifiers_requests_paste_instead_of_sending_ctrl_v() {
+    let mods = egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?2004h");
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::Key {
+                key: egui::Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+        ],
+        ..Default::default()
+    };
+    let out = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    let requested = out.viewport_output.values().any(|v| {
+        v.commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+    });
+    assert!(requested, "Ctrl+Shift+V must request clipboard paste");
+    assert!(io.writes.lock().unwrap().is_empty(), "Ctrl+Shift+V must not send ^V");
+}
+
+#[test]
+fn osc52_copies_to_clipboard_regardless_of_answer_queries() {
+    for answer_queries in [true, false] {
+        let ctx = egui::Context::default();
+        let io = Arc::new(Recorder::default());
+        let (mut backend, mut feeder) =
+            TerminalBackend::new(1, ctx.clone(), io.clone(), answer_queries);
+        // "copied via osc52" base64-encoded is "Y29waWVkIHZpYSBvc2M1Mg=="
+        feeder.feed(b"\x1b]52;c;Y29waWVkIHZpYSBvc2M1Mg==\x07");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let out = run_headless(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let view = TerminalView::new(ui, &mut backend);
+                ui.add(view);
+            });
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            copied.as_deref(),
+            Some("copied via osc52"),
+            "answer_queries={answer_queries}"
+        );
+    }
+}
+
+#[test]
+fn multiline_selection_preserves_newlines_and_trims_trailing_cells() {
+    let ctx = egui::Context::default();
+    let io = Arc::new(Recorder::default());
+    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
+    feeder.feed(b"first line\r\nsecond line");
+    mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
+    drag(
+        &ctx,
+        &mut backend,
+        egui::Modifiers::NONE,
+        egui::pos2(9.0, 12.0),
+        egui::pos2(400.0, 32.0),
+    );
+    assert_eq!(backend.selectable_content(), "first line\nsecond line");
+}

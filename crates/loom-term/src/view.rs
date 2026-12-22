@@ -1,6 +1,6 @@
 use alacritty_terminal::index::Point as TerminalGridPoint;
 use alacritty_terminal::term::cell;
-use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::{ClipboardType, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use egui::epaint::RectShape;
 use egui::{CornerRadius, Key};
@@ -91,6 +91,7 @@ impl Widget for TerminalView<'_> {
 
         self.focus(&layout)
             .resize(&layout)
+            .flush_osc52_clipboard(&layout)
             .process_input(&layout, &mut state)
             .show(&mut state, &layout, &painter);
 
@@ -200,6 +201,20 @@ impl<'a> TerminalView<'a> {
             self.font.font_measure(&layout.ctx),
         ));
 
+        self
+    }
+
+    fn flush_osc52_clipboard(self, layout: &Response) -> Self {
+        for (ty, text) in self.backend.take_clipboard_stores() {
+            match ty {
+                ClipboardType::Clipboard => layout.ctx.copy_text(text),
+                ClipboardType::Selection => {
+                    layout
+                        .ctx
+                        .send_cmd(egui::OutputCommand::TextSelectionSettled(text));
+                },
+            }
+        }
         self
     }
 
@@ -394,7 +409,9 @@ impl<'a> TerminalView<'a> {
                         self.backend.process_command(cmd);
                     },
                     InputAction::WriteToClipboard(data) => {
-                        layout.ctx.copy_text(data);
+                        if !data.is_empty() {
+                            layout.ctx.copy_text(data);
+                        }
                     },
                     InputAction::RequestPaste(paste_mods) => {
                         state.pending_paste = Some((current_frame, paste_mods));
