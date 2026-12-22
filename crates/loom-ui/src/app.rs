@@ -2207,6 +2207,31 @@ impl LoomApp {
         });
     }
 
+    /// Delivers already-decoded image bytes (e.g. from an HTML data-URI paste)
+    /// to the session as a temporary file path.
+    pub fn paste_image_bytes(
+        &self,
+        sid: &str,
+        mode: loom_term::TerminalMode,
+        bytes: Vec<u8>,
+        ext: &'static str,
+        ctx: egui::Context,
+    ) {
+        let Some(sess) = self.session(sid).cloned() else {
+            return;
+        };
+        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
+        let mgr = self.manager.clone();
+        let tx = self.ui_tx.clone();
+        let sid = sid.to_string();
+        self.runtime.spawn(async move {
+            crate::clipboard::deliver_bytes_to_session(
+                mgr, sid, host, mode, bytes, ext, tx, ctx,
+            )
+            .await;
+        });
+    }
+
     /// Reads an image from the system clipboard and delivers its path to the
     /// session (or falls back to `^V` when the clipboard has no image).
     pub fn paste_clipboard_image(

@@ -660,3 +660,65 @@ fn ctrl_v_pastes_clipboard_text_instead_of_sending_ctrl_v() {
     });
     assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1b[200~hello\x1b[201~");
 }
+
+#[test]
+fn html_data_uri_image_paste_routes_to_image_callback_instead_of_pty() {
+    let html = "<html><head></head><body><img src=\"data:image/png;base64,\
+        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\" \
+        alt=\"\"></body></html>";
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?2004h");
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+            egui::Event::Paste(html.into()),
+        ],
+        ..Default::default()
+    };
+    let mut empty_paste = None;
+    let mut pasted_image = None;
+    let _ = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend)
+                .set_focus(true)
+                .on_empty_paste(&mut empty_paste)
+                .on_paste_image(&mut pasted_image);
+            ui.add(view);
+        });
+    });
+
+    assert!(
+        io.writes.lock().unwrap().is_empty(),
+        "raw HTML data-URI image must not be written to PTY"
+    );
+    assert!(empty_paste.is_none(), "should not also trigger empty_paste");
+    let (bytes, ext) = pasted_image.expect("should decode image from HTML paste");
+    assert_eq!(ext, "png");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[test]
+fn html_with_visible_text_still_pastes_as_text() {
+    let html = "<html><body>caption <img src=\"data:image/png;base64,\
+        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\">\
+        </body></html>";
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?2004h");
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![egui::Event::Paste(html.into())],
+        ..Default::default()
+    };
+    let mut pasted_image = None;
+    let _ = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend)
+                .set_focus(true)
+                .on_paste_image(&mut pasted_image);
+            ui.add(view);
+        });
+    });
+
+    assert!(pasted_image.is_none());
+    let expected = format!("\x1b[200~{html}\x1b[201~");
+    assert_eq!(io.writes.lock().unwrap().as_slice(), expected.as_bytes());
+}

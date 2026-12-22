@@ -14,6 +14,7 @@ const IMAGE_MIME_EXTS: &[(&str, &str)] = &[
     ("image/png", "png"),
     ("image/jpeg", "jpg"),
     ("image/webp", "webp"),
+    ("image/gif", "gif"),
     ("image/bmp", "bmp"),
     ("image/tiff", "tiff"),
 ];
@@ -51,19 +52,32 @@ fn read_via_wl_paste() -> Option<(Vec<u8>, &'static str)> {
         return None;
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
-    let (mime, ext) = IMAGE_MIME_EXTS.iter().copied().find(|(m, _)| {
+    if let Some((mime, ext)) = IMAGE_MIME_EXTS.iter().copied().find(|(m, _)| {
         types.lines().any(|line| line.trim() == *m)
-    })?;
-
-    let data_out = std::process::Command::new("wl-paste")
-        .args(["--type", mime])
-        .output()
-        .ok()?;
-    if data_out.status.success() && !data_out.stdout.is_empty() {
-        Some((data_out.stdout, ext))
-    } else {
-        None
+    }) {
+        let data_out = std::process::Command::new("wl-paste")
+            .args(["--type", mime])
+            .output()
+            .ok()?;
+        if data_out.status.success() && !data_out.stdout.is_empty() {
+            return Some((data_out.stdout, ext));
+        }
     }
+
+    if types.lines().any(|line| line.trim() == "text/html") {
+        let html_out = std::process::Command::new("wl-paste")
+            .args(["--type", "text/html"])
+            .output()
+            .ok()?;
+        if html_out.status.success() {
+            let html = String::from_utf8_lossy(&html_out.stdout);
+            if let Some(img) = loom_term::extract_html_data_image(&html) {
+                return Some(img);
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -73,10 +87,21 @@ fn read_via_xclip() -> Option<(Vec<u8>, &'static str)> {
         .output()
         .ok()?;
     if out.status.success() && !out.stdout.is_empty() {
-        Some((out.stdout, "png"))
-    } else {
-        None
+        return Some((out.stdout, "png"));
     }
+
+    let html_out = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "text/html", "-o"])
+        .output()
+        .ok()?;
+    if html_out.status.success() {
+        let html = String::from_utf8_lossy(&html_out.stdout);
+        if let Some(img) = loom_term::extract_html_data_image(&html) {
+            return Some(img);
+        }
+    }
+
+    None
 }
 
 fn read_via_arboard() -> Option<(Vec<u8>, &'static str)> {

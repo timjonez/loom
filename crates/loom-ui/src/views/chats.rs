@@ -408,6 +408,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
             match terminal {
                 Some(term) => {
                     let mut empty_paste_mods: Option<egui::Modifiers> = None;
+                    let mut pasted_image: Option<(Vec<u8>, &'static str)> = None;
                     let mode = {
                         let mut backend = term.backend.lock().expect("terminal backend");
                         let size = ui.available_size();
@@ -424,7 +425,8 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                                         font_type: egui::FontId::monospace(13.0),
                                     }))
                                     .set_focus(app.focus_terminal)
-                                    .on_empty_paste(&mut empty_paste_mods);
+                                    .on_empty_paste(&mut empty_paste_mods)
+                                    .on_paste_image(&mut pasted_image);
                                 if ui.add(view).has_focus() {
                                     app.terminal_focused = true;
                                 }
@@ -432,7 +434,9 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         backend.last_content().terminal_mode
                     };
                     app.focus_terminal = false;
-                    if let Some(mods) = empty_paste_mods {
+                    if let Some((bytes, ext)) = pasted_image {
+                        app.paste_image_bytes(&sess.id, mode, bytes, ext, ui.ctx().clone());
+                    } else if let Some(mods) = empty_paste_mods {
                         app.paste_clipboard_image(&sess.id, mode, mods, ui.ctx().clone());
                     }
                     let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
