@@ -39,6 +39,7 @@ impl Chord {
             && self.cmd == modifiers.mac_cmd
     }
 
+    #[cfg(test)]
     pub fn modifiers(&self) -> Modifiers {
         Modifiers {
             alt: self.alt,
@@ -309,7 +310,7 @@ impl LeaderState {
 /// While the leader is pending, lists what each key does.
 pub fn render_leader_hint(ctx: &egui::Context, p: &Palette, leader: &Chord) {
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::new("leader_hint"))
+    egui::Area::new(egui::Id::unique("leader_hint"))
         .order(egui::Order::Tooltip)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(screen.center().x, screen.bottom() - 24.0))

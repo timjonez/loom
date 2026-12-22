@@ -266,7 +266,7 @@ pub fn searchable_filter_dropdown(
         Some(v) => format!("{prefix}: {v}"),
         None => format!("{prefix}: {all_label}"),
     };
-    let query_id = egui::Id::new((id, "dropdown_search_query"));
+    let query_id = egui::Id::unique((id, "dropdown_search_query"));
     let show_search = options.len() + pinned_options.len() > 6;
 
     let mut combo = egui::ComboBox::from_id_salt(id)

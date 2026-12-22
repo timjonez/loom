@@ -160,7 +160,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         }
         let resp = ui.interact(
             rect,
-            egui::Id::new(("graph_sat", &sess.id)),
+            egui::Id::unique(("graph_sat", &sess.id)),
             Sense::click_and_drag(),
         );
         let hc_world = hub_world_centers
@@ -254,7 +254,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         }
         let resp = ui.interact(
             rect,
-            egui::Id::new(("graph_hub", &workstream.id)),
+            egui::Id::unique(("graph_hub", &workstream.id)),
             Sense::click_and_drag(),
         );
         if resp.drag_started_by(PointerButton::Primary) {

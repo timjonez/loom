@@ -402,7 +402,7 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
 
     let mut close = false;
 
-    let overlay_resp = egui::Area::new(egui::Id::new("workstream_detail_overlay"))
+    let overlay_resp = egui::Area::new(egui::Id::unique("workstream_detail_overlay"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .constrain(false)

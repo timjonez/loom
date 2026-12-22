@@ -596,7 +596,7 @@ fn render_dir_browser_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
 
     show_modal_ordered(ctx, "Choose Directory", 520.0, egui::Order::Foreground, &mut open, |ui| {
         let b = &mut app.dir_browser;
-        let input_id = egui::Id::new("dir_browser_query");
+        let input_id = egui::Id::unique("dir_browser_query");
         let focused = ui.memory(|m| m.has_focus(input_id));
         let mut scroll_to_highlight = false;
         if focused {
