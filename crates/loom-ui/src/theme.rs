@@ -184,8 +184,8 @@ pub fn dark_palette() -> Palette {
         accent,
         accent_soft: with_alpha(accent, 34),
         on_accent: Color32::from_rgb(13, 14, 18),
-        needs_you: Color32::from_rgb(250, 145, 48),
-        needs_you_soft: Color32::from_rgba_unmultiplied(250, 145, 48, 36),
+        needs_you: Color32::from_rgb(250, 130, 48),
+        needs_you_soft: Color32::from_rgba_unmultiplied(250, 130, 48, 36),
         ready: Color32::from_rgb(45, 200, 180),
         ready_soft: Color32::from_rgba_unmultiplied(45, 200, 180, 32),
         working: Color32::from_rgb(76, 163, 255),
@@ -194,8 +194,8 @@ pub fn dark_palette() -> Palette {
         finished_soft: Color32::from_rgba_unmultiplied(56, 204, 138, 30),
         failed: Color32::from_rgb(240, 82, 82),
         failed_soft: Color32::from_rgba_unmultiplied(240, 82, 82, 34),
-        idle: Color32::from_rgb(167, 139, 250),
-        idle_soft: Color32::from_rgba_unmultiplied(167, 139, 250, 32),
+        idle: Color32::from_rgb(240, 206, 78),
+        idle_soft: Color32::from_rgba_unmultiplied(240, 206, 78, 32),
         dot_grid: Color32::from_rgba_unmultiplied(68, 74, 92, 95),
         scrim: Color32::from_black_alpha(165),
         shadow: Color32::from_black_alpha(140),
@@ -205,12 +205,12 @@ pub fn dark_palette() -> Palette {
 
 pub fn light_palette() -> Palette {
     let accent = Color32::from_rgb(214, 93, 24);
-    let needs_you = Color32::from_rgb(196, 92, 10);
+    let needs_you = Color32::from_rgb(196, 82, 10);
     let ready = Color32::from_rgb(13, 132, 118);
     let working = Color32::from_rgb(29, 106, 214);
     let finished = Color32::from_rgb(22, 130, 82);
     let failed = Color32::from_rgb(206, 44, 44);
-    let idle = Color32::from_rgb(110, 68, 201);
+    let idle = Color32::from_rgb(154, 114, 0);
     Palette {
         is_light: true,
         bg: Color32::from_rgb(244, 246, 250),
@@ -363,12 +363,25 @@ fn dark_palette_from_omarchy(c: &OmarchyColors) -> Palette {
     let accent = ensure_contrast(c.accent, card, c.bright_blue, Color32::WHITE, 3.2);
     let on_accent = best_contrast_text(accent, bg, text);
 
-    let needs_you = ensure_contrast(c.orange, card, c.bright_yellow, Color32::WHITE, 3.2);
     let ready = ensure_contrast(c.cyan, card, c.bright_cyan, Color32::WHITE, 3.2);
     let working = ensure_contrast(c.blue, card, c.bright_blue, Color32::WHITE, 3.2);
     let finished = ensure_contrast(c.green, card, c.bright_green, Color32::WHITE, 3.2);
     let failed = ensure_contrast(c.red, card, c.bright_red, Color32::WHITE, 3.2);
-    let idle = ensure_contrast(c.magenta, card, c.bright_magenta, Color32::WHITE, 3.2);
+    let idle = distinct_idle_color(
+        c,
+        working,
+        card,
+        c.bright_yellow,
+        Color32::WHITE,
+        Color32::from_rgb(240, 206, 78),
+        3.2,
+    );
+    let needs_you_base = if color_distance(c.orange, c.yellow) >= 55.0 {
+        c.orange
+    } else {
+        mix_color(c.red, c.yellow, 0.45)
+    };
+    let needs_you = ensure_contrast(needs_you_base, card, c.bright_yellow, Color32::WHITE, 3.2);
 
     Palette {
         is_light: false,
@@ -459,12 +472,25 @@ fn light_palette_from_omarchy(c: &OmarchyColors) -> Palette {
     let accent = ensure_contrast(c.accent, card, text, Color32::BLACK, 3.6);
     let on_accent = best_contrast_text(accent, Color32::WHITE, text);
 
-    let needs_you = ensure_contrast(c.orange, card, text, Color32::BLACK, 3.4);
     let ready = ensure_contrast(c.cyan, card, text, Color32::BLACK, 3.4);
     let working = ensure_contrast(c.blue, card, text, Color32::BLACK, 3.4);
     let finished = ensure_contrast(c.green, card, text, Color32::BLACK, 3.4);
     let failed = ensure_contrast(c.red, card, text, Color32::BLACK, 3.4);
-    let idle = ensure_contrast(c.magenta, card, text, Color32::BLACK, 3.4);
+    let idle = distinct_idle_color(
+        c,
+        working,
+        card,
+        text,
+        Color32::BLACK,
+        Color32::from_rgb(154, 114, 0),
+        3.4,
+    );
+    let needs_you_base = if color_distance(c.orange, c.yellow) >= 55.0 {
+        c.orange
+    } else {
+        mix_color(c.red, c.yellow, 0.45)
+    };
+    let needs_you = ensure_contrast(needs_you_base, card, text, Color32::BLACK, 3.4);
 
     Palette {
         is_light: true,
@@ -618,6 +644,46 @@ fn best_contrast_text(bg: Color32, cand_a: Color32, cand_b: Color32) -> Color32 
     }
 }
 
+/// Weighted RGB perceptual distance (redmean approximation, `0.0..=~765.0`).
+fn color_distance(a: Color32, b: Color32) -> f32 {
+    let rmean = (a.r() as f32 + b.r() as f32) * 0.5;
+    let dr = a.r() as f32 - b.r() as f32;
+    let dg = a.g() as f32 - b.g() as f32;
+    let db = a.b() as f32 - b.b() as f32;
+    (((2.0 + rmean / 256.0) * dr * dr)
+        + 4.0 * dg * dg
+        + ((2.0 + (255.0 - rmean) / 256.0) * db * db))
+        .sqrt()
+}
+
+/// Picks a warm `idle` color from an Omarchy theme that stays clearly distinct from
+/// `working` even in desaturated or monochrome themes.
+fn distinct_idle_color(
+    c: &OmarchyColors,
+    working: Color32,
+    card: Color32,
+    pull_primary: Color32,
+    pull_fallback: Color32,
+    warm_fallback: Color32,
+    min_ratio: f32,
+) -> Color32 {
+    const MIN_WORKING_IDLE_DISTANCE: f32 = 110.0;
+    let primary = ensure_contrast(c.yellow, card, pull_primary, pull_fallback, min_ratio);
+    if color_distance(working, primary) >= MIN_WORKING_IDLE_DISTANCE {
+        return primary;
+    }
+    let candidates = [
+        primary,
+        ensure_contrast(c.bright_yellow, card, pull_primary, pull_fallback, min_ratio),
+        ensure_contrast(c.orange, card, pull_primary, pull_fallback, min_ratio),
+        ensure_contrast(warm_fallback, card, pull_primary, pull_fallback, min_ratio),
+    ];
+    candidates
+        .into_iter()
+        .max_by(|a, b| color_distance(working, *a).total_cmp(&color_distance(working, *b)))
+        .unwrap_or(primary)
+}
+
 /// Nudges `fg` toward `pull_primary` (then `pull_fallback`) until it reaches
 /// `min_ratio` contrast against `bg`, preserving hue whenever possible.
 fn ensure_contrast(
@@ -759,9 +825,103 @@ mod tests {
             assert!(contrast_ratio(p.text_secondary, p.card) >= 4.5);
             assert!(contrast_ratio(p.text_muted, p.card) >= 3.8);
             assert!(contrast_ratio(p.on_accent, p.accent) >= 3.0);
+            assert!(contrast_ratio(p.working, p.card) >= 3.2);
+            assert!(contrast_ratio(p.idle, p.card) >= 3.2);
+            assert!(
+                color_distance(p.working, p.idle) >= 150.0,
+                "working ({:?}) and idle ({:?}) should be clearly distinct",
+                p.working,
+                p.idle
+            );
         }
         assert!(!dark_palette().is_light);
         assert!(light_palette().is_light);
+    }
+
+    #[test]
+    fn omarchy_palettes_keep_working_and_idle_distinct() {
+        // Muted pastel dark theme where blue and magenta are nearly identical
+        // and no separate `orange` key is defined.
+        let pastel_dark = parse_colors_toml(
+            r##"
+            mode = "dark"
+            background = "#12151b"
+            lighter_background = "#292d3b"
+            foreground = "#d8dee9"
+            red = "#bf616a"
+            green = "#a3be8c"
+            yellow = "#ebcb8b"
+            blue = "#abbcda"
+            magenta = "#baacd1"
+            cyan = "#66cccc"
+            "##,
+            None,
+        )
+        .unwrap();
+        let p_dark = palette_from_omarchy(&pastel_dark);
+        assert!(
+            color_distance(p_dark.working, p_dark.idle) >= 110.0,
+            "working ({:?}) and idle ({:?}) too close",
+            p_dark.working,
+            p_dark.idle
+        );
+        assert!(
+            color_distance(p_dark.idle, p_dark.needs_you) >= 50.0,
+            "idle ({:?}) and needs_you ({:?}) too close when orange is omitted",
+            p_dark.idle,
+            p_dark.needs_you
+        );
+
+        // Monochrome dark theme where blue and yellow are both neutral gray.
+        let mono_dark = parse_colors_toml(
+            r##"
+            mode = "dark"
+            background = "#111111"
+            lighter_background = "#222222"
+            foreground = "#dddddd"
+            red = "#888888"
+            green = "#999999"
+            yellow = "#a0a0a0"
+            blue = "#9e9e9e"
+            magenta = "#a2a2a2"
+            cyan = "#aaaaaa"
+            "##,
+            None,
+        )
+        .unwrap();
+        let p_mono = palette_from_omarchy(&mono_dark);
+        assert!(
+            color_distance(p_mono.working, p_mono.idle) >= 110.0,
+            "monochrome fallback failed to separate working ({:?}) and idle ({:?})",
+            p_mono.working,
+            p_mono.idle
+        );
+        assert!(contrast_ratio(p_mono.idle, p_mono.card) >= 3.2);
+
+        // Light Omarchy theme.
+        let light_theme = parse_colors_toml(
+            r##"
+            mode = "light"
+            background = "#eff1f5"
+            foreground = "#4c4f69"
+            red = "#d20f39"
+            green = "#40a02b"
+            yellow = "#df8e1d"
+            blue = "#1e66f5"
+            magenta = "#8839ef"
+            cyan = "#179299"
+            "##,
+            None,
+        )
+        .unwrap();
+        let p_light = palette_from_omarchy(&light_theme);
+        assert!(
+            color_distance(p_light.working, p_light.idle) >= 110.0,
+            "light working ({:?}) and idle ({:?}) too close",
+            p_light.working,
+            p_light.idle
+        );
+        assert!(contrast_ratio(p_light.idle, p_light.card) >= 3.4);
     }
 
     #[test]
@@ -793,6 +953,14 @@ mod tests {
                 "{}: low on_accent contrast ({:.2})",
                 info.slug,
                 contrast_ratio(p.on_accent, p.accent)
+            );
+            assert!(
+                color_distance(p.working, p.idle) >= 110.0,
+                "{}: working ({:?}) and idle ({:?}) too close ({:.1})",
+                info.slug,
+                p.working,
+                p.idle,
+                color_distance(p.working, p.idle)
             );
         }
     }
