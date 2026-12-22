@@ -17,6 +17,7 @@ use crate::backend::{LinkAction, MouseButton, SelectionType};
 use crate::bindings::Binding;
 use crate::bindings::{BindingAction, BindingsLayout, InputKind};
 use crate::font::TerminalFont;
+use crate::paste::extract_html_data_image;
 use crate::theme::TerminalTheme;
 use crate::types::Size;
 
@@ -73,6 +74,7 @@ pub struct TerminalView<'a> {
     theme: TerminalTheme,
     bindings_layout: BindingsLayout,
     empty_paste: Option<&'a mut Option<Modifiers>>,
+    paste_image: Option<&'a mut Option<(Vec<u8>, &'static str)>>,
 }
 
 impl Widget for TerminalView<'_> {
@@ -113,6 +115,7 @@ impl<'a> TerminalView<'a> {
             theme: TerminalTheme::default(),
             bindings_layout: BindingsLayout::new(),
             empty_paste: None,
+            paste_image: None,
         }
     }
 
@@ -121,6 +124,17 @@ impl<'a> TerminalView<'a> {
     #[inline]
     pub fn on_empty_paste(mut self, target: &'a mut Option<Modifiers>) -> Self {
         self.empty_paste = Some(target);
+        self
+    }
+
+    /// Receives decoded `(bytes, ext)` when `egui::Event::Paste` carries an
+    /// HTML-wrapped data-URI image (e.g. copied from MS Teams or a browser).
+    #[inline]
+    pub fn on_paste_image(
+        mut self,
+        target: &'a mut Option<(Vec<u8>, &'static str)>,
+    ) -> Self {
+        self.paste_image = Some(target);
         self
     }
 
@@ -205,6 +219,7 @@ impl<'a> TerminalView<'a> {
             return self;
         }
         let mut empty_paste = self.empty_paste.take();
+        let mut paste_image = self.paste_image.take();
         let current_frame = layout.ctx.cumulative_frame_nr();
 
         if let Some(pos) = layout.hover_pos() {
@@ -228,7 +243,13 @@ impl<'a> TerminalView<'a> {
                     if has_focus {
                         state.paste_or_v_pressed = true;
                         state.pending_paste = None;
-                        input_actions.push(process_paste_event(&text, self.backend));
+                        if let Some(out) = paste_image.as_deref_mut()
+                            && let Some(img) = extract_html_data_image(&text)
+                        {
+                            *out = Some(img);
+                        } else {
+                            input_actions.push(process_paste_event(&text, self.backend));
+                        }
                     }
                 },
                 egui::Event::PasteImage(_) => {

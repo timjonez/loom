@@ -2363,6 +2363,7 @@ version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "egui",
  "open",
  "portable-pty",
