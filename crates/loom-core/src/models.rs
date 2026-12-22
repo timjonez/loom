@@ -270,6 +270,22 @@ pub struct QuestionAnswer {
     pub custom_text: Option<String>,
 }
 
+/// A phone or other client paired with Loom Remote Control. Only a hash of
+/// its token is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing, default)]
+    pub token_hash: String,
+    #[serde(default)]
+    pub last_seen_at: Option<i64>,
+    #[serde(default)]
+    pub last_ip: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// A structured question queued by an agent session for the user to answer in
 /// the Inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

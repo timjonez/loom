@@ -451,6 +451,41 @@ impl SessionManager {
         )
     }
 
+    /// The visible screen of a live session, as styled text.
+    pub fn screen_snapshot(&self, session_id: &str) -> Option<loom_term::snapshot::ScreenSnapshot> {
+        let live = self.terminal(session_id)?;
+        let backend = live.backend.lock().expect("terminal backend");
+        Some(backend.screen_snapshot())
+    }
+
+    /// Resizes a live session's terminal for a remote viewer, holding that
+    /// size until [`Self::release_remote_size`] or someone types in Loom's own
+    /// view of it.
+    pub fn set_remote_size(&self, session_id: &str, owner: u64, cols: u16, rows: u16) -> Result<()> {
+        let Some(live) = self.terminal(session_id) else {
+            bail!("session {session_id} has no live terminal");
+        };
+        live.backend
+            .lock()
+            .expect("terminal backend")
+            .set_size_override(owner, cols, rows);
+        self.bus.ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Gives `owner`'s hold on a session's terminal size back to Loom.
+    pub fn release_remote_size(&self, session_id: &str, owner: u64) {
+        if let Some(live) = self.terminal(session_id)
+            && live
+                .backend
+                .lock()
+                .expect("terminal backend")
+                .release_size_override(owner)
+        {
+            self.bus.ctx.request_repaint();
+        }
+    }
+
     fn emit(&self, sid: &str, ev: HarnessEvent) {
         self.bus.emit(sid, ev);
     }

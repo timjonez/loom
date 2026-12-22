@@ -23,6 +23,7 @@ See [`docs/plans/workstreams.md`](docs/plans/workstreams.md) and [`docs/plans/na
 - **Terminals**: Each session opens your login shell in an embedded terminal, in the session's worktree or directory, with `LOOM_SESSION_ID`, `LOOM_WORKSTREAM_ID` and `LOOM_CONTROL_SOCK` set (reverse-forwarded over Loom's shared SSH connection for SSH hosts). Start whatever agent you want in it; Loom doesn't launch harnesses for you. It does remember which agent session ran there, when that's known for certain: Claude Code's own per-process record, an Antigravity presence lock, or a `--resume`/`--session` id on the agent's command line (Linux hosts; OpenCode started without `--session` can't be identified). Restoring an archived session resumes that agent session (`claude --resume`, `opencode --session`, `agy --resume`), or opens a blank terminal when none is known. Sessions run inside [Rex](https://www.superlogical.com/rex/) sessions, locally or on SSH hosts, so they keep running when Loom closes and Loom reattaches on startup. Status (working, idle, needs you) comes from the Program Status Protocol (OSC 7501), which `claude`, `opencode` and `agy` report themselves. Hosts without Rex fall back to a plain PTY (`ssh -t` for remote hosts) that ends when Loom closes. **Post Summary** sends the last screen of a stopped session's terminal to Linear/Huly as a code block. Drag to highlight text and copy it with **Ctrl+Shift+C**. When the program captures the mouse (Claude Code, opencode), plain clicks and drags go to it, and **Shift+drag** (or Shift+double/triple-click) highlights text, as in other terminals. Press **Fullscreen** in a session's header to make its terminal fill the whole window; press it again to go back.
 - **Keyboard**: Keys go to whatever has focus, and Loom itself has no other shortcuts: Esc, F11, Ctrl+X and Alt combinations (sent as Esc plus the key) all reach the session. To reach Loom, press the leader (**Ctrl+Space** by default, changeable in Settings or `~/.config/loom/keys.json`), then **q** to close whatever is on top (a dialog, the workstream, a ticket), **f** for fullscreen, **n** for a new workstream or **h** for session history. Press the leader twice to send it to the session. Search boxes in dialogs still use Up/Down, Tab and Enter to pick from their list.
 - **Notifications**: Desktop notifications (`notify-send`) when a session needs you, is ready for its next prompt, or its terminal exits on its own. Click one to bring Loom forward with that session open. Turn each kind on or off in **Settings → Notifications** (saved in `~/.config/loom/notifications.json`); by default Loom skips the session you're already looking at. **Mute** a single session from its header, or a whole workstream from its card menu or **Edit…**.
+- **Remote Control (Android)**: Drive this Loom from your phone over Tailscale or your LAN, with no cloud relay. Turn it on in **Settings → Remote Control** (or `loom remote on`), press **Pair a phone**, and scan the QR code with the **Loom Remote** Android app (`mobile/android`). Pair it with as many computers as you like and switch between them from the Board's title; it connects to one at a time. The app shows the Board, opens any session's live terminal (sized for the phone while you're on it, or at the computer's size with pinch and double-tap zoom, with a key bar for Esc, Ctrl+C, Tab, Shift+Tab, arrows, Enter and quick `1`/`2`/`3` answers, a prompt box, and a lock for view-only), starts and stops sessions, creates workstreams, and answers Inbox questions. While a phone sizes a terminal, the desktop shows it narrower with a **sized for phone** badge; type or click in it on the computer to take it back. While it stays connected in the background it notifies you when a session needs you, an agent asks a question, a session is ready, or a terminal ends, following your mutes. The connection is TLS with the desktop's self-signed certificate pinned from the QR code. Each phone gets its own token, which you can revoke under **Settings → Remote Control** or with `loom remote revoke`. Loom must stay running on the computer. See [`docs/remote-protocol.md`](docs/remote-protocol.md).
 - **Archive**: Stops running sessions, optionally posts a workstream summary to the ticket, and removes session worktrees. Worktrees with uncommitted or unpushed work are kept unless you explicitly force removal.
 - **Tracker**: Issue sync through tracker plugins. Linear (GraphQL) and self-hosted Huly are built in. One plugin is active at a time, and its settings live under `plugins.<id>` in `~/.config/loom/trackers.json`. Older flat settings files are migrated when loaded. Sync runs in the background every `sync_interval_minutes` (default 10; `0` disables it). Each ticket row has Start/Open workstream. See [Tracker plugins](#tracker-plugins).
 - **Hosts**: Automatic `~/.ssh/config` host discovery, `rex` availability checks, and one-click `rex server install ssh://...`.
@@ -61,6 +62,23 @@ packaging/debian/build.sh
 ## Run
 ```bash
 cargo run -p loom-ui
+```
+
+## Android app
+The Loom Remote app lives in `mobile/android` (Kotlin and Jetpack Compose, Android 10+). Signed APKs are attached to `v*` releases by [`.github/workflows/android.yml`](.github/workflows/android.yml). To build it yourself, install the Android SDK and JDK 17 or newer:
+
+```bash
+cd mobile/android
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+To work on the app without the desktop GUI, run a gateway with seeded workstreams and live shells. In the app, choose **Enter manually** and use `10.0.2.2:7520` from the emulator, plus the printed code:
+
+```bash
+cargo run -p loom-remote --example dev_server
+# A second "computer", for trying the switcher:
+cargo run -p loom-remote --example dev_server -- 127.0.0.1:7521 laptop
 ```
 
 ## Tracker plugins

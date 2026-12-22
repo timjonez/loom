@@ -29,7 +29,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     );
                     ui.label(
                         RichText::new(
-                            "Manage appearance, notifications, keyboard, SSH hosts, Rex servers, and issue tracker credentials in one place.",
+                            "Manage appearance, notifications, Remote Control, keyboard, SSH hosts, Rex servers, and issue tracker credentials in one place.",
                         )
                         .size(12.5)
                         .color(p.text_muted),
@@ -43,6 +43,10 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     ui.add_space(16.0);
 
                     render_notifications_section(app, ui, p);
+
+                    ui.add_space(16.0);
+
+                    crate::views::remote::render_remote_section(app, ui, p);
 
                     ui.add_space(16.0);
 

@@ -10,6 +10,7 @@ chrono.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 loom-core = { path = "../loom-core" }
 loom-harness = { path = "../loom-harness" }
+loom-remote = { path = "../loom-remote" }
 loom-tracker = { path = "../loom-tracker" }
 loom-tracker-huly = { path = "../loom-tracker-huly" }
 loom-tracker-linear = { path = "../loom-tracker-linear" }

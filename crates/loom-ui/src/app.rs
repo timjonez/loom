@@ -26,7 +26,10 @@ use loom_core::store::SqliteStore;
 use loom_core::worktree::{
     WorktreeState, create_session_worktree, inspect_session_worktree, remove_session_worktree,
 };
-use loom_harness::control::{ControlServerHandle, start_control_server};
+use loom_core::models::RemoteDevice;
+use loom_harness::control::{ControlApi, ControlServerHandle, serve_control_socket};
+use loom_remote::qr::QrMatrix;
+use loom_remote::{PairingInfo, RemoteControlMethods, RemoteController, RemoteSettings};
 use loom_harness::manager::{HarnessEvent, SessionManager};
 use loom_harness::notify::{Attention, NotificationSettings};
 use loom_harness::rex::link::server_socket;
@@ -387,6 +390,28 @@ pub struct AddHostForm {
     pub error: Option<String>,
 }
 
+/// Settings → Remote Control inputs and what it's showing.
+#[derive(Default)]
+pub struct RemoteForm {
+    /// Empty for automatic.
+    pub bind_input: String,
+    pub port_input: String,
+    pub devices: Vec<RemoteDevice>,
+    pub pairing: Option<(PairingInfo, QrMatrix)>,
+    pub pending_revoke_id: Option<String>,
+    pub error: Option<String>,
+}
+
+impl RemoteForm {
+    fn from_settings(s: &RemoteSettings) -> Self {
+        Self {
+            bind_input: s.bind_address.clone().unwrap_or_default(),
+            port_input: s.port.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct QuestionDraft {
     pub selected_ids: Vec<String>,
@@ -489,6 +514,9 @@ pub struct LoomApp {
     omarchy_stamp: Option<OmarchyStamp>,
     omarchy_last_poll: Instant,
     control_server: Option<ControlServerHandle>,
+    /// Remote Control for the Android app; `None` until the control API starts.
+    pub remote: Option<Arc<RemoteController>>,
+    pub remote_form: RemoteForm,
     egui_ctx: egui::Context,
     theme_dirty: bool,
     #[cfg(test)]
@@ -534,7 +562,18 @@ impl LoomApp {
             ctx.request_repaint();
         });
         let _guard = self.runtime.enter();
-        match start_control_server(path.clone(), self.manager.clone(), on_change) {
+        let api = ControlApi::new(path.clone(), self.manager.clone(), on_change.clone());
+        let remote = RemoteController::new(
+            api.clone(),
+            self.runtime.handle().clone(),
+            &dirs_config_dir(),
+            on_change,
+        );
+        api.set_extension(Some(Arc::new(RemoteControlMethods(remote.clone()))));
+        self.remote_form = RemoteForm::from_settings(&remote.settings());
+        self.remote = Some(remote);
+        self.reload_remote_devices();
+        match serve_control_socket(api) {
             Ok(handle) => {
                 tracing::info!("control socket listening at {}", handle.path().display());
                 self.control_server = Some(handle);
@@ -658,6 +697,8 @@ impl LoomApp {
             omarchy_stamp: None,
             omarchy_last_poll: Instant::now(),
             control_server: None,
+            remote: None,
+            remote_form: RemoteForm::default(),
             egui_ctx: ctx,
             theme_dirty: true,
             #[cfg(test)]
@@ -1244,6 +1285,78 @@ impl LoomApp {
             && !self.workstreams.iter().any(|u| &u.id == uid) {
                 self.open_workstream_id = None;
             }
+        self.reload_remote_devices();
+    }
+
+    // ---- remote control ----
+
+    /// Re-reads paired devices, and closes the pairing QR code once it's used.
+    fn reload_remote_devices(&mut self) {
+        let Some(remote) = &self.remote else { return };
+        let before: HashSet<String> = self.remote_form.devices.iter().map(|d| d.id.clone()).collect();
+        self.remote_form.devices = remote.devices().unwrap_or_default();
+        if self.remote_form.pairing.is_some() && remote.current_pairing().is_none() {
+            self.remote_form.pairing = None;
+            if let Some(new) = self.remote_form.devices.iter().find(|d| !before.contains(&d.id)) {
+                self.status_banner = Some(format!("Paired {} with Remote Control", new.name));
+            }
+        }
+    }
+
+    pub fn remote_set_enabled(&mut self, enabled: bool) {
+        let Some(remote) = self.remote.clone() else { return };
+        self.remote_form.pairing = None;
+        self.remote_form.error = remote.set_enabled(enabled).err().map(|e| format!("{e:#}"));
+    }
+
+    /// Applies the listen address and port inputs and restarts Remote Control.
+    pub fn remote_apply_address(&mut self) {
+        let Some(remote) = self.remote.clone() else { return };
+        let port: u16 = match self.remote_form.port_input.trim().parse() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.remote_form.error = Some("The port must be a number from 1 to 65535".into());
+                return;
+            }
+        };
+        let bind = self.remote_form.bind_input.trim();
+        if !bind.is_empty() && bind.parse::<std::net::IpAddr>().is_err() {
+            self.remote_form.error = Some(format!("{bind} isn't an IP address"));
+            return;
+        }
+        let mut s = remote.settings();
+        s.port = port;
+        s.bind_address = (!bind.is_empty()).then(|| bind.to_string());
+        self.remote_form.pairing = None;
+        self.remote_form.error = remote.update_settings(s).err().map(|e| format!("{e:#}"));
+    }
+
+    pub fn remote_begin_pairing(&mut self) {
+        let Some(remote) = self.remote.clone() else { return };
+        match remote
+            .begin_pairing()
+            .and_then(|info| QrMatrix::encode(&info.uri).map(|qr| (info, qr)))
+        {
+            Ok(pair) => {
+                self.remote_form.pairing = Some(pair);
+                self.remote_form.error = None;
+            }
+            Err(e) => self.remote_form.error = Some(format!("{e:#}")),
+        }
+    }
+
+    pub fn remote_cancel_pairing(&mut self) {
+        if let Some(remote) = &self.remote {
+            remote.cancel_pairing();
+        }
+        self.remote_form.pairing = None;
+    }
+
+    pub fn remote_revoke(&mut self, device_id: &str) {
+        let Some(remote) = self.remote.clone() else { return };
+        self.remote_form.pending_revoke_id = None;
+        self.remote_form.error = remote.revoke(device_id).err().map(|e| format!("{e:#}"));
+        self.reload_remote_devices();
     }
 
     // ---- navigation ----
@@ -2968,6 +3081,12 @@ fn dirs_db_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/loom/loom.db"))
         .unwrap_or_else(|| PathBuf::from("/tmp/loom.db"))
+}
+
+fn dirs_config_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/loom"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/loom-config"))
 }
 
 fn dirs_theme_cfg_path() -> PathBuf {

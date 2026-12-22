@@ -146,6 +146,14 @@ pub struct TerminalBackend {
     size: TerminalSize,
     io: Arc<dyn TermIo>,
     last_content: RenderableContent,
+    size_override: Option<SizeOverride>,
+}
+
+/// A size set by a remote viewer, such as a paired phone. While it's held the
+/// view's layout doesn't resize the terminal; releasing it restores [restore].
+struct SizeOverride {
+    owner: u64,
+    restore: (u16, u16),
 }
 
 /// Feeds a terminal's output into its emulator from any thread.
@@ -219,9 +227,54 @@ impl TerminalBackend {
                 size: terminal_size,
                 io,
                 last_content: initial_content,
+                size_override: None,
             },
             feeder,
         )
+    }
+
+    /// Resizes the terminal for a remote viewer identified by `owner`, and
+    /// keeps that size until [`Self::release_size_override`] or
+    /// [`Self::reclaim_size`]. A later owner takes over the override.
+    pub fn set_size_override(&mut self, owner: u64, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let mut term = self.term.lock();
+        let restore = match &self.size_override {
+            Some(o) => o.restore,
+            None => (term.columns() as u16, term.screen_lines() as u16),
+        };
+        self.size_override = Some(SizeOverride { owner, restore });
+        self.io.resize(cols, rows, self.size.cell_width, self.size.cell_height);
+        term.resize(TermSize::new(cols as usize, rows as usize));
+    }
+
+    /// Drops `owner`'s override and restores the size from before it.
+    /// Returns false when `owner` doesn't hold it.
+    pub fn release_size_override(&mut self, owner: u64) -> bool {
+        if self.size_override.as_ref().is_none_or(|o| o.owner != owner) {
+            return false;
+        }
+        self.reclaim_size();
+        true
+    }
+
+    /// Takes the size back from any remote viewer, as when someone types in
+    /// the local view.
+    pub fn reclaim_size(&mut self) {
+        let Some(o) = self.size_override.take() else {
+            return;
+        };
+        let (cols, rows) = o.restore;
+        if cols > 0 && rows > 0 {
+            self.io.resize(cols, rows, self.size.cell_width, self.size.cell_height);
+            self.term.lock().resize(TermSize::new(cols as usize, rows as usize));
+        }
+    }
+
+    pub fn has_size_override(&self) -> bool {
+        self.size_override.is_some()
     }
 
     /// Up to `max_lines` lines of the screen and scrollback, ending at the
@@ -246,6 +299,13 @@ impl TerminalBackend {
             out.push('\n');
         }
         out
+    }
+
+    /// The visible screen as styled text, for remote viewers.
+    pub fn screen_snapshot(&self) -> crate::snapshot::ScreenSnapshot {
+        let mut snap = crate::snapshot::snapshot(&self.term.lock());
+        snap.remote_sized = self.size_override.is_some();
+        snap
     }
 
     pub fn process_command(&mut self, cmd: BackendCommand) {
@@ -524,6 +584,9 @@ impl TerminalBackend {
         layout_size: Size,
         font_size: Size,
     ) {
+        if self.size_override.is_some() {
+            return;
+        }
         // The feeder can resize the emulator to a remote terminal's size, so
         // the grid is checked too, not just the layout.
         if layout_size == self.size.layout_size
@@ -698,5 +761,75 @@ impl EventListener for EventProxy {
             },
             _ => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod size_override_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingIo(Mutex<Vec<(u16, u16)>>);
+
+    impl TermIo for RecordingIo {
+        fn write(&self, _data: Vec<u8>) {}
+        fn resize(&self, cols: u16, rows: u16, _w: u16, _h: u16) {
+            self.0.lock().unwrap().push((cols, rows));
+        }
+    }
+
+    fn backend() -> (TerminalBackend, TermFeeder, Arc<RecordingIo>) {
+        let io = Arc::new(RecordingIo::default());
+        let (b, f) = TerminalBackend::new(1, egui::Context::default(), io.clone(), false);
+        (b, f, io)
+    }
+
+    fn grid(b: &TerminalBackend) -> (usize, usize) {
+        let s = b.screen_snapshot();
+        (s.cols, s.rows)
+    }
+
+    #[test]
+    fn a_remote_size_holds_until_its_owner_releases_it() {
+        let (mut b, mut feeder, io) = backend();
+        feeder.resize(120, 40);
+
+        b.set_size_override(7, 50, 20);
+        assert_eq!(grid(&b), (50, 20));
+        assert!(b.screen_snapshot().remote_sized);
+        assert_eq!(io.0.lock().unwrap().last(), Some(&(50, 20)));
+
+        // The local view's layout doesn't win while the phone holds the size.
+        b.process_command(BackendCommand::Resize(Size::new(800.0, 600.0), Size::new(8.0, 16.0)));
+        assert_eq!(grid(&b), (50, 20));
+
+        assert!(!b.release_size_override(8), "only the owner releases it");
+        assert!(b.release_size_override(7));
+        assert_eq!(grid(&b), (120, 40));
+        assert!(!b.screen_snapshot().remote_sized);
+        assert_eq!(io.0.lock().unwrap().last(), Some(&(120, 40)));
+    }
+
+    #[test]
+    fn a_new_owner_keeps_the_original_size_to_restore() {
+        let (mut b, mut feeder, _io) = backend();
+        feeder.resize(120, 40);
+        b.set_size_override(1, 50, 20);
+        b.set_size_override(2, 60, 25);
+        assert!(!b.release_size_override(1));
+        b.reclaim_size();
+        assert_eq!(grid(&b), (120, 40));
+        assert!(!b.has_size_override());
+    }
+
+    #[test]
+    fn the_local_view_resizes_again_after_reclaiming() {
+        let (mut b, mut feeder, _io) = backend();
+        feeder.resize(120, 40);
+        b.set_size_override(1, 50, 20);
+        b.reclaim_size();
+        b.process_command(BackendCommand::Resize(Size::new(800.0, 640.0), Size::new(8.0, 16.0)));
+        assert_eq!(grid(&b), (100, 40));
     }
 }

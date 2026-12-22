@@ -269,6 +269,14 @@ pub struct SessionSendParams {
     pub enter: bool,
 }
 
+/// Raw input for a session's terminal, sent as-is (no Enter is added), for
+/// keys such as Esc (`"\u001b"`), Ctrl+C (`"\u0003"`) or arrows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInputParams {
+    pub session_id: String,
+    pub data: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionWaitParams {
     pub session_ids: Vec<String>,

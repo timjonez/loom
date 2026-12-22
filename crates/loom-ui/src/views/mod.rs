@@ -4,6 +4,7 @@ pub mod graph;
 pub mod history;
 pub mod modals;
 pub mod next;
+pub mod remote;
 pub mod settings;
 pub mod sidebar;
 pub mod tracker;

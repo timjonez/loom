@@ -2,7 +2,7 @@ use crate::agent::AgentSession;
 use crate::history::HistoryAgent;
 use crate::layout::GraphPositions;
 use crate::models::{
-    Host, HostKind, Question, QuestionAnswer, QuestionOption, QuestionStatus, Session,
+    Host, HostKind, Question, QuestionAnswer, QuestionOption, QuestionStatus, RemoteDevice, Session,
     SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus,
 };
 use anyhow::{Context, Result, bail};
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -113,6 +113,20 @@ CREATE TABLE IF NOT EXISTS questions (
 CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_questions_session ON questions(session_id);
 "#;
+
+const REMOTE_DEVICE_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS remote_device (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    last_seen_at INTEGER,
+    last_ip TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
+const REMOTE_DEVICE_COLS: &str = "id, name, token_hash, last_seen_at, last_ip, created_at, updated_at";
 
 const QUESTION_COLS: &str = "id, session_id, workstream_id, prompt, context, options, multi_select, allow_custom, status, answer, created_at, answered_at";
 
@@ -749,6 +763,65 @@ impl SqliteStore {
         )?;
         Ok(updated)
     }
+
+    // ---- remote devices ----
+
+    pub fn insert_remote_device(&self, d: &RemoteDevice) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            &format!("INSERT INTO remote_device ({REMOTE_DEVICE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+            params![d.id, d.name, d.token_hash, d.last_seen_at, d.last_ip, d.created_at, d.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_remote_devices(&self) -> Result<Vec<RemoteDevice>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {REMOTE_DEVICE_COLS} FROM remote_device ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], map_remote_device)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn remote_device_by_token_hash(&self, token_hash: &str) -> Result<Option<RemoteDevice>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            &format!("SELECT {REMOTE_DEVICE_COLS} FROM remote_device WHERE token_hash = ?1"),
+            params![token_hash],
+            map_remote_device,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Records that the device just connected from `ip`.
+    pub fn touch_remote_device(&self, id: &str, ip: Option<&str>, now: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE remote_device SET last_seen_at = ?1, last_ip = ?2, updated_at = ?1 WHERE id = ?3",
+            params![now, ip, id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` when a device was removed.
+    pub fn delete_remote_device(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        Ok(conn.execute("DELETE FROM remote_device WHERE id = ?1", params![id])? > 0)
+    }
+}
+
+fn map_remote_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteDevice> {
+    Ok(RemoteDevice {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        token_hash: r.get(2)?,
+        last_seen_at: r.get(3)?,
+        last_ip: r.get(4)?,
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
 }
 
 fn map_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<Question> {
@@ -867,6 +940,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(SESSIONS_SQL)?;
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(QUESTIONS_SQL)?;
+        tx.execute_batch(REMOTE_DEVICE_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     } else if version == 1 {
@@ -1027,6 +1101,15 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version == 10 {
         let tx = conn.transaction()?;
         tx.execute_batch(QUESTIONS_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 11;")?;
+        tx.commit()?;
+    }
+
+    // v12: devices paired with Remote Control.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 11 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(REMOTE_DEVICE_SQL)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
@@ -1735,5 +1818,57 @@ mod tests {
         assert_eq!(got.answer, Some(ans));
         assert_eq!(got.answered_at, Some(200));
         assert!(store.list_questions(Some(QuestionStatus::Pending), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v11_to_v12_adds_remote_device() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA user_version = 11;").unwrap();
+        migrate(&mut conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 12);
+        assert!(table_has_column(&conn, "remote_device", "token_hash").unwrap());
+        assert!(table_has_column(&conn, "remote_device", "updated_at").unwrap());
+    }
+
+    #[test]
+    fn remote_device_round_trip_touch_and_delete() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let d = RemoteDevice {
+            id: "d-1".into(),
+            name: "Pixel".into(),
+            token_hash: "abc".into(),
+            last_seen_at: None,
+            last_ip: None,
+            created_at: 10,
+            updated_at: 10,
+        };
+        store.insert_remote_device(&d).unwrap();
+        assert_eq!(store.remote_device_by_token_hash("abc").unwrap(), Some(d.clone()));
+        assert_eq!(store.remote_device_by_token_hash("nope").unwrap(), None);
+
+        store.touch_remote_device("d-1", Some("100.64.0.2"), 50).unwrap();
+        let got = &store.list_remote_devices().unwrap()[0];
+        assert_eq!(got.last_seen_at, Some(50));
+        assert_eq!(got.last_ip.as_deref(), Some("100.64.0.2"));
+        assert_eq!(got.updated_at, 50);
+
+        assert!(store.delete_remote_device("d-1").unwrap());
+        assert!(!store.delete_remote_device("d-1").unwrap());
+        assert!(store.list_remote_devices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_device_token_is_not_serialized() {
+        let d = RemoteDevice {
+            id: "d-1".into(),
+            name: "Pixel".into(),
+            token_hash: "secret".into(),
+            last_seen_at: None,
+            last_ip: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(!serde_json::to_string(&d).unwrap().contains("secret"));
     }
 }

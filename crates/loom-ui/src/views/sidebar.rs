@@ -76,7 +76,9 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         ui.add_space(6.0);
 
         // Reserve space at bottom for Settings button
-        let list_h = (ui.available_height() - 48.0).max(80.0);
+        let remote_on = app.remote.as_ref().is_some_and(|r| r.settings().enabled);
+        let bottom_h = if remote_on { 72.0 } else { 48.0 };
+        let list_h = (ui.available_height() - bottom_h).max(80.0);
         egui::ScrollArea::vertical()
             .max_height(list_h)
             .show(ui, |ui| {
@@ -196,6 +198,7 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             if cycle_theme {
                 app.cycle_theme_mode();
             }
+            remote_indicator(ui, app, p);
         });
     });
 
@@ -256,6 +259,44 @@ fn nav_row(
         app.tab = tab;
         app.close_workstream();
     }
+}
+
+/// A line above Settings while Remote Control is on, like Claude Code's
+/// `/rc` indicator. Opens Settings when clicked.
+fn remote_indicator(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
+    let Some(remote) = &app.remote else { return };
+    if !remote.settings().enabled {
+        return;
+    }
+    let status = remote.status();
+    let n = status.connections.len();
+    let (dot, text) = if !status.listening {
+        (p.failed, "Remote Control stopped".to_string())
+    } else if n == 0 {
+        (p.accent, "Remote Control on".to_string())
+    } else if n == 1 {
+        (p.finished, format!("Remote · {}", status.connections[0].device_name))
+    } else {
+        (p.finished, format!("Remote · {n} phones"))
+    };
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 3.5, dot);
+            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.text_secondary)).truncate());
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(status.address.map_or_else(
+            || status.error.unwrap_or_else(|| "Remote Control".into()),
+            |a| format!("Listening on {a}"),
+        ));
+    if resp.clicked() {
+        app.tab = Tab::Settings;
+    }
+    ui.add_space(4.0);
 }
 
 fn history_nav_row(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
