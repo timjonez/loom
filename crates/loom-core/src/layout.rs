@@ -1,18 +1,34 @@
-//! Hub-and-satellite layout: each workstream is a hub with its sessions arranged
-//! in a ring around it. Linked workstreams are placed next to each other.
+//! Hub-and-satellite layout: each workstream is a hub with its sessions stacked
+//! in a column underneath it. Sessions can be placed freely; ones lined up in a
+//! contiguous column are drawn as a stack with a shared trunk connector.
+//! Linked workstreams are placed next to each other.
 
 use crate::models::{Session, Workstream, WorkstreamLink, WorkstreamLinkKind};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::f32::consts::{PI, TAU};
 
 pub const HUB_W: f32 = 220.0;
 pub const HUB_H: f32 = 84.0;
 pub const SAT_W: f32 = 180.0;
 pub const SAT_H: f32 = 52.0;
 
-const SAT_GAP: f32 = 16.0;
+/// Vertical gap between stacked session cards.
+const SAT_GAP: f32 = 12.0;
+/// Distance between the centers of neighbouring cards in a stack.
+pub const STACK_STEP: f32 = SAT_H + SAT_GAP;
+/// Gap between the hub's bottom edge and the first stacked card.
+const STACK_TOP_GAP: f32 = 20.0;
+/// How far the default stack's cards are indented from the hub's left edge.
+const STACK_INDENT: f32 = 28.0;
+/// Horizontal offset of the default stack column's center from the hub center.
+pub const STACK_DX: f32 = -HUB_W * 0.5 + STACK_INDENT + SAT_W * 0.5;
+/// Distance of a stack's trunk line to the left of its cards.
+const TRUNK_INSET: f32 = 14.0;
+
 const CLEARANCE: f32 = 24.0;
-const CELL_MARGIN: f32 = 40.0;
+const COL_GAP: f32 = 72.0;
+const ROW_GAP: f32 = 56.0;
+const LINK_BULGE: f32 = 48.0;
+const EPS: f32 = 0.5;
 
 #[derive(Debug, Clone)]
 pub struct HubNode {
@@ -55,51 +71,185 @@ pub struct GraphLayout {
     pub hubs: Vec<HubNode>,
     pub satellites: Vec<SatelliteNode>,
     pub links: Vec<LinkEdge>,
+    /// World-space line segments joining each hub to its sessions.
+    pub connectors: Vec<[[f32; 2]; 2]>,
     pub width: f32,
     pub height: f32,
 }
 
-/// Minimum ring radius that keeps satellites clear of the hub, and wide
-/// enough that neighbouring satellites never overlap.
-fn ring_radius(n: usize) -> f32 {
-    let min_r = HUB_W * 0.5 + SAT_W * 0.5 + CLEARANCE;
-    if n < 2 {
-        return min_r;
-    }
-    let chord = SAT_W + SAT_GAP;
-    min_r.max(chord / (2.0 * (PI / n as f32).sin()))
+/// Offset from the hub center of the `k`th slot in the default stack.
+pub fn stack_slot(k: usize) -> [f32; 2] {
+    [
+        STACK_DX,
+        HUB_H * 0.5 + STACK_TOP_GAP + SAT_H * 0.5 + k as f32 * STACK_STEP,
+    ]
 }
 
-fn angular_distance(a: f32, b: f32) -> f32 {
-    let d = (a - b).rem_euclid(TAU);
-    d.min(TAU - d)
+fn sats_overlap(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() < SAT_W - EPS && (a[1] - b[1]).abs() < SAT_H - EPS
 }
 
-/// Rotation for a ring of `n` satellites that keeps them as far as possible
-/// from the directions of the hub's workstream links, so link lines don't run
-/// through session cards. With no links, satellites sit on the diagonals,
-/// leaving the lanes to grid neighbours clear.
-fn ring_offset(n: usize, link_dirs: &[f32]) -> f32 {
-    let base = PI * 0.25;
-    if n == 0 || link_dirs.is_empty() {
-        return base;
+fn overlaps_hub(off: [f32; 2]) -> bool {
+    off[0].abs() < (HUB_W + SAT_W) * 0.5 && off[1].abs() < (HUB_H + SAT_H) * 0.5
+}
+
+/// A sibling session of the one being dragged: its offset from the hub, and
+/// whether the user placed it (unplaced ones reflow in the default stack).
+#[derive(Debug, Clone, Copy)]
+pub struct Sibling {
+    pub offset: [f32; 2],
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snap {
+    pub offset: [f32; 2],
+    /// Top and bottom of the column guide when snapped into a column, as hub offsets.
+    pub guide: Option<([f32; 2], [f32; 2])>,
+}
+
+/// Snaps a dragged session's raw hub offset into line with its siblings'
+/// columns (or the default stack under the hub), then into a free slot
+/// directly above or below the column's cards. `threshold` is in world units.
+pub fn snap_satellite(raw: [f32; 2], siblings: &[Sibling], threshold: f32) -> Snap {
+    let column_x = siblings
+        .iter()
+        .map(|s| s.offset[0])
+        .chain([STACK_DX])
+        .map(|x| (x, (raw[0] - x).abs()))
+        .filter(|&(_, d)| d <= threshold)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(x, _)| x);
+    let Some(cx) = column_x else {
+        return Snap { offset: raw, guide: None };
+    };
+
+    let members: Vec<&Sibling> = siblings
+        .iter()
+        .filter(|s| (s.offset[0] - cx).abs() < EPS)
+        .collect();
+    let mut candidates: Vec<f32> = members
+        .iter()
+        .flat_map(|m| [m.offset[1] - STACK_STEP, m.offset[1] + STACK_STEP])
+        .collect();
+    if (cx - STACK_DX).abs() < EPS {
+        candidates.extend((0..=siblings.len()).map(|k| stack_slot(k)[1]));
     }
-    let step = TAU / n as f32;
-    const SAMPLES: usize = 48;
-    let mut best = (base, f32::MIN);
-    for i in 0..SAMPLES {
-        let off = base + step * i as f32 / SAMPLES as f32;
-        let score = (0..n)
-            .flat_map(|k| {
-                let a = off + step * k as f32;
-                link_dirs.iter().map(move |&d| angular_distance(a, d))
-            })
-            .fold(f32::MAX, f32::min);
-        if score > best.1 + 1e-4 {
-            best = (off, score);
+    // Unpinned siblings reflow around the dropped card, so only pinned ones block a slot.
+    let free = |y: f32| {
+        !overlaps_hub([cx, y])
+            && !siblings
+                .iter()
+                .any(|s| s.pinned && sats_overlap(s.offset, [cx, y]))
+    };
+    let y = candidates
+        .into_iter()
+        .filter(|&y| (raw[1] - y).abs() <= STACK_STEP * 0.5 && free(y))
+        .min_by(|a, b| (raw[1] - a).abs().total_cmp(&(raw[1] - b).abs()))
+        .unwrap_or(raw[1]);
+
+    let (top, bottom) = members
+        .iter()
+        .map(|m| m.offset[1])
+        .chain([y])
+        .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let gx = cx - SAT_W * 0.5 - TRUNK_INSET;
+    Snap {
+        offset: [cx, y],
+        guide: Some(([gx, top - SAT_H * 0.5], [gx, bottom + SAT_H * 0.5])),
+    }
+}
+
+/// Cubic bezier control points `[p0, c1, c2, p3]` for a link between two hubs.
+/// Links leave and enter through the hubs' side edges so they stay clear of
+/// the session stacks hanging below each hub.
+pub fn link_route(from: [f32; 2], to: [f32; 2]) -> [[f32; 2]; 4] {
+    let hw = HUB_W * 0.5;
+    let dx = to[0] - from[0];
+    if dx.abs() < HUB_W {
+        let p0 = [from[0] + hw, from[1]];
+        let p3 = [to[0] + hw, to[1]];
+        let x = p0[0].max(p3[0]) + LINK_BULGE;
+        return [p0, [x, p0[1]], [x, p3[1]], p3];
+    }
+    let s = dx.signum();
+    let p0 = [from[0] + s * hw, from[1]];
+    let p3 = [to[0] - s * hw, to[1]];
+    let k = ((p3[0] - p0[0]).abs() * 0.5).max(40.0);
+    [p0, [p0[0] + s * k, p0[1]], [p3[0] - s * k, p3[1]], p3]
+}
+
+/// Point where the ray from `center` toward `toward` exits a box of `half` size.
+fn box_edge(center: [f32; 2], toward: [f32; 2], half: [f32; 2]) -> [f32; 2] {
+    let d = [toward[0] - center[0], toward[1] - center[1]];
+    let tx = if d[0].abs() > 1e-6 { half[0] / d[0].abs() } else { f32::INFINITY };
+    let ty = if d[1].abs() > 1e-6 { half[1] / d[1].abs() } else { f32::INFINITY };
+    let t = tx.min(ty).min(1.0);
+    if !t.is_finite() {
+        return center;
+    }
+    [center[0] + d[0] * t, center[1] + d[1] * t]
+}
+
+/// Connector segments (hub-relative) for one workstream's sessions. Cards that
+/// form a contiguous column hang off a trunk to their left; cards in the
+/// default stack position hook the trunk straight up into the hub. Everything
+/// else gets a direct line from the hub.
+fn connectors_for(offsets: &[[f32; 2]]) -> Vec<[[f32; 2]; 2]> {
+    let hub_half = [HUB_W * 0.5, HUB_H * 0.5];
+    let sat_half = [SAT_W * 0.5, SAT_H * 0.5];
+    let direct = |off: [f32; 2]| {
+        [
+            box_edge([0.0, 0.0], off, hub_half),
+            box_edge(off, [0.0, 0.0], sat_half),
+        ]
+    };
+
+    let mut columns: Vec<(f32, Vec<f32>)> = Vec::new();
+    for &[x, y] in offsets {
+        match columns.iter_mut().find(|(cx, _)| (cx - x).abs() < EPS) {
+            Some((_, ys)) => ys.push(y),
+            None => columns.push((x, vec![y])),
         }
     }
-    best.0
+
+    let mut out = Vec::new();
+    for (x, mut ys) in columns {
+        ys.sort_by(f32::total_cmp);
+        let mut runs: Vec<Vec<f32>> = Vec::new();
+        for y in ys {
+            match runs.last_mut() {
+                Some(run) if y - run[run.len() - 1] <= STACK_STEP + EPS => run.push(y),
+                _ => runs.push(vec![y]),
+            }
+        }
+        let trunk_x = x - SAT_W * 0.5 - TRUNK_INSET;
+        for run in runs {
+            let top = run[0];
+            let bottom = run[run.len() - 1];
+            let below_hub = top - SAT_H * 0.5 > HUB_H * 0.5;
+            let under_hub = below_hub && trunk_x.abs() < HUB_W * 0.5 - 8.0;
+            if run.len() == 1 && !((x - STACK_DX).abs() < EPS && below_hub) {
+                out.push(direct([x, top]));
+                continue;
+            }
+            if under_hub {
+                out.push([[trunk_x, HUB_H * 0.5], [trunk_x, bottom]]);
+            } else {
+                let nearest = run
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (x * x + a * a).total_cmp(&(x * x + b * b)))
+                    .unwrap_or(top);
+                out.push(direct([x, nearest]));
+                out.push([[trunk_x, top], [trunk_x, bottom]]);
+            }
+            for y in run {
+                out.push([[trunk_x, y], [x - SAT_W * 0.5, y]]);
+            }
+        }
+    }
+    out
 }
 
 /// Orders workstreams so that linked workstreams are adjacent: connected components in
@@ -179,20 +329,67 @@ pub fn layout_with_positions(
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     }
 
-    let max_radius = workstreams
-        .iter()
-        .map(|u| ring_radius(by_workstream.get(u.id.as_str()).map_or(0, Vec::len)))
-        .fold(0.0_f32, f32::max);
-    let cell = 2.0 * (max_radius + SAT_W * 0.5) + CELL_MARGIN;
-
     let ordered = order_workstreams(workstreams, links);
+
+    // Satellite offsets relative to each hub center: user-placed sessions keep
+    // their offset, the rest fill the default stack in creation order, skipping
+    // slots a placed session already covers.
+    let sat_offsets: HashMap<&str, Vec<(&Session, [f32; 2])>> = ordered
+        .iter()
+        .map(|workstream| {
+            let sats = by_workstream
+                .get(workstream.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let pinned: Vec<[f32; 2]> = sats
+                .iter()
+                .filter_map(|s| positions.satellites.get(&s.id).copied())
+                .collect();
+            let mut slot = 0usize;
+            let offsets = sats
+                .iter()
+                .map(|&s| {
+                    let off = positions.satellites.get(&s.id).copied().unwrap_or_else(|| {
+                        while pinned.iter().any(|&p| sats_overlap(p, stack_slot(slot))) {
+                            slot += 1;
+                        }
+                        slot += 1;
+                        stack_slot(slot - 1)
+                    });
+                    (s, off)
+                })
+                .collect();
+            (workstream.id.as_str(), offsets)
+        })
+        .collect();
+
+    // Grid of uniform-width columns; each row is as tall as its tallest stack.
     let cols = (ordered.len() as f32).sqrt().ceil().max(1.0) as usize;
     let rows = ordered.len().div_ceil(cols);
+    let cell_w = HUB_W + COL_GAP;
+    let cluster_height = |id: &str| -> f32 {
+        sat_offsets[id]
+            .iter()
+            .map(|&(_, off)| off[1] + SAT_H * 0.5)
+            .fold(HUB_H * 0.5, f32::max)
+            + HUB_H * 0.5
+    };
+    let mut row_heights = vec![HUB_H; rows];
+    for (i, workstream) in ordered.iter().enumerate() {
+        let r = i / cols;
+        row_heights[r] = row_heights[r].max(cluster_height(workstream.id.as_str()));
+    }
+    let tallest = row_heights.iter().copied().fold(HUB_H, f32::max);
+    let row_top = |row: usize| -> f32 {
+        (0..row)
+            .map(|r| row_heights.get(r).copied().unwrap_or(tallest) + ROW_GAP)
+            .sum()
+    };
     let grid_center = |slot: usize| -> [f32; 2] {
         let (row, col) = (slot / cols, slot % cols);
         [
-            col as f32 * cell + cell * 0.5,
-            row as f32 * cell + cell * 0.5,
+            col as f32 * cell_w + cell_w * 0.5,
+            ROW_GAP * 0.5 + row_top(row) + HUB_H * 0.5,
         ]
     };
 
@@ -200,54 +397,6 @@ pub fn layout_with_positions(
     for (i, workstream) in ordered.iter().enumerate() {
         default_centers.insert(workstream.id.as_str(), grid_center(i));
     }
-
-    // Compute each workstream's satellite offsets relative to its hub center first,
-    // using default grid centers for ring rotation so dragging a linked hub moves
-    // its satellite cluster rigidly instead of spinning it mid-drag.
-    let sat_offsets: HashMap<&str, Vec<(&Session, [f32; 2])>> = ordered
-        .iter()
-        .map(|workstream| {
-            let default_center = default_centers[workstream.id.as_str()];
-            let link_dirs: Vec<f32> = links
-                .iter()
-                .filter_map(|l| {
-                    let other = if l.from_workstream_id == workstream.id {
-                        &l.to_workstream_id
-                    } else if l.to_workstream_id == workstream.id {
-                        &l.from_workstream_id
-                    } else {
-                        return None;
-                    };
-                    let o = default_centers.get(other.as_str())?;
-                    Some((o[1] - default_center[1]).atan2(o[0] - default_center[0]))
-                })
-                .collect();
-
-            let sats = by_workstream
-                .get(workstream.id.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let n = sats.len();
-            let r = ring_radius(n);
-            let offset = ring_offset(n, &link_dirs);
-            let offsets = sats
-                .iter()
-                .enumerate()
-                .map(|(k, &s)| {
-                    let off = positions
-                        .satellites
-                        .get(&s.id)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            let angle = offset + TAU * k as f32 / n as f32;
-                            [r * angle.cos(), r * angle.sin()]
-                        });
-                    (s, off)
-                })
-                .collect();
-            (workstream.id.as_str(), offsets)
-        })
-        .collect();
 
     // Place pinned hubs first, then keep unpositioned hubs in their natural grid
     // slots whenever clear, and move any blocked unpositioned hubs to the first
@@ -325,19 +474,28 @@ pub fn layout_with_positions(
 
     let mut hubs = Vec::with_capacity(ordered.len());
     let mut satellites = Vec::new();
+    let mut connectors = Vec::new();
     for workstream in &ordered {
         let center = centers[workstream.id.as_str()];
         hubs.push(HubNode {
             workstream_id: workstream.id.clone(),
             center,
         });
-        for &(s, off) in &sat_offsets[workstream.id.as_str()] {
+        let sats = &sat_offsets[workstream.id.as_str()];
+        for &(s, off) in sats {
             satellites.push(SatelliteNode {
                 session_id: s.id.clone(),
                 workstream_id: workstream.id.clone(),
                 center: [center[0] + off[0], center[1] + off[1]],
             });
         }
+        let offsets: Vec<[f32; 2]> = sats.iter().map(|&(_, off)| off).collect();
+        connectors.extend(connectors_for(&offsets).into_iter().map(|[a, b]| {
+            [
+                [center[0] + a[0], center[1] + a[1]],
+                [center[0] + b[0], center[1] + b[1]],
+            ]
+        }));
     }
 
     let links = links
@@ -361,8 +519,9 @@ pub fn layout_with_positions(
         hubs,
         satellites,
         links,
-        width: cols as f32 * cell,
-        height: final_rows as f32 * cell,
+        connectors,
+        width: cols as f32 * cell_w,
+        height: row_top(final_rows) + ROW_GAP * 0.5,
     }
 }
 
@@ -508,9 +667,23 @@ mod tests {
             .collect();
         let g = layout(&workstreams, &sessions, &links);
         for l in &g.links {
+            let [p0, c1, c2, p3] = link_route(l.from, l.to);
+            let curve: Vec<[f32; 2]> = (0..=40)
+                .map(|i| {
+                    let t = i as f32 / 40.0;
+                    let u = 1.0 - t;
+                    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                    [
+                        w[0] * p0[0] + w[1] * c1[0] + w[2] * c2[0] + w[3] * p3[0],
+                        w[0] * p0[1] + w[1] * c1[1] + w[2] * c2[1] + w[3] * p3[1],
+                    ]
+                })
+                .collect();
             for s in &g.satellites {
                 assert!(
-                    !segment_hits_box(l.from, l.to, s.center, SAT_W, SAT_H),
+                    !curve
+                        .windows(2)
+                        .any(|seg| segment_hits_box(seg[0], seg[1], s.center, SAT_W, SAT_H)),
                     "link {}->{} crosses {}",
                     l.from_workstream_id,
                     l.to_workstream_id,
@@ -518,6 +691,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sessions_default_to_a_stack_under_their_hub() {
+        let g = layout(
+            &[workstream("a")],
+            &[session("s0", "a", 0), session("s1", "a", 1), session("s2", "a", 2)],
+            &[],
+        );
+        let hub = g.hubs[0].center;
+        for (k, s) in g.satellites.iter().enumerate() {
+            let slot = stack_slot(k);
+            assert_eq!(s.center, [hub[0] + slot[0], hub[1] + slot[1]]);
+        }
+        // One trunk from the hub's bottom edge plus a branch per card.
+        assert_eq!(g.connectors.len(), 4);
+        assert_eq!(g.connectors[0][0][1], hub[1] + HUB_H * 0.5);
+        assert_eq!(g.connectors[0][1][1], g.satellites[2].center[1]);
+    }
+
+    #[test]
+    fn default_stack_skips_slots_taken_by_placed_sessions() {
+        let sessions = vec![session("s0", "a", 0), session("s1", "a", 1), session("s2", "a", 2)];
+        let mut pos = GraphPositions::default();
+        pos.satellites.insert("s2".into(), stack_slot(0));
+        let g = layout_with_positions(&[workstream("a")], &sessions, &[], &pos);
+        let hub = g.hubs[0].center;
+        let off = |id: &str| {
+            let c = g.satellites.iter().find(|s| s.session_id == id).unwrap().center;
+            [c[0] - hub[0], c[1] - hub[1]]
+        };
+        assert_eq!(off("s2"), stack_slot(0));
+        assert_eq!(off("s0"), stack_slot(1));
+        assert_eq!(off("s1"), stack_slot(2));
+    }
+
+    #[test]
+    fn free_placed_session_gets_a_direct_connector() {
+        let mut pos = GraphPositions::default();
+        pos.satellites.insert("s0".into(), [300.0, -40.0]);
+        let g = layout_with_positions(&[workstream("a")], &[session("s0", "a", 0)], &[], &pos);
+        let hub = g.hubs[0].center;
+        assert_eq!(g.connectors.len(), 1);
+        let [a, b] = g.connectors[0];
+        assert!((a[0] - (hub[0] + HUB_W * 0.5)).abs() < 1e-3, "starts on hub's right edge");
+        assert!((b[0] - (hub[0] + 300.0 - SAT_W * 0.5)).abs() < 1e-3, "ends on card's left edge");
+    }
+
+    #[test]
+    fn contiguous_free_column_gets_a_trunk() {
+        let mut pos = GraphPositions::default();
+        pos.satellites.insert("s0".into(), [400.0, 0.0]);
+        pos.satellites.insert("s1".into(), [400.0, STACK_STEP]);
+        let g = layout_with_positions(
+            &[workstream("a")],
+            &[session("s0", "a", 0), session("s1", "a", 1)],
+            &[],
+            &pos,
+        );
+        // Direct line to the nearest card, a trunk, and two branches.
+        assert_eq!(g.connectors.len(), 4);
+    }
+
+    #[test]
+    fn snap_aligns_to_sibling_column_and_neighbouring_slot() {
+        let siblings = [Sibling { offset: [400.0, 0.0], pinned: true }];
+        let snap = snap_satellite([408.0, STACK_STEP + 10.0], &siblings, 12.0);
+        assert_eq!(snap.offset, [400.0, STACK_STEP]);
+        assert!(snap.guide.is_some());
+
+        // Too far horizontally: left where it was dropped.
+        let raw = [440.0, STACK_STEP];
+        assert_eq!(snap_satellite(raw, &siblings, 12.0), Snap { offset: raw, guide: None });
+
+        // Aligned but far from the column vertically: x snaps, y stays.
+        let snap = snap_satellite([395.0, 500.0], &siblings, 12.0);
+        assert_eq!(snap.offset, [400.0, 500.0]);
+    }
+
+    #[test]
+    fn snap_into_default_stack_ignores_reflowing_siblings() {
+        let siblings = [
+            Sibling { offset: stack_slot(0), pinned: false },
+            Sibling { offset: stack_slot(1), pinned: false },
+        ];
+        let target = stack_slot(1);
+        let snap = snap_satellite([target[0] + 5.0, target[1] - 8.0], &siblings, 12.0);
+        assert_eq!(snap.offset, target);
+
+        // A pinned sibling blocks its slot.
+        let siblings = [Sibling { offset: stack_slot(1), pinned: true }];
+        let snap = snap_satellite([target[0], target[1] - 8.0], &siblings, 12.0);
+        assert_ne!(snap.offset[1], target[1]);
     }
 
     #[test]
