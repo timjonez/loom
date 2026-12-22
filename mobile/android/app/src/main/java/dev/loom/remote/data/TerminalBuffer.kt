@@ -10,6 +10,8 @@ data class TerminalScreen(
     val lines: List<List<ScreenSpan>>,
     /** Bumped on every change, so the UI can tell screens apart cheaply. */
     val version: Long,
+    /** A phone holds the terminal's size. */
+    val remoteSized: Boolean = false,
 ) {
     fun lineText(row: Int): String = lines.getOrNull(row)?.joinToString("") { it.text }.orEmpty()
 
@@ -37,6 +39,7 @@ class TerminalBuffer {
     private var lines: MutableList<List<ScreenSpan>> = mutableListOf()
     private var version = 0L
     private var started = false
+    private var remoteSized = false
 
     /** False when a partial frame arrives before any full one; resubscribe. */
     fun apply(frame: TerminalFrame): Boolean {
@@ -51,6 +54,7 @@ class TerminalBuffer {
         fg = frame.fg
         bg = frame.bg
         cursor = frame.cursor
+        remoteSized = frame.remoteSized
         for (line in frame.lines) {
             if (line.row in 0 until rows) lines[line.row] = line.spans
         }
@@ -68,5 +72,5 @@ class TerminalBuffer {
 
     fun screen(): TerminalScreen =
         if (!started) TerminalScreen.EMPTY.copy(version = version)
-        else TerminalScreen(cols, rows, fg, bg, cursor, lines.toList(), version)
+        else TerminalScreen(cols, rows, fg, bg, cursor, lines.toList(), version, remoteSized)
 }

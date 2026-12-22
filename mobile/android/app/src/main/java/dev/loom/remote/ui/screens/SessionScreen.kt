@@ -13,11 +13,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,6 +27,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -67,17 +68,19 @@ import kotlinx.coroutines.launch
 @Composable
 fun SessionScreen(sessionId: String, onBack: () -> Unit) {
     val container = LocalContext.current.container
-    val vm: SessionViewModel = viewModel(key = sessionId) { SessionViewModel(container.repository, sessionId) }
+    val vm: SessionViewModel = viewModel(key = sessionId) {
+        SessionViewModel(container.repository, container.prefs, sessionId)
+    }
     val sessions by container.repository.sessions.collectAsStateWithLifecycle()
     val session = sessions.firstOrNull { it.id == sessionId }
     val screen by vm.screen.collectAsStateWithLifecycle()
     val availability by vm.availability.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val fitToPhone by vm.fitToPhone.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
 
-    var fitWidth by rememberSaveable { mutableStateOf(true) }
     var locked by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
@@ -106,10 +109,14 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
                 },
                 actions = {
-                    IconButton(onClick = { fitWidth = !fitWidth }) {
+                    IconToggleButton(checked = fitToPhone, onCheckedChange = vm::setFitToPhone) {
                         Icon(
-                            if (fitWidth) Icons.Default.ZoomIn else Icons.Default.FitScreen,
-                            contentDescription = if (fitWidth) "Zoom in and scroll sideways" else "Fit the screen to the width",
+                            if (fitToPhone) Icons.Default.Smartphone else Icons.Default.DesktopWindows,
+                            contentDescription = if (fitToPhone) {
+                                "Sized for this phone. Tap to use the computer's size."
+                            } else {
+                                "Computer's size. Tap to size it for this phone."
+                            },
                         )
                     }
                     IconButton(onClick = { locked = !locked }) {
@@ -166,7 +173,7 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
                         action = { Button(onClick = { vm.start() }, enabled = !busy) { Text("Start session") } },
                     )
                 }
-                TerminalAvailability.Live -> TerminalView(screen, fitWidth, Modifier.weight(1f).fillMaxWidth())
+                TerminalAvailability.Live -> TerminalView(screen, vm::viewport, Modifier.weight(1f).fillMaxWidth())
             }
             HorizontalDivider()
             val live = availability == TerminalAvailability.Live

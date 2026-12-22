@@ -167,6 +167,8 @@ data class TerminalFrame(
     val bg: Int,
     val cursor: ScreenCursor,
     val lines: List<FrameLine> = emptyList(),
+    /** A phone holds the terminal's size; false once the desktop takes it back. */
+    @SerialName("remote_sized") val remoteSized: Boolean = false,
 )
 
 @Serializable

@@ -111,6 +111,11 @@ class PrefsStore(context: Context) {
         _notifications.value = next
     }
 
+    /** Size session terminals for this phone; see [dev.loom.remote.data.LoomRepository.resizeTerminal]. */
+    var fitToPhone: Boolean
+        get() = prefs.getBoolean("fit_to_phone", true)
+        set(v) = prefs.edit().putBoolean("fit_to_phone", v).apply()
+
     var askedNotificationPermission: Boolean
         get() = prefs.getBoolean("asked_post_notifications", false)
         set(v) = prefs.edit().putBoolean("asked_post_notifications", v).apply()

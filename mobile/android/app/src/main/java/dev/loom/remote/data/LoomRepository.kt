@@ -17,6 +17,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /** Control-key sequences for the session key bar. */
@@ -194,6 +197,25 @@ class LoomRepository(
     suspend fun dismiss(questionId: String): Question =
         client.call<Question>("question.dismiss", buildJsonObject { put("question_id", questionId) })
             .also { done -> _questions.value = _questions.value.filterNot { it.id == done.id } }
+
+    /**
+     * Sizes the session's terminal for this phone until [releaseTerminal],
+     * unsubscribing, or someone typing in it on the desktop. Returns the size
+     * Loom used, which it clamps.
+     */
+    suspend fun resizeTerminal(id: String, cols: Int, rows: Int): Pair<Int, Int> {
+        val res = client.callRaw("terminal.resize", buildJsonObject {
+            put("session_id", id)
+            put("cols", cols)
+            put("rows", rows)
+        }).jsonObject
+        return (res["cols"]?.jsonPrimitive?.int ?: cols) to (res["rows"]?.jsonPrimitive?.int ?: rows)
+    }
+
+    /** Gives the terminal's size back to the desktop. */
+    suspend fun releaseTerminal(id: String) {
+        client.callRaw("terminal.release", sessionParams(id))
+    }
 
     /**
      * The session's screen as frames. Subscribes while collected, and again
