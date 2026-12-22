@@ -637,3 +637,26 @@ fn paste_key_binding_falls_back_to_empty_paste_when_clipboard_has_no_text() {
     assert_eq!(empty_paste, Some(mods), "hands off to image paste on next frame");
     assert!(io.writes.lock().unwrap().is_empty(), "does not send ^V");
 }
+
+#[test]
+fn ctrl_v_pastes_clipboard_text_instead_of_sending_ctrl_v() {
+    // egui-winit turns Ctrl+V into `Event::Paste` carrying the clipboard
+    // text. Sending ^V instead made the program read the clipboard itself,
+    // which fails on remote hosts.
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?2004h");
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+            egui::Event::Paste("hello".into()),
+        ],
+        ..Default::default()
+    };
+    let _ = run_headless(&ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x1b[200~hello\x1b[201~");
+}
