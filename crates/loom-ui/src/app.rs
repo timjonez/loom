@@ -39,6 +39,35 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// Persisted UI layout preferences, saved to `~/.config/loom/ui.json`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UiSettings {
+    /// Preferred `[width, height]` of the workstream/session modal window.
+    #[serde(default)]
+    pub session_window_size: Option<[f32; 2]>,
+    /// Preferred width of the sessions sidebar rail inside the workstream modal.
+    #[serde(default)]
+    pub session_rail_width: Option<f32>,
+}
+
+impl UiSettings {
+    pub fn load(path: impl AsRef<Path>) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Board,
@@ -449,6 +478,8 @@ pub struct LoomApp {
     pub key_cfg_path: Option<PathBuf>,
     pub key_settings: KeySettings,
     pub leader: LeaderState,
+    pub ui_cfg_path: Option<PathBuf>,
+    pub ui_settings: UiSettings,
     pub theme_cfg_path: Option<PathBuf>,
     pub theme_settings: ThemeSettings,
     pub theme: ResolvedTheme,
@@ -485,6 +516,8 @@ impl LoomApp {
         app.load_notification_settings();
         app.key_cfg_path = Some(dirs_key_cfg_path());
         app.load_key_settings();
+        app.ui_cfg_path = Some(dirs_ui_cfg_path());
+        app.load_ui_settings();
         let _ = app.store.expire_all_pending_questions(Utc::now().timestamp());
         app.reload();
         app.start_control_server(ctx);
@@ -615,6 +648,8 @@ impl LoomApp {
             key_cfg_path: None,
             key_settings: KeySettings::default(),
             leader: LeaderState::default(),
+            ui_cfg_path: None,
+            ui_settings: UiSettings::default(),
             theme_cfg_path: None,
             theme_settings: ThemeSettings::default(),
             theme: ResolvedTheme::dark(),
@@ -753,6 +788,22 @@ impl LoomApp {
     pub fn load_key_settings(&mut self) {
         if let Some(path) = &self.key_cfg_path {
             self.key_settings = KeySettings::load(path);
+        }
+    }
+
+    // ---- ui layout ----
+
+    pub fn load_ui_settings(&mut self) {
+        if let Some(path) = &self.ui_cfg_path {
+            self.ui_settings = UiSettings::load(path);
+        }
+    }
+
+    pub fn save_ui_settings(&mut self) {
+        if let Some(path) = &self.ui_cfg_path
+            && let Err(e) = self.ui_settings.save(path)
+        {
+            tracing::warn!("failed to save UI settings to {}: {e:#}", path.display());
         }
     }
 
@@ -2937,6 +2988,12 @@ fn dirs_notify_cfg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/loom-notifications.json"))
 }
 
+fn dirs_ui_cfg_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config/loom/ui.json"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/loom-ui.json"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4610,5 +4667,131 @@ magenta = "#ea76cb"
         assert!(app.open_workstream_id.is_none() && app.selected_ticket_id.is_some());
         app.close_top();
         assert!(app.selected_ticket_id.is_none());
+    }
+
+    #[test]
+    fn workstream_modal_resizes_by_dragging_and_persists_size() {
+        let mut app = app_with_data();
+        let cfg_path = std::env::temp_dir()
+            .join(format!("loom-ui-test-{}.json", uuid::Uuid::new_v4()));
+        app.ui_cfg_path = Some(cfg_path.clone());
+
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Resizable".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        app.add_session.open = false;
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut t = 0.0;
+        let mut frame = |app: &mut LoomApp, events: Vec<egui::Event>| {
+            t += 0.05;
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            };
+            input.events = events;
+            let _ = run_headless(&ctx, input, |ui| {
+                let p = app.palette();
+                modals::render_modals(app, ui.ctx(), &p);
+            });
+        };
+
+        // Initial render establishes the centered default 1200x820 modal.
+        frame(&mut app, vec![]);
+        let default_size = board::default_workstream_modal_size(screen);
+        assert_eq!(default_size, egui::vec2(1200.0, 820.0));
+        assert!(app.ui_settings.session_window_size.is_none());
+
+        // Grab the right (East) edge and drag 100px outward -> width grows by 200px to 1400px.
+        let right_edge = egui::pos2(screen.center().x + default_size.x * 0.5, screen.center().y);
+        let dragged_right = egui::pos2(right_edge.x + 100.0, right_edge.y);
+        frame(&mut app, vec![egui::Event::PointerMoved(right_edge)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: right_edge,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&mut app, vec![egui::Event::PointerMoved(dragged_right)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: dragged_right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(
+            app.open_workstream_id.is_some(),
+            "releasing a resize drag in the scrim must not close the modal"
+        );
+        let [w, h] = app
+            .ui_settings
+            .session_window_size
+            .expect("session_window_size should be set after dragging");
+        assert!((w - 1400.0).abs() < 1.0, "expected width ~1400, got {w}");
+        assert!((h - 820.0).abs() < 1.0, "expected height ~820, got {h}");
+
+        // Persisted to disk on drag stop.
+        let reloaded = UiSettings::load(&cfg_path);
+        assert_eq!(reloaded.session_window_size, Some([w, h]));
+
+        // Render one frame so handle rects update to the new size, then drag the SouthEast corner (+50, +40) -> 1500x900.
+        frame(&mut app, vec![]);
+        let se_corner = egui::pos2(screen.center().x + w * 0.5, screen.center().y + h * 0.5);
+        let dragged_se = egui::pos2(se_corner.x + 50.0, se_corner.y + 40.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(se_corner)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: se_corner,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        frame(&mut app, vec![egui::Event::PointerMoved(dragged_se)]);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: dragged_se,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let [w2, h2] = app
+            .ui_settings
+            .session_window_size
+            .expect("session_window_size after SE drag");
+        assert!((w2 - 1500.0).abs() < 1.0, "expected width ~1500, got {w2}");
+        assert!((h2 - 900.0).abs() < 1.0, "expected height ~900, got {h2}");
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn workstream_modal_size_clamps_to_viewport_bounds() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let huge = board::clamp_workstream_modal_size(egui::vec2(5000.0, 5000.0), screen);
+        assert_eq!(huge, egui::vec2(1896.0, 1056.0));
+
+        let tiny = board::clamp_workstream_modal_size(egui::vec2(100.0, 100.0), screen);
+        assert_eq!(tiny, egui::vec2(520.0, 320.0));
+
+        // On a very small viewport, min size doesn't exceed max size.
+        let small_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
+        let clamped = board::clamp_workstream_modal_size(egui::vec2(100.0, 100.0), small_screen);
+        assert_eq!(clamped, egui::vec2(456.0, 280.0));
     }
 }

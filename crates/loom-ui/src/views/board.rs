@@ -380,6 +380,223 @@ fn render_workstream_card(app: &LoomApp, ui: &mut egui::Ui, p: &Palette, workstr
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+const MODAL_EDGE_PAD: f32 = 12.0;
+const MODAL_MIN_W: f32 = 520.0;
+const MODAL_MIN_H: f32 = 320.0;
+const RESIZE_INNER: f32 = 4.0;
+const RESIZE_OUTER: f32 = 6.0;
+const CORNER_SIZE: f32 = 14.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeHandle {
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+    North,
+    South,
+    West,
+    East,
+}
+
+impl ResizeHandle {
+    const ALL: [Self; 8] = [
+        Self::NorthWest,
+        Self::NorthEast,
+        Self::SouthWest,
+        Self::SouthEast,
+        Self::North,
+        Self::South,
+        Self::West,
+        Self::East,
+    ];
+
+    fn id_str(self) -> &'static str {
+        match self {
+            Self::NorthWest => "nw",
+            Self::NorthEast => "ne",
+            Self::SouthWest => "sw",
+            Self::SouthEast => "se",
+            Self::North => "n",
+            Self::South => "s",
+            Self::West => "w",
+            Self::East => "e",
+        }
+    }
+
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::NorthWest | Self::SouthEast => egui::CursorIcon::ResizeNwSe,
+            Self::NorthEast | Self::SouthWest => egui::CursorIcon::ResizeNeSw,
+            Self::North | Self::South => egui::CursorIcon::ResizeVertical,
+            Self::West | Self::East => egui::CursorIcon::ResizeHorizontal,
+        }
+    }
+
+    fn dx_sign(self) -> f32 {
+        match self {
+            Self::East | Self::NorthEast | Self::SouthEast => 1.0,
+            Self::West | Self::NorthWest | Self::SouthWest => -1.0,
+            Self::North | Self::South => 0.0,
+        }
+    }
+
+    fn dy_sign(self) -> f32 {
+        match self {
+            Self::South | Self::SouthWest | Self::SouthEast => 1.0,
+            Self::North | Self::NorthWest | Self::NorthEast => -1.0,
+            Self::West | Self::East => 0.0,
+        }
+    }
+
+    fn rect(self, r: egui::Rect) -> egui::Rect {
+        let inset = CORNER_SIZE - RESIZE_OUTER;
+        match self {
+            Self::NorthWest => egui::Rect::from_min_size(
+                egui::pos2(r.left() - RESIZE_OUTER, r.top() - RESIZE_OUTER),
+                egui::vec2(CORNER_SIZE, CORNER_SIZE),
+            ),
+            Self::NorthEast => egui::Rect::from_min_size(
+                egui::pos2(r.right() + RESIZE_OUTER - CORNER_SIZE, r.top() - RESIZE_OUTER),
+                egui::vec2(CORNER_SIZE, CORNER_SIZE),
+            ),
+            Self::SouthWest => egui::Rect::from_min_size(
+                egui::pos2(r.left() - RESIZE_OUTER, r.bottom() + RESIZE_OUTER - CORNER_SIZE),
+                egui::vec2(CORNER_SIZE, CORNER_SIZE),
+            ),
+            Self::SouthEast => egui::Rect::from_min_size(
+                egui::pos2(
+                    r.right() + RESIZE_OUTER - CORNER_SIZE,
+                    r.bottom() + RESIZE_OUTER - CORNER_SIZE,
+                ),
+                egui::vec2(CORNER_SIZE, CORNER_SIZE),
+            ),
+            Self::North => egui::Rect::from_min_max(
+                egui::pos2(r.left() + inset, r.top() - RESIZE_OUTER),
+                egui::pos2(r.right() - inset, r.top() + RESIZE_INNER),
+            ),
+            Self::South => egui::Rect::from_min_max(
+                egui::pos2(r.left() + inset, r.bottom() - RESIZE_INNER),
+                egui::pos2(r.right() - inset, r.bottom() + RESIZE_OUTER),
+            ),
+            Self::West => egui::Rect::from_min_max(
+                egui::pos2(r.left() - RESIZE_OUTER, r.top() + inset),
+                egui::pos2(r.left() + RESIZE_INNER, r.bottom() - inset),
+            ),
+            Self::East => egui::Rect::from_min_max(
+                egui::pos2(r.right() - RESIZE_INNER, r.top() + inset),
+                egui::pos2(r.right() + RESIZE_OUTER, r.bottom() - inset),
+            ),
+        }
+    }
+
+    fn paint_highlight(self, painter: &egui::Painter, r: egui::Rect, color: Color32) {
+        let stroke = Stroke::new(2.0_f32, color);
+        let pad = 12.0;
+        let arm = 18.0;
+        match self {
+            Self::North => {
+                painter.line_segment(
+                    [egui::pos2(r.left() + pad, r.top()), egui::pos2(r.right() - pad, r.top())],
+                    stroke,
+                );
+            }
+            Self::South => {
+                painter.line_segment(
+                    [egui::pos2(r.left() + pad, r.bottom()), egui::pos2(r.right() - pad, r.bottom())],
+                    stroke,
+                );
+            }
+            Self::West => {
+                painter.line_segment(
+                    [egui::pos2(r.left(), r.top() + pad), egui::pos2(r.left(), r.bottom() - pad)],
+                    stroke,
+                );
+            }
+            Self::East => {
+                painter.line_segment(
+                    [egui::pos2(r.right(), r.top() + pad), egui::pos2(r.right(), r.bottom() - pad)],
+                    stroke,
+                );
+            }
+            Self::NorthWest => {
+                painter.line_segment(
+                    [egui::pos2(r.left(), r.top() + arm), egui::pos2(r.left(), r.top() + 4.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(r.left() + 4.0, r.top()), egui::pos2(r.left() + arm, r.top())],
+                    stroke,
+                );
+            }
+            Self::NorthEast => {
+                painter.line_segment(
+                    [egui::pos2(r.right(), r.top() + arm), egui::pos2(r.right(), r.top() + 4.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(r.right() - 4.0, r.top()), egui::pos2(r.right() - arm, r.top())],
+                    stroke,
+                );
+            }
+            Self::SouthWest => {
+                painter.line_segment(
+                    [egui::pos2(r.left(), r.bottom() - arm), egui::pos2(r.left(), r.bottom() - 4.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(r.left() + 4.0, r.bottom()), egui::pos2(r.left() + arm, r.bottom())],
+                    stroke,
+                );
+            }
+            Self::SouthEast => {
+                painter.line_segment(
+                    [
+                        egui::pos2(r.right(), r.bottom() - arm),
+                        egui::pos2(r.right(), r.bottom() - 4.0),
+                    ],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(r.right() - 4.0, r.bottom()),
+                        egui::pos2(r.right() - arm, r.bottom()),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn default_workstream_modal_size(screen: egui::Rect) -> egui::Vec2 {
+    let margin_x = (screen.width() * 0.055).clamp(20.0, 64.0);
+    let margin_y = (screen.height() * 0.055).clamp(20.0, 48.0);
+    let modal_w = (screen.width() - margin_x * 2.0).clamp(320.0, 1200.0);
+    let modal_h = (screen.height() - margin_y * 2.0).clamp(280.0, 820.0);
+    egui::vec2(modal_w, modal_h)
+}
+
+pub(crate) fn clamp_workstream_modal_size(size: egui::Vec2, screen: egui::Rect) -> egui::Vec2 {
+    let max_w = (screen.width() - MODAL_EDGE_PAD * 2.0).max(320.0);
+    let max_h = (screen.height() - MODAL_EDGE_PAD * 2.0).max(280.0);
+    let min_w = MODAL_MIN_W.min(max_w);
+    let min_h = MODAL_MIN_H.min(max_h);
+    egui::vec2(size.x.clamp(min_w, max_w), size.y.clamp(min_h, max_h))
+}
+
+fn paint_resize_grip(painter: &egui::Painter, r: egui::Rect, color: Color32) {
+    let stroke = Stroke::new(1.2_f32, color);
+    painter.line_segment(
+        [egui::pos2(r.right() - 11.0, r.bottom() - 4.0), egui::pos2(r.right() - 4.0, r.bottom() - 11.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.right() - 7.0, r.bottom() - 4.0), egui::pos2(r.right() - 4.0, r.bottom() - 7.0)],
+        stroke,
+    );
+}
+
 pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let Some(workstream_id) = app.open_workstream_id.clone() else {
         return;
@@ -394,11 +611,12 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
 
     let has_sub_modal = app.has_sub_modal();
     let screen = ctx.content_rect();
-    let margin_x = (screen.width() * 0.055).clamp(20.0, 64.0);
-    let margin_y = (screen.height() * 0.055).clamp(20.0, 48.0);
-    let modal_w = (screen.width() - margin_x * 2.0).clamp(320.0, 1200.0);
-    let modal_h = (screen.height() - margin_y * 2.0).clamp(280.0, 820.0);
-    let modal_rect = egui::Rect::from_center_size(screen.center(), egui::vec2(modal_w, modal_h));
+    let initial_size = app
+        .ui_settings
+        .session_window_size
+        .map(|[w, h]| clamp_workstream_modal_size(egui::vec2(w, h), screen))
+        .unwrap_or_else(|| default_workstream_modal_size(screen));
+    let modal_rect = egui::Rect::from_center_size(screen.center(), initial_size);
 
     let mut close = false;
 
@@ -411,15 +629,6 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
             // Paint dimmed scrim and capture clicks outside the modal card.
             let backdrop_resp = ui.allocate_rect(screen, egui::Sense::click());
             ui.painter().rect_filled(screen, 0.0, p.scrim);
-
-            if !has_sub_modal
-                && backdrop_resp.clicked()
-                && backdrop_resp
-                    .interact_pointer_pos()
-                    .is_some_and(|pos| !modal_rect.contains(pos))
-            {
-                close = true;
-            }
 
             ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
                 egui::Frame::NONE
@@ -440,6 +649,67 @@ pub fn render_workstream_detail_modal(app: &mut LoomApp, ctx: &egui::Context, p:
                         });
                     });
             });
+
+            // Subtle bottom-right grip so users can see the window is resizable.
+            let mut active_handle: Option<(ResizeHandle, bool)> = None;
+            let mut resize_interacted = false;
+
+            if !has_sub_modal {
+                for handle in ResizeHandle::ALL {
+                    let h_rect = handle.rect(modal_rect);
+                    let resp = ui.interact(
+                        h_rect,
+                        egui::Id::unique(("workstream_modal_resize", handle.id_str())),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if resp.hovered() || resp.dragged() {
+                        resize_interacted = true;
+                        ui.ctx().set_cursor_icon(handle.cursor());
+                        active_handle = Some((handle, resp.dragged()));
+                    }
+                    if resp.double_clicked() {
+                        resize_interacted = true;
+                        app.ui_settings.session_window_size = None;
+                        app.save_ui_settings();
+                    } else if resp.dragged() {
+                        let delta = resp.drag_delta();
+                        if delta != egui::Vec2::ZERO {
+                            let next = egui::vec2(
+                                initial_size.x + delta.x * 2.0 * handle.dx_sign(),
+                                initial_size.y + delta.y * 2.0 * handle.dy_sign(),
+                            );
+                            let clamped = clamp_workstream_modal_size(next, screen);
+                            app.ui_settings.session_window_size = Some([clamped.x, clamped.y]);
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        resize_interacted = true;
+                        app.save_ui_settings();
+                    }
+                }
+            }
+
+            let grip_color = match active_handle {
+                Some((ResizeHandle::SouthEast, true)) => p.accent,
+                Some((ResizeHandle::SouthEast, false)) => p.accent.gamma_multiply(0.85),
+                _ => p.text_muted.gamma_multiply(0.45),
+            };
+            paint_resize_grip(ui.painter(), modal_rect, grip_color);
+
+            if let Some((handle, dragged)) = active_handle {
+                let alpha = if dragged { 0.85 } else { 0.50 };
+                handle.paint_highlight(ui.painter(), modal_rect, p.accent.gamma_multiply(alpha));
+            }
+
+            if !has_sub_modal
+                && !resize_interacted
+                && backdrop_resp.clicked()
+                && backdrop_resp
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| !modal_rect.expand(RESIZE_OUTER).contains(pos))
+            {
+                close = true;
+            }
         });
 
     if !has_sub_modal {
@@ -632,9 +902,18 @@ fn render_workstream_detail(
         });
 
     let mut session_action = None;
-    let rail_width = (ui.available_width() * 0.28).clamp(220.0, 280.0);
-    egui::Panel::left("workstream_sessions_rail")
-        .exact_size(rail_width)
+    let default_rail = (ui.available_width() * 0.28).clamp(220.0, 280.0);
+    let max_rail = (ui.available_width() * 0.45).clamp(200.0, 420.0);
+    let min_rail = 170.0_f32.min(max_rail);
+    let initial_rail = app
+        .ui_settings
+        .session_rail_width
+        .unwrap_or(default_rail)
+        .clamp(min_rail, max_rail);
+    let rail_resp = egui::Panel::left("workstream_sessions_rail")
+        .resizable(true)
+        .default_size(initial_rail)
+        .size_range(min_rail..=max_rail)
         .frame(
             egui::Frame::NONE
                 .fill(p.surface)
@@ -667,6 +946,17 @@ fn render_workstream_detail(
             session_action =
                 chats::render_session_list(app, ui, p, &visible_sessions, &archived_sessions);
         });
+    let actual_rail_w = rail_resp.response.rect.width();
+    if ui.ctx().input(|i| i.pointer.any_released())
+        && (actual_rail_w - initial_rail).abs() > 1.0
+        && app
+            .ui_settings
+            .session_rail_width
+            .is_none_or(|w| (w - actual_rail_w).abs() > 1.0)
+    {
+        app.ui_settings.session_rail_width = Some(actual_rail_w);
+        app.save_ui_settings();
+    }
     match session_action {
         Some(chats::SessionListAction::Select(sid)) => app.select_session(&sid),
         Some(chats::SessionListAction::Archive(sid)) => app.request_archive_session(&sid),
