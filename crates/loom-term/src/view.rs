@@ -227,13 +227,8 @@ impl<'a> TerminalView<'a> {
                 egui::Event::Paste(text) => {
                     if has_focus {
                         state.paste_or_v_pressed = true;
-                        let requested = state.pending_paste.take().is_some();
-                        input_actions.push(process_paste_event(
-                            &text,
-                            self.backend,
-                            modifiers,
-                            requested,
-                        ));
+                        state.pending_paste = None;
+                        input_actions.push(process_paste_event(&text, self.backend));
                     }
                 },
                 egui::Event::PasteImage(_) => {
@@ -529,32 +524,13 @@ impl<'a> TerminalView<'a> {
     }
 }
 
-fn process_paste_event(
-    text: &str,
-    backend: &TerminalBackend,
-    modifiers: Modifiers,
-    requested: bool,
-) -> InputAction {
-    InputAction::BackendCall(
-        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-        if requested || modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
-            BackendCommand::Write(format_paste_bytes(
-                text,
-                backend.last_content().terminal_mode,
-            ))
-        } else {
-            // Hotfix - Send ^V when there's not selection on view.
-            BackendCommand::Write([0x16].to_vec())
-        },
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
-        {
-            let _ = (modifiers, requested);
-            BackendCommand::Write(format_paste_bytes(
-                text,
-                backend.last_content().terminal_mode,
-            ))
-        },
-    )
+/// Writes clipboard text to the program. Sending `^V` instead would make the
+/// program read the clipboard itself, which fails on remote hosts.
+fn process_paste_event(text: &str, backend: &TerminalBackend) -> InputAction {
+    InputAction::BackendCall(BackendCommand::Write(format_paste_bytes(
+        text,
+        backend.last_content().terminal_mode,
+    )))
 }
 
 fn process_keyboard_event(
@@ -568,7 +544,7 @@ fn process_keyboard_event(
             process_text_event(&text, modifiers, backend, bindings_layout)
         },
         egui::Event::Paste(text) => {
-            process_paste_event(&text, backend, modifiers, false)
+            process_paste_event(&text, backend)
         },
         egui::Event::Copy => {
             #[cfg(not(any(target_os = "ios", target_os = "macos")))]
