@@ -41,8 +41,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      # v3 also installs the long-removed `tools` package, which fails.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
