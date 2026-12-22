@@ -80,6 +80,12 @@ COMMANDS:
   question dismiss <question-id>              Dismiss a pending question
   mcp                                         Run the stdio MCP server (exposes `ask_user`)
 
+  remote status                               Show Remote Control's address and connected phones
+  remote on|off                               Turn Remote Control on or off
+  remote pair                                 Show a QR code and one-time code to pair a phone
+  remote devices                              List paired phones
+  remote revoke <device-id>                   Forget a phone and disconnect it
+
 KEYS (--key):
   enter, ctrl-c, ctrl-d, esc, tab, up, down, left, right
 
@@ -164,6 +170,7 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode> {
         "session" => run_session(&mut client, &opts, &args[1..]),
         "ask" => run_ask(&mut client, &opts, &args[1..]),
         "question" => run_question(&mut client, &opts, &args[1..]),
+        "remote" => run_remote(&mut client, &opts, &args[1..]),
         other => bail!("unknown command '{other}' (run `loom --help`)"),
     }
 }
@@ -1184,6 +1191,105 @@ fn run_question(
         }
         other => bail!("unknown `question` subcommand '{other}' (expected: list, answer, dismiss)"),
     }
+}
+
+fn print_remote_status(st: &Value) {
+    let enabled = st["enabled"].as_bool().unwrap_or(false);
+    if !enabled {
+        println!("Remote Control is off (turn it on with `loom remote on`)");
+        return;
+    }
+    match st["address"].as_str() {
+        Some(addr) => println!("listening on {addr}"),
+        None => println!(
+            "not running: {}",
+            st["error"].as_str().unwrap_or("unknown error")
+        ),
+    }
+    if let Some(fp) = st["fingerprint"].as_str() {
+        println!("certificate sha256 {fp}");
+    }
+    let conns = st["connections"].as_array().cloned().unwrap_or_default();
+    if conns.is_empty() {
+        println!("no phones connected");
+    }
+    for c in conns {
+        println!(
+            "connected: {} ({}) from {}",
+            c["device_name"].as_str().unwrap_or("?"),
+            c["device_id"].as_str().unwrap_or("?"),
+            c["ip"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn run_remote(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
+    let usage = "usage: loom remote <status|on|off|pair|devices|revoke <device-id>>";
+    match args.first().map(String::as_str) {
+        Some("status") | None => {
+            let st: Value = client.call("remote.status", &json!({}))?;
+            if opts.json {
+                print_json(&st)?;
+            } else {
+                print_remote_status(&st);
+            }
+        }
+        Some(on @ ("on" | "off")) => {
+            let st: Value = client.call("remote.enable", &json!({"enabled": on == "on"}))?;
+            if opts.json {
+                print_json(&st)?;
+            } else {
+                print_remote_status(&st);
+            }
+        }
+        Some("pair") => {
+            let p: Value = client.call("remote.pair", &json!({}))?;
+            if opts.json {
+                print_json(&p)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let uri = p["uri"].as_str().context("missing pairing link")?;
+            let code = p["code"].as_str().unwrap_or_default();
+            print!("{}", loom_core::qr::QrMatrix::encode(uri)?.to_terminal_string());
+            println!();
+            println!("Scan with the Loom app, or enter the code by hand:");
+            if code.len() == 8 {
+                println!("  code: {}-{}", &code[..4], &code[4..]);
+            }
+            println!("  link: {uri}");
+            println!("The code works once and expires in 5 minutes.");
+        }
+        Some("devices" | "ls") => {
+            let devices: Value = client.call("remote.devices", &json!({}))?;
+            if opts.json {
+                print_json(&devices)?;
+            } else {
+                let list = devices.as_array().cloned().unwrap_or_default();
+                if list.is_empty() {
+                    println!("(no paired phones)");
+                }
+                for d in list {
+                    println!(
+                        "{}\t{}\tlast seen {}",
+                        d["id"].as_str().unwrap_or("?"),
+                        d["name"].as_str().unwrap_or("?"),
+                        d["last_ip"].as_str().unwrap_or("never")
+                    );
+                }
+            }
+        }
+        Some("revoke" | "remove") => {
+            let device_id = args.get(1).context("usage: loom remote revoke <device-id>")?;
+            let res: Value = client.call("remote.revoke", &json!({"device_id": device_id}))?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("revoked {device_id}");
+            }
+        }
+        Some(other) => bail!("unknown `remote` subcommand '{other}' ({usage})"),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

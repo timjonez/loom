@@ -354,6 +354,64 @@ pub fn searchable_filter_dropdown(
         });
 }
 
+/// A Settings section: a full-width surface card with a title and a line of
+/// explanation above `add_contents`.
+pub fn settings_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    p: &Palette,
+    header_right: impl FnOnce(&mut egui::Ui),
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).size(15.0).strong().color(p.text));
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(12.0).color(p.text_muted))
+                            .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), header_right);
+            });
+            ui.add_space(12.0);
+            add_contents(ui);
+        });
+}
+
+/// Draws a QR code as dark modules on white with a quiet zone, `size` points
+/// square, regardless of theme so phones can always scan it.
+pub fn qr_code(ui: &mut egui::Ui, qr: &loom_remote::qr::QrMatrix, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let quiet = 3;
+    let total = qr.width + quiet * 2;
+    let module = size / total as f32;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
+    for y in 0..qr.width {
+        for x in 0..qr.width {
+            if qr.is_dark(x, y) {
+                let min = rect.min
+                    + egui::vec2((x + quiet) as f32 * module, (y + quiet) as f32 * module);
+                // Slight overlap avoids hairline seams between modules.
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(module + 0.5, module + 0.5)),
+                    CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+    resp
+}
+
 /// Centers a column of content up to `max_width`, never hugging the left edge on wide windows.
 pub fn centered_column(
     ui: &mut egui::Ui,
