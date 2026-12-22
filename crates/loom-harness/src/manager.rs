@@ -451,6 +451,13 @@ impl SessionManager {
         )
     }
 
+    /// The visible screen of a live session, as styled text.
+    pub fn screen_snapshot(&self, session_id: &str) -> Option<loom_term::snapshot::ScreenSnapshot> {
+        let live = self.terminal(session_id)?;
+        let backend = live.backend.lock().expect("terminal backend");
+        Some(backend.screen_snapshot())
+    }
+
     fn emit(&self, sid: &str, ev: HarnessEvent) {
         self.bus.emit(sid, ev);
     }

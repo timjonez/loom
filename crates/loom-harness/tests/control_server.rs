@@ -745,3 +745,61 @@ async fn control_server_question_ask_blocks_until_answered_or_dismissed() {
     assert!(timeout_res.timed_out);
     assert_eq!(timeout_res.question.status, QuestionStatus::Expired);
 }
+
+#[tokio::test]
+async fn control_api_input_screen_and_extensions() {
+    use loom_harness::control::{ControlApi, ControlExtension, serve_control_socket};
+
+    struct Echo;
+    #[async_trait::async_trait]
+    impl ControlExtension for Echo {
+        async fn call(&self, method: &str, params: Value) -> Option<anyhow::Result<Value>> {
+            (method == "test.echo").then(|| Ok(params))
+        }
+    }
+
+    let mgr = setup_manager();
+    let sock = temp_socket_path("api");
+    let api = ControlApi::new(sock.clone(), mgr.clone(), Arc::new(|| {}));
+    api.set_extension(Some(Arc::new(Echo)));
+    let _handle = serve_control_socket(api.clone()).unwrap();
+
+    // The same methods answer in-process, as Remote Control calls them.
+    let ws: WorkstreamView = serde_json::from_value(
+        api.call("workstream.create", json!({"title": "Direct", "cwd": "/tmp"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let sess: SessionView = serde_json::from_value(
+        api.call(
+            "session.create",
+            json!({"workstream_id": ws.id, "launch": false}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let mut client = ControlClient::connect(&sock).unwrap();
+        let echo: Value = client.call("test.echo", &json!({"x": 1})).unwrap();
+        assert_eq!(echo, json!({"x": 1}));
+
+        let err = client
+            .call::<_, Value>("session.input", &json!({"session_id": sess.id, "data": "\u{1b}"}))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no live terminal"), "{err:#}");
+        let err = client
+            .call::<_, Value>("session.screen", &json!({"session_id": sess.id}))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no live terminal"), "{err:#}");
+        assert!(
+            client
+                .call::<_, Value>("session.screen", &json!({"session_id": "s-nope"}))
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}

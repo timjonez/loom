@@ -11,7 +11,7 @@ use chrono::Utc;
 use loom_core::control::{
     ControlRequest, ControlResponse, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
     QuestionIdParams, QuestionListParams, SessionCreateParams, SessionIdParams,
-    SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
+    SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
     SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry, SessionWaitParams,
     SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams,
     WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams, WorkstreamListParams,
@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -65,11 +65,69 @@ impl Drop for ControlServerHandle {
     }
 }
 
+/// Methods served outside `loom-harness`, such as `remote.*` from the
+/// desktop app. Returns `None` for methods it doesn't handle.
+#[async_trait::async_trait]
+pub trait ControlExtension: Send + Sync {
+    async fn call(&self, method: &str, params: Value) -> Option<Result<Value>>;
+}
+
+/// The control methods, independent of the transport they arrive on: the
+/// local Unix socket, or Loom Remote Control's network gateway.
 #[derive(Clone)]
-struct ServerState {
+pub struct ControlApi {
     path: PathBuf,
     manager: Arc<SessionManager>,
     on_change: Arc<dyn Fn() + Send + Sync>,
+    extension: Arc<RwLock<Option<Arc<dyn ControlExtension>>>>,
+}
+
+impl ControlApi {
+    /// `path` is the control socket reported by `whoami`.
+    pub fn new(
+        path: PathBuf,
+        manager: Arc<SessionManager>,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            path,
+            manager,
+            on_change,
+            extension: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn manager(&self) -> &Arc<SessionManager> {
+        &self.manager
+    }
+
+    /// Tells the desktop app that something changed.
+    pub fn notify_change(&self) {
+        (self.on_change)();
+    }
+
+    pub fn session_view(&self, s: &Session) -> SessionView {
+        session_view(self, s)
+    }
+
+    pub fn workstream_view(&self, w: &Workstream) -> Result<WorkstreamView> {
+        workstream_view(self, w)
+    }
+
+    pub fn set_extension(&self, ext: Option<Arc<dyn ControlExtension>>) {
+        *self.extension.write().expect("extension lock") = ext;
+    }
+
+    /// Runs one control method.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let ext = self.extension.read().expect("extension lock").clone();
+        if let Some(ext) = ext
+            && let Some(res) = ext.call(method, params.clone()).await
+        {
+            return res;
+        }
+        dispatch(self, method, params).await
+    }
 }
 
 /// Starts the Loom control server on `path` inside the current Tokio runtime.
@@ -78,17 +136,20 @@ pub fn start_control_server(
     manager: Arc<SessionManager>,
     on_change: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<ControlServerHandle> {
+    serve_control_socket(ControlApi::new(path, manager, on_change))
+}
+
+/// Serves `api` on its control socket path inside the current Tokio runtime.
+pub fn serve_control_socket(api: ControlApi) -> Result<ControlServerHandle> {
+    let path = api.path.clone();
+    let manager = api.manager.clone();
     prepare_socket_path(&path)?;
     let listener =
         UnixListener::bind(&path).with_context(|| format!("bind control socket {}", path.display()))?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     manager.set_control_socket(Some(path.clone()));
 
-    let state = ServerState {
-        path: path.clone(),
-        manager: manager.clone(),
-        on_change,
-    };
+    let state = api;
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -134,7 +195,7 @@ fn prepare_socket_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn handle_connection(stream: UnixStream, state: ServerState) -> Result<()> {
+async fn handle_connection(stream: UnixStream, state: ControlApi) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -149,7 +210,7 @@ async fn handle_connection(stream: UnixStream, state: ServerState) -> Result<()>
             continue;
         }
         let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
-            Ok(req) => match dispatch(&state, &req.method, req.params).await {
+            Ok(req) => match state.call(&req.method, req.params).await {
                 Ok(val) => ControlResponse::ok(req.id, val),
                 Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
             },
@@ -171,7 +232,7 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T> {
     serde_json::from_value(val).context("invalid method params")
 }
 
-async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Value> {
+async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Value> {
     match method {
         "ping" => Ok(json!({"ok": true})),
         "whoami" => {
@@ -275,6 +336,21 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
             let res = handle_session_send(state, p)?;
             Ok(res)
         }
+        "session.input" => {
+            let p: SessionInputParams = parse_params(params)?;
+            require_session(state, &p.session_id)?;
+            let len = p.data.len();
+            state.manager.write_input(&p.session_id, p.data.into_bytes())?;
+            Ok(json!({"sent": true, "bytes": len}))
+        }
+        "session.screen" => {
+            let p: SessionIdParams = parse_params(params)?;
+            let sess = require_session(state, &p.session_id)?;
+            let Some(snap) = state.manager.screen_snapshot(&sess.id) else {
+                bail!("session {} has no live terminal", sess.id);
+            };
+            Ok(serde_json::to_value(snap)?)
+        }
         "session.wait" => {
             let p: SessionWaitParams = parse_params(params)?;
             let res = handle_session_wait(state, p).await?;
@@ -315,7 +391,7 @@ async fn dispatch(state: &ServerState, method: &str, params: Value) -> Result<Va
     }
 }
 
-fn session_view(state: &ServerState, s: &Session) -> SessionView {
+fn session_view(state: &ControlApi, s: &Session) -> SessionView {
     let live = state.manager.terminal(&s.id);
     SessionView {
         id: s.id.clone(),
@@ -333,7 +409,7 @@ fn session_view(state: &ServerState, s: &Session) -> SessionView {
     }
 }
 
-fn workstream_view(state: &ServerState, u: &Workstream) -> Result<WorkstreamView> {
+fn workstream_view(state: &ControlApi, u: &Workstream) -> Result<WorkstreamView> {
     let count = state.manager.store().list_sessions(Some(&u.id))?.len();
     Ok(WorkstreamView {
         id: u.id.clone(),
@@ -350,7 +426,7 @@ fn workstream_view(state: &ServerState, u: &Workstream) -> Result<WorkstreamView
     })
 }
 
-fn require_workstream(state: &ServerState, workstream_id: &str) -> Result<Workstream> {
+fn require_workstream(state: &ControlApi, workstream_id: &str) -> Result<Workstream> {
     state
         .manager
         .store()
@@ -358,7 +434,7 @@ fn require_workstream(state: &ServerState, workstream_id: &str) -> Result<Workst
         .with_context(|| format!("workstream not found: {workstream_id}"))
 }
 
-fn require_session(state: &ServerState, session_id: &str) -> Result<Session> {
+fn require_session(state: &ControlApi, session_id: &str) -> Result<Session> {
     state
         .manager
         .store()
@@ -366,7 +442,7 @@ fn require_session(state: &ServerState, session_id: &str) -> Result<Session> {
         .with_context(|| format!("session not found: {session_id}"))
 }
 
-fn resolve_host(state: &ServerState, host_id: &str) -> Result<Host> {
+fn resolve_host(state: &ControlApi, host_id: &str) -> Result<Host> {
     let hosts = state.manager.store().list_hosts()?;
     hosts
         .into_iter()
@@ -375,7 +451,7 @@ fn resolve_host(state: &ServerState, host_id: &str) -> Result<Host> {
         .with_context(|| format!("host not found: {host_id}"))
 }
 
-fn handle_whoami(state: &ServerState, p: WhoamiParams) -> Result<WhoamiResult> {
+fn handle_whoami(state: &ControlApi, p: WhoamiParams) -> Result<WhoamiResult> {
     let (session, workstream) = match p.session_id.as_deref().filter(|s| !s.is_empty()) {
         Some(sid) => {
             if let Some(s) = state.manager.store().get_session(sid)? {
@@ -399,12 +475,12 @@ fn handle_whoami(state: &ServerState, p: WhoamiParams) -> Result<WhoamiResult> {
     })
 }
 
-fn handle_workstream_list(state: &ServerState, p: WorkstreamListParams) -> Result<Vec<WorkstreamView>> {
+fn handle_workstream_list(state: &ControlApi, p: WorkstreamListParams) -> Result<Vec<WorkstreamView>> {
     let workstreams = state.manager.store().list_workstreams(p.include_archived)?;
     workstreams.iter().map(|u| workstream_view(state, u)).collect()
 }
 
-fn handle_workstream_get(state: &ServerState, p: WorkstreamGetParams) -> Result<WorkstreamDetail> {
+fn handle_workstream_get(state: &ControlApi, p: WorkstreamGetParams) -> Result<WorkstreamDetail> {
     let u = require_workstream(state, &p.workstream_id)?;
     let sessions = state
         .manager
@@ -419,7 +495,7 @@ fn handle_workstream_get(state: &ServerState, p: WorkstreamGetParams) -> Result<
     })
 }
 
-fn handle_workstream_create(state: &ServerState, p: WorkstreamCreateParams) -> Result<WorkstreamView> {
+fn handle_workstream_create(state: &ControlApi, p: WorkstreamCreateParams) -> Result<WorkstreamView> {
     let title = p.title.trim().to_string();
     if title.is_empty() {
         bail!("workstream title cannot be empty");
@@ -449,7 +525,7 @@ fn handle_workstream_create(state: &ServerState, p: WorkstreamCreateParams) -> R
     workstream_view(state, &workstream)
 }
 
-fn handle_workstream_update(state: &ServerState, p: WorkstreamUpdateParams) -> Result<WorkstreamView> {
+fn handle_workstream_update(state: &ControlApi, p: WorkstreamUpdateParams) -> Result<WorkstreamView> {
     let store = state.manager.store();
     let mut w = require_workstream(state, &p.workstream_id)?;
     if let Some(title) = p.title {
@@ -481,7 +557,7 @@ fn handle_workstream_update(state: &ServerState, p: WorkstreamUpdateParams) -> R
     workstream_view(state, &require_workstream(state, &w.id)?)
 }
 
-fn handle_workstream_set_ticket(state: &ServerState, p: WorkstreamTicketParams) -> Result<WorkstreamView> {
+fn handle_workstream_set_ticket(state: &ControlApi, p: WorkstreamTicketParams) -> Result<WorkstreamView> {
     let store = state.manager.store();
     let w = require_workstream(state, &p.workstream_id)?;
     let ticket_id = match p.ticket.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -501,7 +577,7 @@ fn handle_workstream_set_ticket(state: &ServerState, p: WorkstreamTicketParams) 
 }
 
 /// Stops every session in the workstream that is running or has a terminal.
-async fn stop_workstream_sessions(state: &ServerState, sessions: &[Session]) -> Result<()> {
+async fn stop_workstream_sessions(state: &ControlApi, sessions: &[Session]) -> Result<()> {
     for s in sessions {
         if s.status.is_running() || state.manager.terminal(&s.id).is_some() {
             let host = resolve_host(state, &s.host_id)?;
@@ -512,7 +588,7 @@ async fn stop_workstream_sessions(state: &ServerState, sessions: &[Session]) -> 
 }
 
 async fn handle_workstream_archive(
-    state: &ServerState,
+    state: &ControlApi,
     p: WorkstreamArchiveParams,
 ) -> Result<WorkstreamArchiveResult> {
     let store = state.manager.store();
@@ -569,7 +645,7 @@ async fn handle_workstream_archive(
     })
 }
 
-fn handle_workstream_unarchive(state: &ServerState, p: WorkstreamGetParams) -> Result<WorkstreamView> {
+fn handle_workstream_unarchive(state: &ControlApi, p: WorkstreamGetParams) -> Result<WorkstreamView> {
     let w = require_workstream(state, &p.workstream_id)?;
     state
         .manager
@@ -579,7 +655,7 @@ fn handle_workstream_unarchive(state: &ServerState, p: WorkstreamGetParams) -> R
     workstream_view(state, &require_workstream(state, &w.id)?)
 }
 
-async fn handle_workstream_delete(state: &ServerState, p: WorkstreamGetParams) -> Result<Value> {
+async fn handle_workstream_delete(state: &ControlApi, p: WorkstreamGetParams) -> Result<Value> {
     let store = state.manager.store();
     let w = require_workstream(state, &p.workstream_id)?;
     let sessions = store.list_sessions(Some(&w.id))?;
@@ -590,7 +666,7 @@ async fn handle_workstream_delete(state: &ServerState, p: WorkstreamGetParams) -
     Ok(json!({"deleted": true, "workstream_id": w.id, "worktrees_left_on_disk": left}))
 }
 
-fn handle_workstream_link(state: &ServerState, p: WorkstreamLinkParams) -> Result<Value> {
+fn handle_workstream_link(state: &ControlApi, p: WorkstreamLinkParams) -> Result<Value> {
     let from = require_workstream(state, &p.from_workstream_id)?;
     let to = require_workstream(state, &p.to_workstream_id)?;
     state.manager.store().upsert_workstream_link(&WorkstreamLink {
@@ -602,7 +678,7 @@ fn handle_workstream_link(state: &ServerState, p: WorkstreamLinkParams) -> Resul
     Ok(json!({"from_workstream_id": from.id, "to_workstream_id": to.id, "kind": p.kind}))
 }
 
-fn handle_workstream_unlink(state: &ServerState, p: WorkstreamUnlinkParams) -> Result<Value> {
+fn handle_workstream_unlink(state: &ControlApi, p: WorkstreamUnlinkParams) -> Result<Value> {
     let store = state.manager.store();
     store.remove_workstream_link(&p.workstream_id, &p.other_workstream_id)?;
     store.remove_workstream_link(&p.other_workstream_id, &p.workstream_id)?;
@@ -610,7 +686,7 @@ fn handle_workstream_unlink(state: &ServerState, p: WorkstreamUnlinkParams) -> R
     Ok(json!({"unlinked": true}))
 }
 
-fn handle_session_update(state: &ServerState, p: SessionUpdateParams) -> Result<SessionView> {
+fn handle_session_update(state: &ControlApi, p: SessionUpdateParams) -> Result<SessionView> {
     let store = state.manager.store();
     let mut s = require_session(state, &p.session_id)?;
     if let Some(title) = p.title {
@@ -629,7 +705,7 @@ fn handle_session_update(state: &ServerState, p: SessionUpdateParams) -> Result<
     Ok(session_view(state, &require_session(state, &s.id)?))
 }
 
-fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<SessionView>> {
+fn handle_session_list(state: &ControlApi, p: SessionListParams) -> Result<Vec<SessionView>> {
     let store = state.manager.store();
     let active_workstreams: Option<HashSet<String>> = if p.workstream_id.is_none() && !p.include_archived {
         Some(
@@ -656,7 +732,7 @@ fn handle_session_list(state: &ServerState, p: SessionListParams) -> Result<Vec<
         .collect())
 }
 
-async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> Result<SessionView> {
+async fn handle_session_create(state: &ControlApi, p: SessionCreateParams) -> Result<SessionView> {
     let workstream = require_workstream(state, &p.workstream_id)?;
     let host_id = p
         .host_id
@@ -729,7 +805,7 @@ async fn handle_session_create(state: &ServerState, p: SessionCreateParams) -> R
     Ok(session_view(state, &fresh))
 }
 
-async fn handle_session_launch(state: &ServerState, p: SessionLaunchParams) -> Result<SessionView> {
+async fn handle_session_launch(state: &ControlApi, p: SessionLaunchParams) -> Result<SessionView> {
     let sess = require_session(state, &p.session_id)?;
     let host = resolve_host(state, &sess.host_id)?;
     state
@@ -741,7 +817,7 @@ async fn handle_session_launch(state: &ServerState, p: SessionLaunchParams) -> R
     Ok(session_view(state, &fresh))
 }
 
-async fn handle_session_stop(state: &ServerState, p: SessionIdParams) -> Result<SessionView> {
+async fn handle_session_stop(state: &ControlApi, p: SessionIdParams) -> Result<SessionView> {
     let sess = require_session(state, &p.session_id)?;
     let host = resolve_host(state, &sess.host_id)?;
     state.manager.stop(&sess, &host).await;
@@ -750,7 +826,7 @@ async fn handle_session_stop(state: &ServerState, p: SessionIdParams) -> Result<
     Ok(session_view(state, &fresh))
 }
 
-async fn handle_session_delete(state: &ServerState, p: SessionIdParams) -> Result<Value> {
+async fn handle_session_delete(state: &ControlApi, p: SessionIdParams) -> Result<Value> {
     let sess = require_session(state, &p.session_id)?;
     if sess.status.is_running() || state.manager.terminal(&sess.id).is_some() {
         let host = resolve_host(state, &sess.host_id)?;
@@ -761,7 +837,7 @@ async fn handle_session_delete(state: &ServerState, p: SessionIdParams) -> Resul
     Ok(json!({"deleted": true, "session_id": sess.id}))
 }
 
-fn handle_session_read(state: &ServerState, p: SessionReadParams) -> Result<SessionReadResult> {
+fn handle_session_read(state: &ControlApi, p: SessionReadParams) -> Result<SessionReadResult> {
     let sess = require_session(state, &p.session_id)?;
     let lines = p.lines.unwrap_or(DEFAULT_READ_LINES).clamp(1, MAX_READ_LINES);
     let live = state.manager.terminal(&sess.id);
@@ -775,7 +851,7 @@ fn handle_session_read(state: &ServerState, p: SessionReadParams) -> Result<Sess
     })
 }
 
-fn handle_session_send(state: &ServerState, p: SessionSendParams) -> Result<Value> {
+fn handle_session_send(state: &ControlApi, p: SessionSendParams) -> Result<Value> {
     let _sess = require_session(state, &p.session_id)?;
     let mut bytes = p.data.into_bytes();
     if p.enter {
@@ -786,7 +862,7 @@ fn handle_session_send(state: &ServerState, p: SessionSendParams) -> Result<Valu
     Ok(json!({"sent": true, "bytes": len}))
 }
 
-async fn handle_session_wait(state: &ServerState, p: SessionWaitParams) -> Result<SessionWaitResult> {
+async fn handle_session_wait(state: &ControlApi, p: SessionWaitParams) -> Result<SessionWaitResult> {
     if p.session_ids.is_empty() {
         bail!("session_ids must not be empty");
     }
@@ -878,7 +954,7 @@ async fn handle_session_wait(state: &ServerState, p: SessionWaitParams) -> Resul
     }
 }
 
-fn wait_entry(state: &ServerState, s: &Session, include_lines: Option<usize>) -> SessionWaitEntry {
+fn wait_entry(state: &ControlApi, s: &Session, include_lines: Option<usize>) -> SessionWaitEntry {
     let text = include_lines.map(|n| {
         let clamped = n.clamp(1, MAX_READ_LINES);
         state.manager.read_tail(&s.id, clamped).unwrap_or_default()
@@ -889,7 +965,7 @@ fn wait_entry(state: &ServerState, s: &Session, include_lines: Option<usize>) ->
     }
 }
 
-async fn handle_question_ask(state: &ServerState, p: QuestionAskParams) -> Result<QuestionAskResult> {
+async fn handle_question_ask(state: &ControlApi, p: QuestionAskParams) -> Result<QuestionAskResult> {
     let sid = p
         .session_id
         .as_deref()
@@ -1015,7 +1091,7 @@ async fn handle_question_ask(state: &ServerState, p: QuestionAskParams) -> Resul
     })
 }
 
-fn handle_question_list(state: &ServerState, p: QuestionListParams) -> Result<Vec<Question>> {
+fn handle_question_list(state: &ControlApi, p: QuestionListParams) -> Result<Vec<Question>> {
     state
         .manager
         .store()
