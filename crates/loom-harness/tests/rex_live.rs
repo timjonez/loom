@@ -43,6 +43,7 @@ async fn create_attach_type_and_destroy() {
             RexEvent::Foreground(f) => foregrounds.push(f),
             RexEvent::Exited(c) => exit = Some(c),
             RexEvent::Closed(r) => panic!("closed early: {r}; screen: {screen:?}"),
+            RexEvent::Disconnected(r) => panic!("disconnected early: {r}; screen: {screen:?}"),
         }
         if !typed && screen.contains("ready s-test") {
             att.io.write(b"hello\r".to_vec());
