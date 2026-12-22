@@ -21,6 +21,12 @@ impl SshControlForwards {
         Self::default()
     }
 
+    /// Drops the cached reverse-forward entry for `host_id` so the next
+    /// [`Self::ensure`] re-establishes it on a rebuilt SSH ControlMaster.
+    pub async fn invalidate(&self, host_id: &str) {
+        self.by_host.lock().await.remove(host_id);
+    }
+
     /// Ensures Loom's `local_sock` is reverse-forwarded onto `host` and
     /// returns the remote socket path to export as `LOOM_CONTROL_SOCK`.
     pub async fn ensure(&self, host: &Host, local_sock: &Path) -> Result<PathBuf> {

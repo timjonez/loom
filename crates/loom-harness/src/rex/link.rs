@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::net::UnixStream;
 use tokio::process::Command;
@@ -38,7 +39,34 @@ impl std::error::Error for LinkError {}
 pub async fn server_socket(host: &Host) -> Result<PathBuf, LinkError> {
     match host.kind {
         HostKind::Local => local_socket().await,
-        HostKind::Ssh => remote_socket(host).await,
+        HostKind::Ssh => remote_socket(host, SocketMode::ReuseOrConnect).await,
+    }
+}
+
+/// Returns the current rebuild generation for `host`'s Rex link. Pass this to
+/// [`rebuild_server_socket`] after a connection fails so concurrent callers
+/// recovering from the same tunnel drop only rebuild the tunnel once.
+pub fn current_generation(host: &Host) -> u64 {
+    if host.kind != HostKind::Ssh {
+        return 0;
+    }
+    let Ok(local) = forward_path(&host.id) else {
+        return 0;
+    };
+    forward_slot(&local).generation.load(Ordering::Acquire)
+}
+
+/// Tears down any existing SSH tunnel and forwarded socket for `host` and
+/// rebuilds them from scratch. When `failed_gen` is `Some(g)` and another
+/// caller has already rebuilt the tunnel past generation `g` (and the local
+/// socket is reachable), the freshly rebuilt socket is reused instead.
+pub async fn rebuild_server_socket(
+    host: &Host,
+    failed_gen: Option<u64>,
+) -> Result<PathBuf, LinkError> {
+    match host.kind {
+        HostKind::Local => local_socket().await,
+        HostKind::Ssh => remote_socket(host, SocketMode::Rebuild { failed_gen }).await,
     }
 }
 
@@ -70,14 +98,31 @@ impl SshOutput {
 }
 
 /// Serializes forward setup per local socket path so concurrent callers for
-/// the same SSH host cannot unlink each other's newly forwarded socket.
-fn forward_lock(local: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+/// the same SSH host cannot unlink each other's newly forwarded socket, and
+/// tracks rebuild generations so simultaneous failures only rebuild once.
+struct ForwardSlot {
+    lock: Mutex<()>,
+    generation: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SocketMode {
+    ReuseOrConnect,
+    Rebuild { failed_gen: Option<u64> },
+}
+
+fn forward_slot(local: &Path) -> Arc<ForwardSlot> {
+    static SLOTS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<ForwardSlot>>>> = OnceLock::new();
+    let map = SLOTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     map.lock()
-        .expect("rex forward locks")
+        .expect("rex forward slots")
         .entry(local.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .or_insert_with(|| {
+            Arc::new(ForwardSlot {
+                lock: Mutex::new(()),
+                generation: AtomicU64::new(0),
+            })
+        })
         .clone()
 }
 
@@ -90,26 +135,53 @@ async fn run_ssh(args: Vec<String>) -> Result<SshOutput> {
     })
 }
 
-async fn remote_socket(host: &Host) -> Result<PathBuf, LinkError> {
+async fn remote_socket(host: &Host, mode: SocketMode) -> Result<PathBuf, LinkError> {
     let target = ssh_target(host).ok_or_else(|| LinkError::Other(anyhow!("no ssh target")))?;
     let local = forward_path(&host.id).map_err(LinkError::Other)?;
-    remote_socket_with(&target, &local, run_ssh).await
+    remote_socket_with(&target, &local, mode, run_ssh).await
 }
 
 async fn remote_socket_with<F, Fut>(
     target: &str,
     local: &Path,
+    mode: SocketMode,
     ssh: F,
 ) -> Result<PathBuf, LinkError>
 where
     F: Fn(Vec<String>) -> Fut,
     Fut: Future<Output = Result<SshOutput>>,
 {
-    let lock = forward_lock(local);
-    let _guard = lock.lock().await;
+    let slot = forward_slot(local);
+    let _guard = slot.lock.lock().await;
 
-    if UnixStream::connect(local).await.is_ok() {
-        return Ok(local.to_path_buf());
+    match mode {
+        SocketMode::ReuseOrConnect => {
+            if UnixStream::connect(local).await.is_ok() {
+                return Ok(local.to_path_buf());
+            }
+        }
+        SocketMode::Rebuild { failed_gen } => {
+            if let Some(g) = failed_gen
+                && slot.generation.load(Ordering::Acquire) != g
+                && UnixStream::connect(local).await.is_ok()
+            {
+                return Ok(local.to_path_buf());
+            }
+
+            // Tear down the existing SSH ControlMaster (which may be dead,
+            // wedged, or holding a broken forward) and remove the stale local
+            // socket before establishing a fresh tunnel.
+            let mut exit_args = ssh_master_opts();
+            exit_args.extend([
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "-O".to_string(),
+                "exit".to_string(),
+                target.to_string(),
+            ]);
+            let _ = ssh(exit_args).await;
+            let _ = std::fs::remove_file(local);
+        }
     }
 
     let mut start_args = ssh_master_opts();
@@ -184,6 +256,10 @@ where
         })
         .map_err(LinkError::Other)?;
 
+    if matches!(mode, SocketMode::Rebuild { .. }) {
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     Ok(local.to_path_buf())
 }
 
@@ -226,11 +302,9 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "loom-rex-link-{label}-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
+            let base = PathBuf::from("/tmp");
+            let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let dir = base.join(format!("lrx-{label}-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -250,6 +324,7 @@ mod tests {
     struct MockMuxState {
         forwards: HashMap<String, UnixListener>,
         calls: Vec<Vec<String>>,
+        exit_calls: usize,
         forward_calls: usize,
         cancel_calls: usize,
     }
@@ -278,7 +353,7 @@ mod tests {
             let local = local.clone();
             let state = state.clone();
             tasks.push(tokio::spawn(async move {
-                remote_socket_with("tim@devbox", &local, move |args| {
+                remote_socket_with("tim@devbox", &local, SocketMode::ReuseOrConnect, move |args| {
                     let state = state.clone();
                     async move {
                         let cmd = flag_value(&args, "-O").map(str::to_string);
@@ -350,7 +425,7 @@ mod tests {
             .insert(spec.clone(), orphan_listener);
 
         let st_for_ssh = state.clone();
-        let sock = remote_socket_with("tim@devbox", &local, move |args| {
+        let sock = remote_socket_with("tim@devbox", &local, SocketMode::ReuseOrConnect, move |args| {
             let state = st_for_ssh.clone();
             async move {
                 let cmd = flag_value(&args, "-O").map(str::to_string);
@@ -400,7 +475,7 @@ mod tests {
         let dir = TempDir::new("unreachable");
         let local = dir.path().join("rex-ssh_devbox.sock");
 
-        let err = remote_socket_with("tim@devbox", &local, |args| async move {
+        let err = remote_socket_with("tim@devbox", &local, SocketMode::ReuseOrConnect, |args| async move {
             match flag_value(&args, "-O") {
                 Some("cancel") | Some("forward") => Ok(SshOutput {
                     code: Some(0),
@@ -428,7 +503,7 @@ mod tests {
         let dir = TempDir::new("not-installed");
         let local = dir.path().join("rex-ssh_devbox.sock");
 
-        let err = remote_socket_with("tim@devbox", &local, |_args| async move {
+        let err = remote_socket_with("tim@devbox", &local, SocketMode::ReuseOrConnect, |_args| async move {
             Ok(SshOutput {
                 code: Some(127),
                 stdout: Vec::new(),
@@ -439,5 +514,148 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, LinkError::NotInstalled));
+    }
+
+    #[tokio::test]
+    async fn rebuild_tears_down_stale_master_and_rebinds_reachable_socket() {
+        let dir = TempDir::new("rebuild");
+        let local = dir.path().join("rex-ssh_devbox.sock");
+        let remote = "/run/user/1000/rex/server.sock";
+        let spec = format!("{}:{remote}", local.display());
+
+        // Simulate a stale forwarded socket that still accepts local
+        // UnixStream::connect even though the remote side is broken.
+        let stale_listener = UnixListener::bind(&local).unwrap();
+        assert!(UnixStream::connect(&local).await.is_ok());
+
+        let state = Arc::new(std::sync::Mutex::new(MockMuxState::default()));
+        state
+            .lock()
+            .unwrap()
+            .forwards
+            .insert(spec.clone(), stale_listener);
+
+        let st_for_ssh = state.clone();
+        let sock = remote_socket_with(
+            "tim@devbox",
+            &local,
+            SocketMode::Rebuild { failed_gen: Some(0) },
+            move |args| {
+                let state = st_for_ssh.clone();
+                async move {
+                    let cmd = flag_value(&args, "-O").map(str::to_string);
+                    let spec = flag_value(&args, "-L").map(str::to_string);
+                    let mut st = state.lock().unwrap();
+                    st.calls.push(args);
+                    match (cmd.as_deref(), spec) {
+                        (Some("exit"), _) => {
+                            st.exit_calls += 1;
+                            st.forwards.clear();
+                            Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                        }
+                        (Some("cancel"), Some(spec)) => {
+                            st.cancel_calls += 1;
+                            st.forwards.remove(&spec);
+                            Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                        }
+                        (Some("forward"), Some(spec)) => {
+                            st.forward_calls += 1;
+                            let local_path = spec.split_once(':').unwrap().0.to_string();
+                            st.forwards
+                                .entry(spec)
+                                .or_insert_with(|| UnixListener::bind(&local_path).unwrap());
+                            Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                        }
+                        _ => Ok(SshOutput {
+                            code: Some(0),
+                            stdout: format!(r#"{{"endpoint":"unix://{remote}"}}"#).into_bytes(),
+                            stderr: Vec::new(),
+                        }),
+                    }
+                }
+            },
+        )
+        .await
+        .expect("rebuild should tear down and rebind");
+
+        assert_eq!(sock, local);
+        assert!(UnixStream::connect(&local).await.is_ok());
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.exit_calls, 1);
+        assert_eq!(st.forward_calls, 1);
+        assert_eq!(flag_value(&st.calls[0], "-O"), Some("exit"));
+        assert!(st.calls[0].windows(2).any(|w| w == ["-o", "ServerAliveInterval=15"]));
+        assert!(st.calls[0].windows(2).any(|w| w == ["-o", "ServerAliveCountMax=3"]));
+        assert_eq!(flag_value(&st.calls[3], "-O"), Some("forward"));
+        assert_eq!(forward_slot(&local).generation.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_rebuilds_for_same_generation_only_rebuild_once() {
+        let dir = TempDir::new("concurrent-rebuild");
+        let local = dir.path().join("rex-ssh_devbox.sock");
+        let remote = "/run/user/1000/rex/server.sock";
+        let state = Arc::new(std::sync::Mutex::new(MockMuxState::default()));
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let local = local.clone();
+            let state = state.clone();
+            tasks.push(tokio::spawn(async move {
+                remote_socket_with(
+                    "tim@devbox",
+                    &local,
+                    SocketMode::Rebuild { failed_gen: Some(0) },
+                    move |args| {
+                        let state = state.clone();
+                        async move {
+                            let cmd = flag_value(&args, "-O").map(str::to_string);
+                            let spec = flag_value(&args, "-L").map(str::to_string);
+                            if cmd.is_none() {
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                            }
+                            let mut st = state.lock().unwrap();
+                            st.calls.push(args);
+                            match (cmd.as_deref(), spec) {
+                                (Some("exit"), _) => {
+                                    st.exit_calls += 1;
+                                    st.forwards.clear();
+                                    Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                                }
+                                (Some("cancel"), Some(spec)) => {
+                                    st.cancel_calls += 1;
+                                    st.forwards.remove(&spec);
+                                    Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                                }
+                                (Some("forward"), Some(spec)) => {
+                                    st.forward_calls += 1;
+                                    let local_path = spec.split_once(':').unwrap().0.to_string();
+                                    st.forwards
+                                        .entry(spec)
+                                        .or_insert_with(|| UnixListener::bind(&local_path).unwrap());
+                                    Ok(SshOutput { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+                                }
+                                _ => Ok(SshOutput {
+                                    code: Some(0),
+                                    stdout: format!(r#"{{"endpoint":"unix://{remote}"}}"#)
+                                        .into_bytes(),
+                                    stderr: Vec::new(),
+                                }),
+                            }
+                        }
+                    },
+                )
+                .await
+            }));
+        }
+
+        for task in tasks {
+            let sock = task.await.unwrap().expect("rebuild should succeed");
+            assert_eq!(sock, local);
+        }
+        let st = state.lock().unwrap();
+        assert_eq!(st.exit_calls, 1, "only the first caller should tear down the master");
+        assert_eq!(st.forward_calls, 1, "only the first caller should rebuild the forward");
     }
 }

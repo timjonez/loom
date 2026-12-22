@@ -98,7 +98,8 @@ pub fn ssh_target(host: &Host) -> Option<String> {
 }
 
 /// `ssh` options shared by every Loom connection to a host: one multiplexed
-/// master connection, kept for 10 minutes after the last use.
+/// master connection, kept for 10 minutes after the last use, with keepalives
+/// so dead tunnels are detected and torn down instead of hanging.
 pub fn ssh_master_opts() -> Vec<String> {
     [
         "-o",
@@ -107,6 +108,10 @@ pub fn ssh_master_opts() -> Vec<String> {
         "ControlPersist=600",
         "-o",
         "ControlPath=/tmp/loom-ssh-%r@%h:%p",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
     ]
     .into_iter()
     .map(String::from)
@@ -161,5 +166,16 @@ Host *
         let ssh = ssh_exec_args(&h, "agy acp").unwrap();
         assert!(ssh.contains(&"tim@devbox".to_string()));
         assert!(ssh.contains(&"agy acp".to_string()));
+        assert!(ssh.windows(2).any(|w| w == ["-o", "ServerAliveInterval=15"]));
+        assert!(ssh.windows(2).any(|w| w == ["-o", "ServerAliveCountMax=3"]));
+    }
+
+    #[test]
+    fn ssh_master_opts_include_keepalives() {
+        let opts = ssh_master_opts();
+        assert!(opts.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
+        assert!(opts.windows(2).any(|w| w == ["-o", "ControlPersist=600"]));
+        assert!(opts.windows(2).any(|w| w == ["-o", "ServerAliveInterval=15"]));
+        assert!(opts.windows(2).any(|w| w == ["-o", "ServerAliveCountMax=3"]));
     }
 }
