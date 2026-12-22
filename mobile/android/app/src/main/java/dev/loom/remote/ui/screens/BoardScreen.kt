@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.loom.remote.container
+import dev.loom.remote.data.ConnectionState
 import dev.loom.remote.data.Question
 import dev.loom.remote.data.SessionStatus
 import dev.loom.remote.data.SessionView
@@ -58,7 +59,9 @@ import dev.loom.remote.ui.components.rememberActionRunner
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BoardScreen(snackbar: SnackbarHostState, onOpenWorkstream: (String) -> Unit) {
-    val repo = LocalContext.current.container.repository
+    val container = LocalContext.current.container
+    val repo = container.repository
+    val state by repo.state.collectAsStateWithLifecycle()
     val workstreams by repo.workstreams.collectAsStateWithLifecycle()
     val sessions by repo.sessions.collectAsStateWithLifecycle()
     val questions by repo.questions.collectAsStateWithLifecycle()
@@ -83,6 +86,15 @@ fun BoardScreen(snackbar: SnackbarHostState, onOpenWorkstream: (String) -> Unit)
             modifier = Modifier.fillMaxSize(),
         ) {
             when {
+                !loaded && state is ConnectionState.Failed -> LazyColumn(Modifier.fillMaxSize()) {
+                    item {
+                        EmptyState(
+                            title = "Can't connect to Loom",
+                            body = (state as ConnectionState.Failed).reason,
+                            action = { Button(onClick = { container.unpair() }) { Text("Pair again") } },
+                        )
+                    }
+                }
                 !loaded -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator()
                 }
