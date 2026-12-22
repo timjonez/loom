@@ -375,7 +375,6 @@ pub struct ArchiveForm {
     pub workstream_id: Option<String>,
     pub inspecting: bool,
     pub reports: Vec<WorktreeReport>,
-    pub post_summary: bool,
     pub remove_worktrees: bool,
     pub force: bool,
 }
@@ -2671,10 +2670,9 @@ impl LoomApp {
     /// Opens the archive dialog and inspects each session worktree in the
     /// background for uncommitted or unpushed work.
     pub fn open_archive(&mut self, workstream_id: &str) {
-        let Some(workstream) = self.workstream(workstream_id).cloned() else {
+        if self.workstream(workstream_id).is_none() {
             return;
-        };
-        let has_ticket = workstream.ticket_id.is_some();
+        }
         let targets: Vec<(Session, Host)> = self
             .workstream_sessions(workstream_id)
             .into_iter()
@@ -2688,7 +2686,6 @@ impl LoomApp {
             workstream_id: Some(workstream_id.to_string()),
             inspecting: !targets.is_empty(),
             reports: Vec::new(),
-            post_summary: has_ticket,
             remove_worktrees: true,
             force: false,
         };
@@ -2732,13 +2729,6 @@ impl LoomApp {
         let Some(workstream) = self.workstream(&workstream_id).cloned() else {
             return;
         };
-
-        // Summarize before stopping, while the terminals are still there.
-        if form.post_summary
-            && let Some(ticket) = self.ticket_for_workstream(&workstream).cloned() {
-                let body = self.workstream_summary(&workstream);
-                self.post_comment(ticket, body);
-            }
 
         for s in self.workstream_sessions(&workstream_id) {
             if s.status.is_running() {
@@ -2807,19 +2797,6 @@ impl LoomApp {
         let term = self.manager.terminal(&sess.id)?;
         let text = term.backend.lock().expect("terminal backend").text_tail(40);
         terminal_excerpt(&text)
-    }
-
-    fn workstream_summary(&self, workstream: &Workstream) -> String {
-        let mut body = format!("**Loom Workstream: {}**\n", workstream.title);
-        for s in self.workstream_sessions(&workstream.id) {
-            body.push_str(&format!(
-                "\n### {} ({})\n\n{}\n",
-                s.title,
-                s.status.display_label(),
-                self.session_summary(&s).unwrap_or_else(|| "_No terminal output._".into())
-            ));
-        }
-        body
     }
 
     // ---- hosts ----

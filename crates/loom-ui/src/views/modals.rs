@@ -1029,7 +1029,6 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
         app.archive_form = Default::default();
         return;
     }
-    let has_ticket = workstream.ticket_id.is_some();
     let label = app.workstream_label(&workstream);
     let mut open = true;
     let mut confirm = false;
@@ -1041,18 +1040,16 @@ fn render_archive_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
                     .size(12.0)
                     .color(p.text_muted),
             );
-            ui.add_space(8.0);
             let form = &mut app.archive_form;
-            if has_ticket {
-                ui.checkbox(&mut form.post_summary, "Post a summary comment to the ticket");
-            }
 
             if form.inspecting {
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new("Checking worktrees for uncommitted work…").size(12.0));
                 });
             } else if !form.reports.is_empty() {
+                ui.add_space(8.0);
                 ui.checkbox(&mut form.remove_worktrees, "Remove session worktrees and branches");
                 ui.add_space(4.0);
                 for r in &form.reports {
