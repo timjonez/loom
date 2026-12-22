@@ -394,6 +394,8 @@ pub struct LoomApp {
     pub graph_zoom: f32,
     /// Set to give the selected session's terminal keyboard focus.
     pub focus_terminal: bool,
+    /// Set during rendering when a session terminal holds keyboard focus.
+    pub terminal_focused: bool,
     /// Whether the selected session's terminal fills the whole window.
     pub session_fullscreen: bool,
     pub status_banner: Option<String>,
@@ -560,6 +562,7 @@ impl LoomApp {
             graph_pan: egui::Vec2::new(40.0, 32.0),
             graph_zoom: 0.8,
             focus_terminal: false,
+            terminal_focused: false,
             session_fullscreen: false,
             status_banner: None,
             new_workstream: NewWorkstreamForm::default(),
@@ -2702,6 +2705,7 @@ impl LoomApp {
     /// Renders one frame of the whole window.
     pub fn render(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.terminal_focused = false;
         self.poll_omarchy_theme();
         if self.theme_dirty {
             configure_theme(&ctx, &self.theme.palette);
@@ -2719,6 +2723,7 @@ impl LoomApp {
             if self.leader.armed {
                 render_leader_hint(&ctx, &p, &self.key_settings.leader);
             }
+            self.handle_universal_clipboard(&ctx);
             self.update_attention(&ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
@@ -2776,9 +2781,47 @@ impl LoomApp {
         if self.leader.armed {
             render_leader_hint(&ctx, &p, &self.key_settings.leader);
         }
+        self.handle_universal_clipboard(&ctx);
         self.update_attention(&ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    /// Supports Omarchy / X11 universal copy (`Ctrl+Insert`) and paste
+    /// (`Shift+Insert`) in non-terminal egui widgets (such as modal text inputs)
+    /// on platforms where `egui-winit` does not translate them.
+    fn handle_universal_clipboard(&self, ctx: &egui::Context) {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        if !self.terminal_focused {
+            let (mut copy, mut paste) = (false, false);
+            ctx.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::Key {
+                        key: egui::Key::Insert,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if modifiers.command_only() {
+                            copy = true;
+                        } else if modifiers.shift_only() {
+                            paste = true;
+                        }
+                    }
+                }
+            });
+            if copy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+                ctx.request_repaint();
+            }
+            if paste {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let _ = ctx;
     }
 
     /// Takes the leader and the key after it out of this frame's input and

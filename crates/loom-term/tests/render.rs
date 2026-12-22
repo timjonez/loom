@@ -482,3 +482,158 @@ fn copy_shortcut_puts_the_highlight_on_the_clipboard() {
     assert!(copied.as_deref().is_some_and(|t| t.starts_with("hello world")), "{copied:?}");
     assert!(io.writes.lock().unwrap().is_empty(), "copy does not send ^C");
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn copy_key_bindings_put_highlight_on_clipboard() {
+    let cases = [
+        (egui::Key::C, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        (egui::Key::Insert, egui::Modifiers::COMMAND),
+    ];
+    for (key, mods) in cases {
+        let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+        drag(
+            &ctx,
+            &mut backend,
+            egui::Modifiers::SHIFT,
+            egui::pos2(9.0, 12.0),
+            egui::pos2(400.0, 12.0),
+        );
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events: vec![
+                egui::Event::ModifiersChanged(mods),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+            ],
+            ..Default::default()
+        };
+        let out = run_headless(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let view = TerminalView::new(ui, &mut backend).set_focus(true);
+                ui.add(view);
+            });
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert!(
+            copied.as_deref().is_some_and(|t| t.starts_with("hello world")),
+            "{key:?} + {mods:?}: {copied:?}"
+        );
+        assert!(io.writes.lock().unwrap().is_empty(), "{key:?} + {mods:?} does not write to pty");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn paste_key_bindings_request_and_write_clipboard_text() {
+    let cases = [
+        (egui::Key::V, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        (egui::Key::Insert, egui::Modifiers::SHIFT),
+    ];
+    for (key, mods) in cases {
+        // Enable bracketed paste mode so we verify paste formatting too.
+        let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?2004h");
+        let press_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events: vec![
+                egui::Event::ModifiersChanged(mods),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+            ],
+            ..Default::default()
+        };
+        let out = run_headless(&ctx, press_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let view = TerminalView::new(ui, &mut backend).set_focus(true);
+                ui.add(view);
+            });
+        });
+        let requested = out.viewport_output.values().any(|v| {
+            v.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+        });
+        assert!(requested, "{key:?} + {mods:?} should request clipboard paste");
+
+        // Next frame: eframe delivers Event::Paste even if modifiers were released.
+        let paste_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::Paste("remote text".into()),
+            ],
+            ..Default::default()
+        };
+        let _ = run_headless(&ctx, paste_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let view = TerminalView::new(ui, &mut backend).set_focus(true);
+                ui.add(view);
+            });
+        });
+        assert_eq!(
+            io.writes.lock().unwrap().as_slice(),
+            b"\x1b[200~remote text\x1b[201~",
+            "{key:?} + {mods:?} should paste text instead of ^V"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn paste_key_binding_falls_back_to_empty_paste_when_clipboard_has_no_text() {
+    let (ctx, mut backend, io) = terminal_with_text(b"");
+    let mods = egui::Modifiers::SHIFT;
+    let press_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::Key {
+                key: egui::Key::Insert,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut empty_paste = None;
+    let _ = run_headless(&ctx, press_input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend)
+                .set_focus(true)
+                .on_empty_paste(&mut empty_paste);
+            ui.add(view);
+        });
+    });
+    assert!(empty_paste.is_none(), "not fired on the requesting frame");
+
+    // Next frame: RequestPaste yielded neither Paste nor PasteImage (e.g. Wayland image).
+    let empty_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    let _ = run_headless(&ctx, empty_input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, &mut backend)
+                .set_focus(true)
+                .on_empty_paste(&mut empty_paste);
+            ui.add(view);
+        });
+    });
+    assert_eq!(empty_paste, Some(mods), "hands off to image paste on next frame");
+    assert!(io.writes.lock().unwrap().is_empty(), "does not send ^V");
+}

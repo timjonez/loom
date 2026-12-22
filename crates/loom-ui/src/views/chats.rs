@@ -399,7 +399,9 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                                     }))
                                     .set_focus(app.focus_terminal)
                                     .on_empty_paste(&mut empty_paste_mods);
-                                ui.add(view);
+                                if ui.add(view).has_focus() {
+                                    app.terminal_focused = true;
+                                }
                             });
                         backend.last_content().terminal_mode
                     };
