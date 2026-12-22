@@ -636,7 +636,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 }
 
 /// Picks whichever of `cand_a` or `cand_b` has stronger WCAG contrast against `bg`.
-fn best_contrast_text(bg: Color32, cand_a: Color32, cand_b: Color32) -> Color32 {
+pub(crate) fn best_contrast_text(bg: Color32, cand_a: Color32, cand_b: Color32) -> Color32 {
     if contrast_ratio(cand_a, bg) >= contrast_ratio(cand_b, bg) {
         cand_a
     } else {

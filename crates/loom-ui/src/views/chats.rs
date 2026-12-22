@@ -3,8 +3,8 @@ use crate::keys::LeaderAction;
 use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::widgets::{
-    danger_button, empty_state_card, pill_badge, primary_button, program_chip, secondary_button,
-    status_pill,
+    UNSEEN_IDLE_HINT, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
+    primary_button, program_chip, secondary_button, status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::{Session, SessionStatus};
@@ -239,17 +239,24 @@ pub(crate) fn render_session_card(
             });
 
         card_rect = frame_resp.response.rect;
+        let unseen = !is_archived && app.is_unseen_idle(&sess.id);
+        if unseen {
+            paint_unseen_bubble(ui.painter(), card_rect, None, card_fill, p);
+        }
         let mut click_rect = card_rect;
         if btn_rect.is_positive() {
             click_rect.max.x = (btn_rect.min.x - 4.0).max(click_rect.min.x);
         }
-        let card_resp = ui
+        let mut card_resp = ui
             .interact(
                 click_rect,
                 ui.scope_id().with("session_row_click"),
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if unseen {
+            card_resp = card_resp.on_hover_text(UNSEEN_IDLE_HINT);
+        }
 
         if btn_clicked {
             action = Some(if is_archived {

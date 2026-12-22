@@ -1,4 +1,4 @@
-use crate::theme::{Palette, status_color, status_soft_bg};
+use crate::theme::{Palette, best_contrast_text, status_color, status_soft_bg};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use loom_core::models::SessionStatus;
 
@@ -11,6 +11,77 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.0).strong().color(fg));
         });
+}
+
+pub const UNSEEN_IDLE_HINT: &str = "Went idle while you were away. Opening it clears this.";
+
+/// Hover text for a workstream's unseen-idle count.
+pub fn unseen_idle_summary(count: usize) -> String {
+    match count {
+        1 => "1 session went idle while you were away".into(),
+        n => format!("{n} sessions went idle while you were away"),
+    }
+}
+
+/// The bubble marking sessions that went idle while you weren't looking,
+/// painted inside the top-right corner of `rect`. A plain dot for one session,
+/// or a numbered pill when `count` is given. `ring` should match the fill
+/// behind it. Returns the bubble's rect.
+pub fn paint_unseen_bubble(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    count: Option<usize>,
+    ring: Color32,
+    p: &Palette,
+) -> egui::Rect {
+    let inset = 7.0;
+    let (bubble, label) = layout_bubble(painter, count, p);
+    let bubble = bubble.translate(egui::vec2(rect.right() - inset - bubble.width(), rect.top() + inset));
+    paint_bubble(painter, bubble, label, ring, p);
+    bubble
+}
+
+/// [`paint_unseen_bubble`] laid out inline, for rows and headers.
+pub fn unseen_bubble(ui: &mut egui::Ui, count: Option<usize>, ring: Color32, p: &Palette) -> egui::Response {
+    let (size, label) = layout_bubble(ui.painter(), count, p);
+    let (rect, resp) = ui.allocate_exact_size(size.size(), egui::Sense::hover());
+    paint_bubble(ui.painter(), rect, label, ring, p);
+    resp
+}
+
+/// The bubble's size at the origin, and its number if it has one.
+fn layout_bubble(
+    painter: &egui::Painter,
+    count: Option<usize>,
+    p: &Palette,
+) -> (egui::Rect, Option<std::sync::Arc<egui::Galley>>) {
+    let Some(n) = count else {
+        return (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(9.0, 9.0)), None);
+    };
+    let fg = best_contrast_text(p.idle, Color32::from_rgb(13, 14, 18), Color32::WHITE);
+    let galley = painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(10.5), fg);
+    let h = 16.0;
+    let w = (galley.size().x + 10.0).max(h);
+    (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)), Some(galley))
+}
+
+fn paint_bubble(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    label: Option<std::sync::Arc<egui::Galley>>,
+    ring: Color32,
+    p: &Palette,
+) {
+    painter.rect(
+        rect,
+        CornerRadius::same((rect.height() / 2.0) as u8),
+        p.idle,
+        Stroke::new(2.0_f32, ring),
+        egui::StrokeKind::Outside,
+    );
+    if let Some(galley) = label {
+        painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::PLACEHOLDER);
+    }
 }
 
 /// A small monospace chip naming the program a session's terminal is running
