@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - master
-    tags:
-      - 'v*'
     paths-ignore:
       - '**.md'
   pull_request:
@@ -15,12 +13,19 @@ on:
       - 'mobile/android/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
+  # The Linux Packages workflow calls this to build the APK for a release.
+  workflow_call:
+    inputs:
+      version:
+        description: Release version, such as 0.3.0. Builds only the release APK, with this version.
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
@@ -71,17 +76,22 @@ jobs:
           LOOM_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LOOM_ANDROID_KEYSTORE_PASSWORD }}
           LOOM_ANDROID_KEY_ALIAS: ${{ secrets.LOOM_ANDROID_KEY_ALIAS }}
           LOOM_ANDROID_KEY_PASSWORD: ${{ secrets.LOOM_ANDROID_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            ./gradlew --no-daemon :app:assembleRelease -PloomVersionName="${version}" -PloomVersionCode="${GITHUB_RUN_NUMBER}"
+          if [[ -n "${RELEASE_VERSION:-}" ]]; then
+            version="${RELEASE_VERSION}"
+            # The version code has to grow with every release, so derive it from the version: 1.2.3 -> 1002003.
+            IFS=. read -r major minor patch <<< "${version%%[!0-9.]*}"
+            code=$(( 10#${major:-0} * 1000000 + 10#${minor:-0} * 1000 + 10#${patch:-0} ))
+            ./gradlew --no-daemon :app:assembleRelease -PloomVersionName="${version}" -PloomVersionCode="${code}"
           else
+            version="${GITHUB_REF_NAME//\//-}"
             ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease
           fi
           mkdir -p "${RUNNER_TEMP}/apk"
-          cp app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/apk/loom-remote-${version//\//-}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/apk/loom-remote-${version}.apk"
 
       - name: Upload test reports
         if: failure()
@@ -97,36 +107,3 @@ jobs:
           path: ${{ runner.temp }}/apk/*.apk
           if-no-files-found: error
 
-  release:
-    name: Attach APK to release
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download APK
-        uses: actions/download-artifact@v4
-        with:
-          name: loom-remote-apk
-          path: ${{ runner.temp }}/apk
-
-      - name: Upload to the GitHub release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          apk=$(ls "${RUNNER_TEMP}"/apk/*.apk)
-          # The Linux packages workflow usually creates the release; wait for it briefly.
-          for _ in $(seq 1 30); do
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" "$apk" --clobber
-              exit 0
-            fi
-            sleep 20
-          done
-          gh release create "$TAG" "$apk" --title "Loom ${TAG}" --generate-notes

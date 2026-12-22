@@ -219,9 +219,18 @@ jobs:
           path: ${{ runner.temp }}/deb-out/*.deb
           if-no-files-found: error
 
+  android:
+    name: Android app
+    needs: prepare
+    if: needs.prepare.outputs.is_release == 'true'
+    uses: ./.github/workflows/android.yml
+    with:
+      version: ${{ needs.prepare.outputs.pkgver }}
+    secrets: inherit
+
   release:
     name: Publish GitHub Release
-    needs: [prepare, arch, debian]
+    needs: [prepare, arch, debian, android]
     if: needs.prepare.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -248,7 +257,7 @@ jobs:
 
           (
             cd "$assets_dir"
-            sha256sum *.pkg.tar.zst *.deb PKGBUILD > SHA256SUMS
+            sha256sum *.pkg.tar.zst *.deb *.apk PKGBUILD > SHA256SUMS
             cat SHA256SUMS
           )
 
@@ -276,6 +285,10 @@ jobs:
           # Or install only the CLI
           sudo apt install ./loom_${PKGVER}_amd64.deb
           \`\`\`
+
+          ### Android (Loom Remote)
+
+          Download \`loom-remote-${PKGVER}.apk\` on your phone and open it to install (Android 10+). Then turn on **Settings → Remote Control** in Loom on your computer and scan the pairing code.
           EOF
 
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
@@ -283,6 +296,7 @@ jobs:
               --repo "$GH_REPO" \
               "$assets_dir"/*.pkg.tar.zst \
               "$assets_dir"/*.deb \
+              "$assets_dir"/*.apk \
               "$assets_dir/PKGBUILD" \
               "$assets_dir/SHA256SUMS" \
               --clobber
@@ -291,6 +305,7 @@ jobs:
               --repo "$GH_REPO" \
               "$assets_dir"/*.pkg.tar.zst \
               "$assets_dir"/*.deb \
+              "$assets_dir"/*.apk \
               "$assets_dir/PKGBUILD" \
               "$assets_dir/SHA256SUMS" \
               --title "Loom ${TAG}" \
