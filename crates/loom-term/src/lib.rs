@@ -8,6 +8,7 @@ mod backend;
 mod bindings;
 mod font;
 mod pty;
+pub mod snapshot;
 mod theme;
 mod types;
 mod view;

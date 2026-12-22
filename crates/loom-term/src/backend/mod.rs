@@ -248,6 +248,11 @@ impl TerminalBackend {
         out
     }
 
+    /// The visible screen as styled text, for remote viewers.
+    pub fn screen_snapshot(&self) -> crate::snapshot::ScreenSnapshot {
+        crate::snapshot::snapshot(&self.term.lock())
+    }
+
     pub fn process_command(&mut self, cmd: BackendCommand) {
         let term = self.term.clone();
         let mut term = term.lock();
