@@ -1,0 +1,154 @@
+# Remote Control protocol
+
+Remote Control lets a phone drive the Loom desktop that's running on your computer. The phone is a window onto that desktop's workstreams, sessions and Inbox. Nothing runs on the phone, and nothing goes through a cloud service: the phone connects straight to the desktop over a private network, Tailscale or your LAN.
+
+This document describes the wire protocol, version **1**. The server is `crates/loom-remote`. The reference client is the Android app in `mobile/android` (`data/LoomClient.kt`).
+
+## Transport
+
+- **WebSocket over TLS** (`wss://<host>:<port>/`), default port **7520**. Text frames only, each one JSON object, 1 MiB at most.
+- The desktop binds the address set under **Settings → Remote Control**. With no address set it picks the Tailscale address first (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), then a private LAN address. It never binds a public address unless you type one in.
+- The certificate is **self-signed** and made once, then kept in `~/.config/loom/remote/{cert,key}.der`. Clients don't check a CA or the host name. They **pin the SHA-256 of the leaf certificate's DER encoding** (64 lowercase hex digits), which they get from the pairing QR code. Turning Remote Control off and on keeps the certificate. Deleting those files makes a new one, so every phone has to pair again.
+- The server pings every 20 s. The TLS handshake must finish within 10 s.
+
+## Messages
+
+Requests and responses use the same shape as the local control socket (`crates/loom-core/src/control.rs`):
+
+```json
+{"id": 7, "method": "session.list", "params": {}}
+{"id": 7, "ok": true, "result": [ ... ]}
+{"id": 7, "ok": false, "error": "session 0193… has no live terminal"}
+```
+
+`id` is chosen by the client and echoed back. Responses can arrive out of order. Events the server pushes have no `id`:
+
+```json
+{"event": "session.updated", "data": { ... }}
+```
+
+## Signing in
+
+The **first** message on every connection must be `hello` or `pair`. Anything else gets `sign in with \`hello\` or \`pair\` first`. A client that doesn't sign in within 15 s is disconnected.
+
+### `pair`: redeem a pairing code
+
+Pairing codes come from **Settings → Remote Control → Pair a phone**, or from `loom remote pair`. A code is 8 characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789`, shown as `ABCD-2345`. The server ignores case, dashes and spaces. A code works once, lasts 5 minutes, and is burned after 5 wrong tries.
+
+```json
+{"id": 1, "method": "pair", "params": {"code": "ABCD2345", "device_name": "Pixel 9"}}
+{"id": 1, "ok": true, "result": {"protocol": 1, "device_id": "0193…", "server_name": "laptop", "loom_version": "0.2.1", "token": "…"}}
+```
+
+`token` appears only in the reply to `pair`. Store it securely (the Android app keeps it encrypted with an Android Keystore key). The desktop keeps only its SHA-256, in the `remote_device` table. `device_name` is cut to 60 characters.
+
+### `hello`: sign in with a saved token
+
+```json
+{"id": 1, "method": "hello", "params": {"token": "…", "protocol": 1}}
+{"id": 1, "ok": true, "result": {"protocol": 1, "device_id": "0193…", "server_name": "laptop", "loom_version": "0.2.1"}}
+```
+
+If the device was removed in Loom, the reply is the error `unknown device; it may have been removed in Loom. Pair again.`, and clients should stop retrying.
+
+### Rate limiting
+
+Each IP address gets 5 failed `hello` or `pair` attempts per 60 s. After that the server turns it away without checking.
+
+### Pairing link
+
+The QR code encodes:
+
+```
+loom://pair?h=<host>&p=<port>&fp=<sha256 hex>&c=<code>&n=<server name>
+```
+
+Values are percent-encoded, and IPv6 hosts appear without brackets. When a phone pairs by typing the address and code instead, it has no fingerprint to pin. It connects once, shows the fingerprint it saw, and asks the user to compare it with the one in Settings (shown as `ab12cd34…9f8e7d6c`) before redeeming the code.
+
+## Methods
+
+Once signed in, a client can call every method on the local control socket. Params and results are the same; see `crates/loom-harness/src/control.rs` and `loom --help`:
+
+| Area | Methods |
+| --- | --- |
+| Workstreams | `workstream.list`, `workstream.get`, `workstream.create`, `workstream.update`, `workstream.archive`, `workstream.unarchive`, `workstream.delete`, `workstream.link`, `workstream.unlink`, `workstream.set_ticket` |
+| Sessions | `session.list`, `session.get`, `session.create`, `session.update`, `session.launch`, `session.stop`, `session.delete`, `session.wait`, `session.read`, `session.screen`, `session.send`, `session.input` |
+| Inbox | `question.list`, `question.get`, `question.answer`, `question.dismiss` |
+| Hosts | `host.list` |
+
+Two of these were added for Remote Control:
+
+- `session.input {session_id, data}` writes `data` to the terminal as-is, without pressing Enter. Use it for keys such as Esc (`\u001b`), arrows (`\u001b[A`) and Ctrl+C (`\u0003`). `session.send {session_id, data, enter}` types text and, by default, presses Enter.
+- `session.screen {session_id}` returns the current screen in the same form as a full `terminal.frame`, without `session_id` and `full`. Its `lines` hold every row in order, as `{spans}` without a `row` field.
+
+A phone can **not** call `remote.*` (only the desktop manages Remote Control), `question.ask` (only agents inside sessions ask questions), or `hello`/`pair` again. These fail with `<method> isn't available over Remote Control`.
+
+### Terminal streaming
+
+```json
+{"id": 9, "method": "terminal.subscribe", "params": {"session_id": "0193…"}}
+{"id": 9, "ok": true, "result": {"subscribed": true}}
+```
+
+This fails with `session <id> has no live terminal` when the session isn't running. Start it with `session.launch`, then subscribe again. While subscribed, the server sends `terminal.frame` at most every 80 ms, and only when the screen changed. `terminal.unsubscribe {session_id}` stops the stream. A client can subscribe to several sessions at once.
+
+The terminal keeps the desktop's size. The phone never resizes it, so it renders the desktop's columns and scales or scrolls them to fit.
+
+## Events
+
+Every signed-in connection receives these events:
+
+### `session.updated`
+
+A session's status or fields changed.
+
+```json
+{"session": { SessionView }, "previous_status": "working", "workstream_title": "Billing", "workstream_muted": false}
+```
+
+`previous_status` is `null` when the session is new to the server. Statuses are `ready`, `working`, `idle`, `needs_you`, `finished` and `failed`. The phone notifies on the same transitions as the desktop:
+- anything → `needs_you`
+- `working` → `idle`
+- a running status → `finished` or `failed`
+
+It skips muted sessions and workstreams.
+
+### `question.created`
+
+An agent asked something in the Inbox.
+
+```json
+{"question": { Question }, "session_title": "api", "workstream_title": "Billing"}
+```
+
+### `state.changed`
+
+Something else in Loom's store changed, such as workstreams, links or answered questions. The event has no data. Re-read whatever you show. It's sent at most once a second.
+
+### `terminal.frame`
+
+Only for subscribed sessions.
+
+```json
+{
+  "session_id": "0193…", "full": true, "cols": 120, "rows": 40,
+  "fg": 14211288, "bg": 1579032,
+  "cursor": {"row": 39, "col": 2, "visible": true},
+  "lines": [{"row": 0, "spans": [{"text": "$ ", "fg": 5294200}, {"text": "cargo test", "style": 1}]}]
+}
+```
+
+- The first frame after each subscribe, and every frame after a resize, has `full: true` and carries every row. Later frames carry only the rows that changed, and those replace the whole row.
+- Colours are `0xRRGGBB` integers. A span without `fg` or `bg` uses the frame's default.
+- `style` is a bit set: 1 bold, 2 italic, 4 underline, 8 inverse, 16 dim, 32 strikethrough. A span with no style omits it.
+
+### `terminal.closed`
+
+`{"session_id": "…"}`: the subscribed session's terminal ended, and its stream stops.
+
+## Desktop side
+
+- **Settings → Remote Control**: turn it on, choose the address and port, pair a phone (QR code plus typed address and code, with a 5-minute countdown), and see or remove paired phones. The sidebar shows which phone is connected, or how many.
+- Settings are saved in `~/.config/loom/remote.json` (`enabled`, `bind_address`, `port`).
+- `loom remote status|on|off|pair|devices|revoke <id>` does the same from a terminal. `loom remote pair` prints the QR code as text.
+- Removing a phone deletes its token, so the next `hello` from that phone fails.

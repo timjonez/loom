@@ -1,0 +1,129 @@
+name: Android App
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches:
+      - master
+    paths:
+      - 'mobile/android/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Test and build APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.LOOM_ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+            echo "${KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            echo "LOOM_ANDROID_KEYSTORE=${RUNNER_TEMP}/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::LOOM_ANDROID_KEYSTORE_BASE64 isn't set; the release APK is signed with a debug key"
+          fi
+
+      - name: Build APKs
+        env:
+          LOOM_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LOOM_ANDROID_KEYSTORE_PASSWORD }}
+          LOOM_ANDROID_KEY_ALIAS: ${{ secrets.LOOM_ANDROID_KEY_ALIAS }}
+          LOOM_ANDROID_KEY_PASSWORD: ${{ secrets.LOOM_ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ./gradlew --no-daemon :app:assembleRelease -PloomVersionName="${version}" -PloomVersionCode="${GITHUB_RUN_NUMBER}"
+          else
+            ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease
+          fi
+          mkdir -p "${RUNNER_TEMP}/apk"
+          cp app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/apk/loom-remote-${version//\//-}.apk"
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-reports
+          path: mobile/android/app/build/reports/tests
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: loom-remote-apk
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Attach APK to release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: loom-remote-apk
+          path: ${{ runner.temp }}/apk
+
+      - name: Upload to the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          apk=$(ls "${RUNNER_TEMP}"/apk/*.apk)
+          # The Linux packages workflow usually creates the release; wait for it briefly.
+          for _ in $(seq 1 30); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$apk" --clobber
+              exit 0
+            fi
+            sleep 20
+          done
+          gh release create "$TAG" "$apk" --title "Loom ${TAG}" --generate-notes
