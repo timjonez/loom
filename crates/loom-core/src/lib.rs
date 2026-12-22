@@ -5,5 +5,6 @@ pub mod history;
 pub mod hosts;
 pub mod layout;
 pub mod models;
+pub mod qr;
 pub mod store;
 pub mod worktree;

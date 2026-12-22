@@ -1,0 +1,31 @@
+[package]
+name = "loom-remote"
+version.workspace = true
+edition.workspace = true
+description = "Loom Remote Control: a TLS WebSocket gateway to Loom's control API for paired phones."
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+if-addrs = "0.16"
+loom-core = { path = "../loom-core" }
+loom-harness = { path = "../loom-harness" }
+loom-term = { path = "../loom-term" }
+rand = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = "0.28"
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+egui.workspace = true
+tempfile = "3"
