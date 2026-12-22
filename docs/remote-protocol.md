@@ -92,7 +92,25 @@ A phone can **not** call `remote.*` (only the desktop manages Remote Control), `
 
 This fails with `session <id> has no live terminal` when the session isn't running. Start it with `session.launch`, then subscribe again. While subscribed, the server sends `terminal.frame` at most every 80 ms, and only when the screen changed. `terminal.unsubscribe {session_id}` stops the stream. A client can subscribe to several sessions at once.
 
-The terminal keeps the desktop's size. The phone never resizes it, so it renders the desktop's columns and scales or scrolls them to fit.
+### Sizing the terminal for a phone
+
+A session has one terminal, sized by the desktop. A phone can borrow it:
+
+```json
+{"id": 10, "method": "terminal.resize", "params": {"session_id": "0193…", "cols": 52, "rows": 30}}
+{"id": 10, "ok": true, "result": {"cols": 52, "rows": 30}}
+```
+
+- The terminal, and the program in it, take that size. Columns are clamped to 20–500 and rows to 5–300, and the reply carries the size actually used. A phone sends this again whenever its viewport changes, such as when the keyboard opens.
+- The desktop shows the narrower terminal, with a **sized for phone** badge, until the size is given back.
+- The size goes back to the desktop's when:
+  - the phone calls `terminal.release {session_id}`
+  - the phone unsubscribes or disconnects
+  - someone types or clicks in that terminal on the desktop, which always wins
+- When several phones resize the same terminal, the latest one wins. The size restored afterwards is always the desktop's.
+- Frames carry `remote_sized`: true while a phone holds the size. A phone that sized the terminal and then sees `remote_sized: false` knows the desktop took it back. Changing `remote_sized` always sends a full frame.
+
+Without resizing, the phone renders the desktop's columns and scales or scrolls them to fit.
 
 ## Events
 
@@ -133,12 +151,13 @@ Only for subscribed sessions.
 {
   "session_id": "0193…", "full": true, "cols": 120, "rows": 40,
   "fg": 14211288, "bg": 1579032,
-  "cursor": {"row": 39, "col": 2, "visible": true},
+  "cursor": {"row": 39, "col": 2, "visible": true}, "remote_sized": false,
   "lines": [{"row": 0, "spans": [{"text": "$ ", "fg": 5294200}, {"text": "cargo test", "style": 1}]}]
 }
 ```
 
 - The first frame after each subscribe, and every frame after a resize, has `full: true` and carries every row. Later frames carry only the rows that changed, and those replace the whole row.
+- `remote_sized` is true while a phone holds the terminal's size (see above).
 - Colours are `0xRRGGBB` integers. A span without `fg` or `bg` uses the frame's default.
 - `style` is a bit set: 1 bold, 2 italic, 4 underline, 8 inverse, 16 dim, 32 strikethrough. A span with no style omits it.
 

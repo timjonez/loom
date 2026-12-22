@@ -2,7 +2,8 @@ use crate::auth::{FailureLimiter, Pairing, hash_token, new_token};
 use crate::protocol::{
     EVENT_QUESTION_CREATED, EVENT_SESSION_UPDATED, EVENT_STATE_CHANGED, EVENT_TERMINAL_CLOSED,
     EVENT_TERMINAL_FRAME, EventMessage, HelloParams, PROTOCOL_VERSION, PairParams, QuestionEvent,
-    SessionEvent, TerminalClosed, TerminalParams, Welcome, diff_frame,
+    RESIZE_COLS, RESIZE_ROWS, ResizeParams, SessionEvent, TerminalClosed, TerminalParams, Welcome,
+    diff_frame,
 };
 use crate::tls::TlsIdentity;
 use anyhow::{Context, Result, bail};
@@ -140,7 +141,7 @@ impl RemoteServer {
             .values()
             .map(|c| c.info.clone())
             .collect();
-        list.sort_by(|a, b| a.connected_at.cmp(&b.connected_at));
+        list.sort_by_key(|a| a.connected_at);
         list
     }
 
@@ -251,7 +252,7 @@ async fn handle_connection(
     );
     (shared.on_connections_changed)();
 
-    let res = serve(&shared, sink, stream, close).await;
+    let res = serve(&shared, conn_id, sink, stream, close).await;
 
     shared.conns.lock().expect("conns lock").remove(&conn_id);
     (shared.on_connections_changed)();
@@ -373,7 +374,13 @@ fn pair(
 }
 
 /// Serves a signed-in connection until it closes or is told to.
-async fn serve(shared: &Arc<Shared>, mut sink: WsSink, mut stream: WsStream, close: Arc<Notify>) -> Result<()> {
+async fn serve(
+    shared: &Arc<Shared>,
+    conn_id: u64,
+    mut sink: WsSink,
+    mut stream: WsStream,
+    close: Arc<Notify>,
+) -> Result<()> {
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOX);
 
     let writer = tokio::spawn(async move {
@@ -394,7 +401,7 @@ async fn serve(shared: &Arc<Shared>, mut sink: WsSink, mut stream: WsStream, clo
         let _ = sink.close().await;
     });
     let events = tokio::spawn(forward_events(shared.clone(), out_tx.clone()));
-    let mut terminals: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut conn = ConnState::new(conn_id);
 
     let res = loop {
         let msg = tokio::select! {
@@ -407,24 +414,51 @@ async fn serve(shared: &Arc<Shared>, mut sink: WsSink, mut stream: WsStream, clo
             Some(Ok(_)) => continue,
             Some(Err(e)) => break Err(e.into()),
         };
-        handle_request(shared, &raw, &out_tx, &mut terminals).await;
+        handle_request(shared, &raw, &out_tx, &mut conn).await;
     };
 
-    for (_, t) in terminals {
-        t.abort();
-    }
+    conn.close(shared);
     events.abort();
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     res
 }
 
-async fn handle_request(
-    shared: &Arc<Shared>,
-    raw: &str,
-    out_tx: &mpsc::Sender<Message>,
-    terminals: &mut HashMap<String, JoinHandle<()>>,
-) {
+/// What one signed-in connection holds: its terminal streams, and the
+/// sessions whose terminal size it set.
+struct ConnState {
+    id: u64,
+    terminals: HashMap<String, JoinHandle<()>>,
+    sized: HashSet<String>,
+}
+
+impl ConnState {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            terminals: HashMap::new(),
+            sized: HashSet::new(),
+        }
+    }
+
+    fn release(&mut self, shared: &Shared, sid: &str) {
+        if self.sized.remove(sid) {
+            shared.api.manager().release_remote_size(sid, self.id);
+        }
+    }
+
+    /// Stops every stream and gives every size back to the desktop.
+    fn close(&mut self, shared: &Shared) {
+        for (_, t) in self.terminals.drain() {
+            t.abort();
+        }
+        for sid in std::mem::take(&mut self.sized) {
+            shared.api.manager().release_remote_size(&sid, self.id);
+        }
+    }
+}
+
+async fn handle_request(shared: &Arc<Shared>, raw: &str, out_tx: &mpsc::Sender<Message>, conn: &mut ConnState) {
     let req: ControlRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -450,12 +484,12 @@ async fn handle_request(
             })();
             match res {
                 Ok(sid) => {
-                    if let Some(old) = terminals.remove(&sid) {
+                    if let Some(old) = conn.terminals.remove(&sid) {
                         old.abort();
                     }
                     let _ = out_tx.send(reply(Ok(json!({"subscribed": true})))).await;
                     let task = tokio::spawn(stream_terminal(shared.clone(), sid.clone(), out_tx.clone()));
-                    terminals.insert(sid, task);
+                    conn.terminals.insert(sid, task);
                 }
                 Err(e) => {
                     let _ = out_tx.send(reply(Err(e))).await;
@@ -466,10 +500,32 @@ async fn handle_request(
             let res = serde_json::from_value::<TerminalParams>(req.params.clone())
                 .context("invalid method params")
                 .map(|p| {
-                    if let Some(t) = terminals.remove(&p.session_id) {
+                    if let Some(t) = conn.terminals.remove(&p.session_id) {
                         t.abort();
                     }
+                    conn.release(shared, &p.session_id);
                     json!({"unsubscribed": true})
+                });
+            let _ = out_tx.send(reply(res)).await;
+        }
+        "terminal.resize" => {
+            let res = serde_json::from_value::<ResizeParams>(req.params.clone())
+                .context("invalid method params")
+                .and_then(|p| {
+                    let cols = p.cols.clamp(*RESIZE_COLS.start(), *RESIZE_COLS.end());
+                    let rows = p.rows.clamp(*RESIZE_ROWS.start(), *RESIZE_ROWS.end());
+                    shared.api.manager().set_remote_size(&p.session_id, conn.id, cols, rows)?;
+                    conn.sized.insert(p.session_id);
+                    Ok(json!({"cols": cols, "rows": rows}))
+                });
+            let _ = out_tx.send(reply(res)).await;
+        }
+        "terminal.release" => {
+            let res = serde_json::from_value::<TerminalParams>(req.params.clone())
+                .context("invalid method params")
+                .map(|p| {
+                    conn.release(shared, &p.session_id);
+                    json!({"released": true})
                 });
             let _ = out_tx.send(reply(res)).await;
         }

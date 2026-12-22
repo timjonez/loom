@@ -39,6 +39,18 @@ pub struct TerminalParams {
     pub session_id: String,
 }
 
+/// `terminal.resize`: the phone's viewport, in cells.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResizeParams {
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// The sizes a phone may ask for; anything outside is clamped.
+pub const RESIZE_COLS: std::ops::RangeInclusive<u16> = 20..=500;
+pub const RESIZE_ROWS: std::ops::RangeInclusive<u16> = 5..=300;
+
 /// Sent without a request: `{"event": "...", "data": {...}}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventMessage<T> {
@@ -88,6 +100,9 @@ pub struct TerminalFrame {
     pub bg: u32,
     pub cursor: ScreenCursor,
     pub lines: Vec<FrameLine>,
+    /// A phone holds the terminal's size (see `terminal.resize`). It goes
+    /// back to false when that's released or the desktop takes it back.
+    pub remote_sized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +118,11 @@ pub fn diff_frame(
     next: &ScreenSnapshot,
 ) -> Option<TerminalFrame> {
     let full = prev.is_none_or(|p| {
-        p.cols != next.cols || p.rows != next.rows || p.fg != next.fg || p.bg != next.bg
+        p.cols != next.cols
+            || p.rows != next.rows
+            || p.fg != next.fg
+            || p.bg != next.bg
+            || p.remote_sized != next.remote_sized
     });
     let lines: Vec<FrameLine> = next
         .lines
@@ -124,6 +143,7 @@ pub fn diff_frame(
         bg: next.bg,
         cursor: next.cursor,
         lines,
+        remote_sized: next.remote_sized,
     })
 }
 
@@ -145,6 +165,7 @@ mod tests {
                     spans: vec![ScreenSpan { text: t.to_string(), fg: None, bg: None, style: 0 }],
                 })
                 .collect(),
+            remote_sized: false,
         }
     }
 
@@ -164,6 +185,16 @@ mod tests {
         assert_eq!(f.lines.len(), 1);
         assert_eq!(f.lines[0].row, 1);
         assert!(diff_frame("s", Some(&b), &b).is_none());
+    }
+
+    #[test]
+    fn a_change_of_owner_sends_a_full_frame() {
+        let a = snap(&["a"], 0);
+        let mut b = a.clone();
+        b.remote_sized = true;
+        let f = diff_frame("s", Some(&a), &b).unwrap();
+        assert!(f.full);
+        assert!(f.remote_sized);
     }
 
     #[test]

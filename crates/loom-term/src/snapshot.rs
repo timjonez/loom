@@ -24,6 +24,9 @@ pub struct ScreenSnapshot {
     pub bg: u32,
     pub cursor: ScreenCursor,
     pub lines: Vec<ScreenLine>,
+    /// Sized by a remote viewer rather than the local view.
+    #[serde(default)]
+    pub remote_sized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,5 +153,6 @@ pub(crate) fn snapshot<T>(term: &alacritty_terminal::Term<T>) -> ScreenSnapshot 
             visible: term.mode().contains(TermMode::SHOW_CURSOR),
         },
         lines,
+        remote_sized: false,
     }
 }

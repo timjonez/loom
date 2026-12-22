@@ -427,3 +427,102 @@ async fn streams_a_live_terminal_and_takes_keys() {
     assert!(r["result"]["cols"].as_u64().unwrap() > 0);
     call(&mut ws, 7, "session.stop", json!({"session_id": sid})).await;
 }
+
+/// The next `terminal.frame` that `pred` accepts.
+async fn frame_where(ws: &mut Client, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "never saw a frame with {what}");
+        let v = next(ws).await.expect("socket closed");
+        if v["event"] == "terminal.frame" && pred(&v["data"]) {
+            return v["data"].clone();
+        }
+    }
+}
+
+fn frame_text(frame: &Value) -> String {
+    frame["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            l["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["text"].as_str().unwrap())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_phone_resizes_the_terminal_until_it_leaves() {
+    let f = start();
+    let mut host = local_host();
+    host.rex_enabled = false;
+    f.store.upsert_host(&host).unwrap();
+
+    let (mut ws, token, _) = pair(&f).await;
+    let r = call(&mut ws, 2, "workstream.create", json!({"title": "Sized", "cwd": "/tmp"})).await;
+    let wid = r["result"]["id"].as_str().unwrap().to_string();
+    let r = call(
+        &mut ws,
+        3,
+        "session.create",
+        json!({
+            "workstream_id": wid,
+            // Prints the size the program sees each time the terminal is resized.
+            "command": ["sh", "-c", "trap 'echo size=$(stty size)' WINCH; echo ready; while :; do sleep 0.05; done"],
+        }),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let sid = r["result"]["id"].as_str().unwrap().to_string();
+
+    call(&mut ws, 4, "terminal.subscribe", json!({"session_id": sid})).await;
+    let first = frame_where(&mut ws, "ready", |fr| frame_text(fr).contains("ready")).await;
+    let desktop_cols = first["cols"].as_u64().unwrap();
+    assert_eq!(first["remote_sized"], false);
+
+    let r = call(&mut ws, 5, "terminal.resize", json!({"session_id": sid, "cols": 50, "rows": 20})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"], json!({"cols": 50, "rows": 20}));
+    // The program itself sees the new size.
+    let sized = frame_where(&mut ws, "the phone's size", |fr| {
+        fr["cols"] == 50 && fr["remote_sized"] == true && frame_text(fr).contains("size=20 50")
+    })
+    .await;
+    assert_eq!(sized["rows"], 20);
+
+    // Out-of-range sizes are clamped rather than refused.
+    let r = call(&mut ws, 6, "terminal.resize", json!({"session_id": sid, "cols": 1, "rows": 1})).await;
+    assert_eq!(r["result"], json!({"cols": 20, "rows": 5}));
+
+    // Leaving gives the desktop its size back.
+    drop(ws);
+    let mut again = connect(f.server.local_addr(), &f.fingerprint).await.unwrap();
+    let r = call(&mut again, 1, "hello", json!({"token": token, "protocol": 1})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = call(&mut again, 2, "session.screen", json!({"session_id": sid})).await;
+        if r["result"]["remote_sized"] == false {
+            assert_eq!(r["result"]["cols"].as_u64().unwrap(), desktop_cols);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the size was never released: {r}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // An explicit release works too.
+    call(&mut again, 3, "terminal.resize", json!({"session_id": sid, "cols": 60, "rows": 20})).await;
+    let r = call(&mut again, 4, "terminal.release", json!({"session_id": sid})).await;
+    assert_eq!(r["result"], json!({"released": true}));
+    let r = call(&mut again, 5, "session.screen", json!({"session_id": sid})).await;
+    assert_eq!(r["result"]["remote_sized"], false);
+    assert_eq!(r["result"]["cols"].as_u64().unwrap(), desktop_cols);
+
+    call(&mut again, 6, "session.stop", json!({"session_id": sid})).await;
+}

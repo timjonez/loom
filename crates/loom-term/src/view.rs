@@ -292,6 +292,8 @@ impl<'a> TerminalView<'a> {
                 | egui::Event::Copy
                 | egui::Event::Cut => {
                     if has_focus {
+                        // Typing here takes the size back from a phone.
+                        self.backend.reclaim_size();
                         input_actions.push(process_keyboard_event(
                             event,
                             self.backend,
@@ -324,6 +326,9 @@ impl<'a> TerminalView<'a> {
                     pos,
                     ..
                 } => {
+                    if pressed {
+                        self.backend.reclaim_size();
+                    }
                     // A plain click handed to a mouse-capturing program still
                     // drops any old highlight, as in other terminals.
                     if pressed

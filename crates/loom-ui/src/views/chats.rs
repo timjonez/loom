@@ -332,6 +332,14 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                             Some(_) => pill_badge(ui, "ends with Loom", p.text_muted, p.surface),
                             None => {}
                         }
+                        if terminal
+                            .as_ref()
+                            .is_some_and(|t| t.backend.lock().expect("terminal backend").has_size_override())
+                        {
+                            ui.scope(|ui| pill_badge(ui, "sized for phone", p.accent, p.accent_soft))
+                                .response
+                                .on_hover_text("A paired phone set this terminal's size. Type or click in it to take it back.");
+                        }
                         if sess.worktree_path.is_some() {
                             pill_badge(ui, "worktree", p.ready, p.ready_soft);
                         }
