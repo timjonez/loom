@@ -110,6 +110,10 @@ fun PairScreen(onCancel: (() -> Unit)? = null) {
             }
             mode == PairMode.Scan -> ScanPane(
                 onLink = { link -> pair(Endpoint(link.host, link.port, link.fingerprint), link.code) },
+                onError = { msg ->
+                    error = "Could not open the camera ($msg). You can enter the code by hand instead."
+                    mode = PairMode.Welcome
+                },
                 onCancel = { mode = PairMode.Welcome },
             )
             mode == PairMode.Manual -> ManualPane(
@@ -189,7 +193,7 @@ private fun WelcomePane(adding: Boolean, error: String?, onCancel: (() -> Unit)?
 }
 
 @Composable
-private fun ScanPane(onLink: (PairingLink) -> Unit, onCancel: () -> Unit) {
+private fun ScanPane(onLink: (PairingLink) -> Unit, onError: (String) -> Unit, onCancel: () -> Unit) {
     var wrongCode by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Scan the code in Loom's Settings", style = MaterialTheme.typography.titleMedium)
@@ -205,6 +209,7 @@ private fun ScanPane(onLink: (PairingLink) -> Unit, onCancel: () -> Unit) {
                     true
                 }
             },
+            onError = onError,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)

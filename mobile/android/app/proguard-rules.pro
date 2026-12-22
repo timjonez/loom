@@ -4,6 +4,14 @@
     *** Companion;
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# firebase-components:16.1.0 (pulled in by ML Kit barcode-scanning) only keeps
+# ComponentRegistrar classes without their no-arg constructors; R8 full mode
+# strips <init>() so ML Kit fails to instantiate BarcodeRegistrar at runtime.
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+}
+
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
