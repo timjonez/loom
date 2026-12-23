@@ -1439,6 +1439,33 @@ impl LoomApp {
             .collect()
     }
 
+    /// The session currently displayed in the open workstream modal or fullscreen view.
+    pub fn visible_session_id(&self) -> Option<String> {
+        if let Some(sess) = self.fullscreen_session() {
+            return Some(sess.id.clone());
+        }
+        let wid = self.open_workstream_id.as_deref()?;
+        let sid = self.selected_session_id.as_deref()?;
+        let sess = self.session(sid)?;
+        (sess.workstream_id == wid).then(|| sess.id.clone())
+    }
+
+    /// Uncollapsed pending questions for the currently visible session, oldest first.
+    pub fn active_session_modal_questions(&self) -> Vec<Question> {
+        let Some(sid) = self.visible_session_id() else {
+            return Vec::new();
+        };
+        self.pending_questions
+            .iter()
+            .filter(|q| q.session_id == sid && !self.collapsed_questions.contains(&q.id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn has_active_question_modal(&self) -> bool {
+        !self.active_session_modal_questions().is_empty()
+    }
+
     pub fn has_pending_question(&self, sid: &str) -> bool {
         self.pending_questions.iter().any(|q| q.session_id == sid)
     }
@@ -1537,8 +1564,8 @@ impl LoomApp {
         self.focus_terminal = true;
     }
 
-    /// Whether a secondary dialog modal is currently open above the main UI / workstream modal.
-    pub fn has_sub_modal(&self) -> bool {
+    /// Whether a secondary dialog modal (other than an in-session question modal) is open.
+    pub fn has_non_question_sub_modal(&self) -> bool {
         self.new_workstream.open
             || self.edit_workstream.open
             || self.pending_delete_workstream_id.is_some()
@@ -1552,6 +1579,11 @@ impl LoomApp {
             || self.add_host.open
             || self.pending_delete_session_id.is_some()
             || self.pending_archive_session_id.is_some()
+    }
+
+    /// Whether a secondary dialog modal is currently open above the main UI / workstream modal.
+    pub fn has_sub_modal(&self) -> bool {
+        self.has_non_question_sub_modal() || self.has_active_question_modal()
     }
 
     // ---- session history ----
@@ -3103,6 +3135,10 @@ impl LoomApp {
             self.edit_workstream.open = false;
         } else if self.new_workstream.open {
             self.new_workstream.open = false;
+        } else if self.has_active_question_modal() {
+            for q in self.active_session_modal_questions() {
+                self.collapsed_questions.insert(q.id);
+            }
         } else if self.open_workstream_id.is_some() {
             self.close_workstream();
         } else {
@@ -3135,7 +3171,11 @@ pub fn render_fullscreen_session(
     };
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.bg))
-        .show(ui, |ui| crate::views::chats::render_chat_pane(app, ui, p, &sess));
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!app.has_sub_modal(), |ui| {
+                crate::views::chats::render_chat_pane(app, ui, p, &sess);
+            });
+        });
     true
 }
 
@@ -4702,11 +4742,14 @@ mod tests {
         assert_eq!(mine, vec!["q-1", "q-2"]);
         assert!(app.has_pending_question(&other));
 
+        app.open_workstream(&wid, Some(&asker));
+        assert!(app.has_active_question_modal());
+        assert!(app.has_sub_modal());
+
         let ctx = egui::Context::default();
         configure_theme(&ctx, &app.palette());
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 900.0));
         let frame = |app: &mut LoomApp, events: Vec<egui::Event>, time: f64| {
-            let sess = app.session(&asker).cloned().unwrap();
             let out = run_headless(
                 &ctx,
                 egui::RawInput {
@@ -4715,11 +4758,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| {
-                    let p = app.palette();
-                    egui::CentralPanel::default()
-                        .show(ui, |ui| crate::views::chats::render_chat_pane(app, ui, &p, &sess));
-                },
+                |ui| app.render(ui),
             );
             painted_texts(&out)
         };
@@ -4727,10 +4766,14 @@ mod tests {
 
         let _ = frame(&mut app, Vec::new(), 0.0);
         let texts = frame(&mut app, Vec::new(), 0.016);
-        assert!(has(&texts, "Which auth provider?"), "open session shows its question");
+        assert!(has(&texts, "Which auth provider?"), "open session shows its question modal");
         assert!(has(&texts, "Run migrations?"));
         assert!(!has(&texts, "Unrelated question"), "other sessions' questions stay out");
         assert!(!has(&texts, "Open Session ↗"), "no link to the session you're already in");
+        assert!(
+            ctx.memory(|m| m.areas().top_layer_id(egui::Order::Foreground)).is_some(),
+            "question modal renders on the foreground layer above the session"
+        );
 
         let find = |texts: &[(String, egui::Rect)], s: &str| {
             texts
@@ -4739,44 +4782,64 @@ mod tests {
                 .map(|(_, r)| r.center())
                 .unwrap_or_else(|| panic!("no {s:?} painted"))
         };
-        let mut t = 0.1;
-        let mut click = |app: &mut LoomApp, pos: egui::Pos2| {
+        let t = std::cell::Cell::new(0.1_f64);
+        let next_t = |dt: f64| {
+            let v = t.get() + dt;
+            t.set(v);
+            v
+        };
+        let click = |app: &mut LoomApp, pos: egui::Pos2| {
             let press = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            let _ = frame(app, vec![egui::Event::PointerMoved(pos)], t);
-            let _ = frame(app, vec![press(true)], t + 0.016);
-            let _ = frame(app, vec![press(false)], t + 0.032);
-            t += 0.1;
-            frame(app, Vec::new(), t)
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos)], next_t(0.016));
+            let _ = frame(app, vec![press(true)], next_t(0.016));
+            let _ = frame(app, vec![press(false)], next_t(0.016));
+            frame(app, Vec::new(), next_t(0.1))
         };
 
-        // Hiding keeps the question pending and its draft, but drops the answer form.
+        // Hiding keeps the question pending and its draft, collapses it to a bar,
+        // and leaves the other question in the modal.
         app.question_drafts.entry("q-1".into()).or_default().custom_text = "half-typed".into();
         let texts = click(&mut app, find(&texts, "Hide"));
         assert!(app.collapsed_questions.contains("q-1"));
+        assert!(!app.collapsed_questions.contains("q-2"));
         assert_eq!(app.session_questions(&asker).len(), 2, "hiding doesn't resolve it");
         assert!(has(&texts, "Which auth provider?"), "the collapsed bar still names it");
         assert!(has(&texts, "Show"));
         assert_eq!(
             texts.iter().filter(|(t, _)| t == "Send Answer").count(),
             1,
-            "only the other question's form remains"
+            "only the other question's form remains in the modal"
         );
 
-        // It stays hidden across reloads, and Show brings it back with the draft intact.
+        // Leader close hides the remaining modal question without closing the workstream.
+        app.close_top();
+        assert!(app.collapsed_questions.contains("q-2"));
+        assert!(!app.has_active_question_modal());
+        assert_eq!(app.open_workstream_id.as_deref(), Some(wid.as_str()));
+
+        // Hidden questions stay collapsed across reloads, and Show pops the modal back up
+        // with the draft intact.
         app.reload();
         assert!(app.collapsed_questions.contains("q-1"));
+        let texts = frame(&mut app, Vec::new(), next_t(0.1));
         let texts = click(&mut app, find(&texts, "Show"));
         assert!(!app.collapsed_questions.contains("q-1"));
-        assert!(!has(&texts, "Show"));
-        assert!(has(&texts, "Some context"), "the full card is back");
+        assert!(app.has_active_question_modal());
+        assert!(has(&texts, "Some context"), "the modal is back");
         assert!(has(&texts, "half-typed"));
 
-        // Dismissing from the session pane resolves the first question.
+        // Clicking the backdrop scrim outside the modal hides it again.
+        let texts = click(&mut app, egui::pos2(10.0, 10.0));
+        assert!(app.collapsed_questions.contains("q-1"));
+        assert!(!app.has_active_question_modal());
+
+        // Bring q-1 back and dismiss it from the modal.
+        let texts = click(&mut app, find(&texts, "Show"));
         let _ = click(&mut app, find(&texts, "Dismiss"));
         let mine: Vec<String> = app.session_questions(&asker).into_iter().map(|q| q.id).collect();
         assert_eq!(mine, vec!["q-2"]);
@@ -4785,11 +4848,12 @@ mod tests {
             QuestionStatus::Dismissed
         );
 
-        // Answering the last one clears the banner.
+        // Answering the last one clears the collapsed bar and modal state.
         app.submit_question_answer("q-2", vec!["a".into()], None);
         let texts = frame(&mut app, Vec::new(), 10.0);
         assert!(!has(&texts, "Run migrations?"));
         assert!(app.session_questions(&asker).is_empty());
+        assert!(!app.has_active_question_modal());
 
         // The rail and every tab still render with a question pending elsewhere.
         app.open_workstream(&wid, Some(&asker));
