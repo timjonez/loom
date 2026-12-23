@@ -3,7 +3,7 @@ use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::trackers;
 use crate::widgets::{
-    centered_column, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
+    UNSEEN_IDLE_HINT, centered_column, danger_button, empty_state_card, paint_session_dot, pill_badge,
     primary_button, secondary_button, status_pill,
 };
 use eframe::egui::epaint::CubicBezierShape;
@@ -217,6 +217,12 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         if resp.clicked() {
             actions.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         }
+        let unseen = app.is_unseen_idle(&sess.id);
+        let resp = if unseen {
+            resp.on_hover_text(UNSEEN_IDLE_HINT)
+        } else {
+            resp
+        };
         resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
         let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
         paint_satellite(
@@ -225,7 +231,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             sess,
             selected || dragging_this,
             resp.hovered(),
-            app.is_unseen_idle(&sess.id),
+            unseen,
             zoom,
             p,
         );
@@ -543,20 +549,19 @@ fn paint_satellite(
         CornerRadius::same(2),
         status_col,
     );
-    let bubble_w = if unseen {
-        paint_unseen_bubble(painter, rect, None, fill, p).width() + 8.0
-    } else {
-        0.0
-    };
     if zoom < 0.4 {
         return;
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0));
     let x = rect.left() + 12.0 * zoom;
-    let max_w = rect.right() - x - 8.0 * zoom - bubble_w;
+    let dot_r = 3.5 * zoom;
+    let dot_center = Pos2::new(x + dot_r, rect.top() + 14.5 * zoom);
+    paint_session_dot(&clip, dot_center, dot_r, status_col, unseen);
+    let title_x = x + dot_r * 2.0 + 6.0 * zoom;
+    let max_w = rect.right() - title_x - 8.0 * zoom;
     text_elided(
         &clip,
-        Pos2::new(x, rect.top() + 8.0 * zoom),
+        Pos2::new(title_x, rect.top() + 8.0 * zoom),
         Align2::LEFT_TOP,
         &sess.title,
         FontId::proportional(12.0 * zoom),
@@ -565,7 +570,7 @@ fn paint_satellite(
     );
     text_elided(
         &clip,
-        Pos2::new(x, rect.top() + 28.0 * zoom),
+        Pos2::new(title_x, rect.top() + 28.0 * zoom),
         Align2::LEFT_TOP,
         sess.status.display_label(),
         FontId::proportional(10.5 * zoom),
