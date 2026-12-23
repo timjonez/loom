@@ -434,6 +434,8 @@ pub struct LoomApp {
     pub sessions: Vec<Session>,
     pub pending_questions: Vec<Question>,
     pub question_drafts: HashMap<String, QuestionDraft>,
+    /// Questions the user hid in the session pane to read the terminal; still pending.
+    pub collapsed_questions: HashSet<String>,
     pub open_workstream_id: Option<String>,
     pub selected_session_id: Option<String>,
     /// Sessions that finished working while off screen, until the user opens them.
@@ -626,6 +628,7 @@ impl LoomApp {
             sessions: Vec::new(),
             pending_questions: Vec::new(),
             question_drafts: HashMap::new(),
+            collapsed_questions: HashSet::new(),
             open_workstream_id: None,
             selected_session_id: None,
             unseen_idle: HashSet::new(),
@@ -1279,6 +1282,8 @@ impl LoomApp {
             .collect();
         self.question_drafts
             .retain(|qid, _| live_qids.contains(qid.as_str()));
+        self.collapsed_questions
+            .retain(|qid| live_qids.contains(qid.as_str()));
         if self.graph_node_drag.is_none() {
             self.graph_positions = self.store.load_graph_positions().unwrap_or_default();
         }
@@ -1423,6 +1428,27 @@ impl LoomApp {
     pub fn close_workstream(&mut self) {
         self.open_workstream_id = None;
         self.session_fullscreen = false;
+    }
+
+    /// Pending agent questions raised by one session, oldest first.
+    pub fn session_questions(&self, sid: &str) -> Vec<Question> {
+        self.pending_questions
+            .iter()
+            .filter(|q| q.session_id == sid)
+            .cloned()
+            .collect()
+    }
+
+    pub fn has_pending_question(&self, sid: &str) -> bool {
+        self.pending_questions.iter().any(|q| q.session_id == sid)
+    }
+
+    pub fn set_question_collapsed(&mut self, question_id: &str, collapsed: bool) {
+        if collapsed {
+            self.collapsed_questions.insert(question_id.to_string());
+        } else {
+            self.collapsed_questions.remove(question_id);
+        }
     }
 
     pub fn submit_question_answer(
@@ -4610,6 +4636,164 @@ mod tests {
                 },
             );
         }
+    }
+
+    /// Every text run painted in a frame, with its on-screen rect.
+    fn painted_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    acc.push((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, acc)),
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut acc);
+        }
+        acc
+    }
+
+    #[test]
+    fn open_session_shows_and_resolves_its_pending_questions() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().unwrap();
+        for title in ["Asker", "Other"] {
+            app.open_add_session(&wid);
+            app.add_session.title = title.into();
+            app.add_session.use_worktree = false;
+            app.create_session_from_form();
+        }
+        let ids: Vec<String> = app.workstream_sessions(&wid).into_iter().map(|s| s.id).collect();
+        let (asker, other) = (ids[0].clone(), ids[1].clone());
+
+        let now = Utc::now().timestamp();
+        let question = |id: &str, sid: &str, prompt: &str| Question {
+            id: id.into(),
+            session_id: sid.into(),
+            workstream_id: wid.clone(),
+            prompt: prompt.into(),
+            context: "Some context".into(),
+            options: vec![loom_core::models::QuestionOption {
+                id: "a".into(),
+                label: "Option A".into(),
+                description: String::new(),
+                recommended: true,
+            }],
+            multi_select: false,
+            allow_custom: true,
+            status: QuestionStatus::Pending,
+            answer: None,
+            created_at: now,
+            answered_at: None,
+        };
+        app.store.insert_question(&question("q-1", &asker, "Which auth provider?")).unwrap();
+        app.store.insert_question(&question("q-2", &asker, "Run migrations?")).unwrap();
+        app.store.insert_question(&question("q-3", &other, "Unrelated question")).unwrap();
+        app.reload();
+
+        let mine: Vec<String> = app.session_questions(&asker).into_iter().map(|q| q.id).collect();
+        assert_eq!(mine, vec!["q-1", "q-2"]);
+        assert!(app.has_pending_question(&other));
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, &app.palette());
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 900.0));
+        let frame = |app: &mut LoomApp, events: Vec<egui::Event>, time: f64| {
+            let sess = app.session(&asker).cloned().unwrap();
+            let out = run_headless(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = app.palette();
+                    egui::CentralPanel::default()
+                        .show(ui, |ui| crate::views::chats::render_chat_pane(app, ui, &p, &sess));
+                },
+            );
+            painted_texts(&out)
+        };
+        let has = |texts: &[(String, egui::Rect)], s: &str| texts.iter().any(|(t, _)| t == s);
+
+        let _ = frame(&mut app, Vec::new(), 0.0);
+        let texts = frame(&mut app, Vec::new(), 0.016);
+        assert!(has(&texts, "Which auth provider?"), "open session shows its question");
+        assert!(has(&texts, "Run migrations?"));
+        assert!(!has(&texts, "Unrelated question"), "other sessions' questions stay out");
+        assert!(!has(&texts, "Open Session ↗"), "no link to the session you're already in");
+
+        let find = |texts: &[(String, egui::Rect)], s: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == s)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("no {s:?} painted"))
+        };
+        let mut t = 0.1;
+        let mut click = |app: &mut LoomApp, pos: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos)], t);
+            let _ = frame(app, vec![press(true)], t + 0.016);
+            let _ = frame(app, vec![press(false)], t + 0.032);
+            t += 0.1;
+            frame(app, Vec::new(), t)
+        };
+
+        // Hiding keeps the question pending and its draft, but drops the answer form.
+        app.question_drafts.entry("q-1".into()).or_default().custom_text = "half-typed".into();
+        let texts = click(&mut app, find(&texts, "Hide"));
+        assert!(app.collapsed_questions.contains("q-1"));
+        assert_eq!(app.session_questions(&asker).len(), 2, "hiding doesn't resolve it");
+        assert!(has(&texts, "Which auth provider?"), "the collapsed bar still names it");
+        assert!(has(&texts, "Show"));
+        assert_eq!(
+            texts.iter().filter(|(t, _)| t == "Send Answer").count(),
+            1,
+            "only the other question's form remains"
+        );
+
+        // It stays hidden across reloads, and Show brings it back with the draft intact.
+        app.reload();
+        assert!(app.collapsed_questions.contains("q-1"));
+        let texts = click(&mut app, find(&texts, "Show"));
+        assert!(!app.collapsed_questions.contains("q-1"));
+        assert!(!has(&texts, "Show"));
+        assert!(has(&texts, "Some context"), "the full card is back");
+        assert!(has(&texts, "half-typed"));
+
+        // Dismissing from the session pane resolves the first question.
+        let _ = click(&mut app, find(&texts, "Dismiss"));
+        let mine: Vec<String> = app.session_questions(&asker).into_iter().map(|q| q.id).collect();
+        assert_eq!(mine, vec!["q-2"]);
+        assert_eq!(
+            app.store.get_question("q-1").unwrap().unwrap().status,
+            QuestionStatus::Dismissed
+        );
+
+        // Answering the last one clears the banner.
+        app.submit_question_answer("q-2", vec!["a".into()], None);
+        let texts = frame(&mut app, Vec::new(), 10.0);
+        assert!(!has(&texts, "Run migrations?"));
+        assert!(app.session_questions(&asker).is_empty());
+
+        // The rail and every tab still render with a question pending elsewhere.
+        app.open_workstream(&wid, Some(&asker));
+        render_all(&mut app);
     }
 
     #[test]
