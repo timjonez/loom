@@ -434,6 +434,8 @@ pub struct LoomApp {
     pub sessions: Vec<Session>,
     pub pending_questions: Vec<Question>,
     pub question_drafts: HashMap<String, QuestionDraft>,
+    /// Questions the user hid in the session pane to read the terminal; still pending.
+    pub collapsed_questions: HashSet<String>,
     pub open_workstream_id: Option<String>,
     pub selected_session_id: Option<String>,
     /// Sessions that finished working while off screen, until the user opens them.
@@ -626,6 +628,7 @@ impl LoomApp {
             sessions: Vec::new(),
             pending_questions: Vec::new(),
             question_drafts: HashMap::new(),
+            collapsed_questions: HashSet::new(),
             open_workstream_id: None,
             selected_session_id: None,
             unseen_idle: HashSet::new(),
@@ -1279,6 +1282,8 @@ impl LoomApp {
             .collect();
         self.question_drafts
             .retain(|qid, _| live_qids.contains(qid.as_str()));
+        self.collapsed_questions
+            .retain(|qid| live_qids.contains(qid.as_str()));
         if self.graph_node_drag.is_none() {
             self.graph_positions = self.store.load_graph_positions().unwrap_or_default();
         }
@@ -1436,6 +1441,14 @@ impl LoomApp {
 
     pub fn has_pending_question(&self, sid: &str) -> bool {
         self.pending_questions.iter().any(|q| q.session_id == sid)
+    }
+
+    pub fn set_question_collapsed(&mut self, question_id: &str, collapsed: bool) {
+        if collapsed {
+            self.collapsed_questions.insert(question_id.to_string());
+        } else {
+            self.collapsed_questions.remove(question_id);
+        }
     }
 
     pub fn submit_question_answer(
@@ -4719,21 +4732,52 @@ mod tests {
         assert!(!has(&texts, "Unrelated question"), "other sessions' questions stay out");
         assert!(!has(&texts, "Open Session ↗"), "no link to the session you're already in");
 
-        // Dismissing from the session pane resolves the first question.
-        let dismiss = texts
-            .iter()
-            .find(|(t, _)| t == "Dismiss")
-            .map(|(_, r)| r.center())
-            .expect("dismiss button");
-        let press = |pressed| egui::Event::PointerButton {
-            pos: dismiss,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
+        let find = |texts: &[(String, egui::Rect)], s: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == s)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("no {s:?} painted"))
         };
-        let _ = frame(&mut app, vec![egui::Event::PointerMoved(dismiss)], 0.1);
-        let _ = frame(&mut app, vec![press(true)], 0.116);
-        let _ = frame(&mut app, vec![press(false)], 0.132);
+        let mut t = 0.1;
+        let mut click = |app: &mut LoomApp, pos: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(app, vec![egui::Event::PointerMoved(pos)], t);
+            let _ = frame(app, vec![press(true)], t + 0.016);
+            let _ = frame(app, vec![press(false)], t + 0.032);
+            t += 0.1;
+            frame(app, Vec::new(), t)
+        };
+
+        // Hiding keeps the question pending and its draft, but drops the answer form.
+        app.question_drafts.entry("q-1".into()).or_default().custom_text = "half-typed".into();
+        let texts = click(&mut app, find(&texts, "Hide"));
+        assert!(app.collapsed_questions.contains("q-1"));
+        assert_eq!(app.session_questions(&asker).len(), 2, "hiding doesn't resolve it");
+        assert!(has(&texts, "Which auth provider?"), "the collapsed bar still names it");
+        assert!(has(&texts, "Show"));
+        assert_eq!(
+            texts.iter().filter(|(t, _)| t == "Send Answer").count(),
+            1,
+            "only the other question's form remains"
+        );
+
+        // It stays hidden across reloads, and Show brings it back with the draft intact.
+        app.reload();
+        assert!(app.collapsed_questions.contains("q-1"));
+        let texts = click(&mut app, find(&texts, "Show"));
+        assert!(!app.collapsed_questions.contains("q-1"));
+        assert!(!has(&texts, "Show"));
+        assert!(has(&texts, "Some context"), "the full card is back");
+        assert!(has(&texts, "half-typed"));
+
+        // Dismissing from the session pane resolves the first question.
+        let _ = click(&mut app, find(&texts, "Dismiss"));
         let mine: Vec<String> = app.session_questions(&asker).into_iter().map(|q| q.id).collect();
         assert_eq!(mine, vec!["q-2"]);
         assert_eq!(
@@ -4743,7 +4787,7 @@ mod tests {
 
         // Answering the last one clears the banner.
         app.submit_question_answer("q-2", vec!["a".into()], None);
-        let texts = frame(&mut app, Vec::new(), 0.2);
+        let texts = frame(&mut app, Vec::new(), 10.0);
         assert!(!has(&texts, "Run migrations?"));
         assert!(app.session_questions(&asker).is_empty());
 

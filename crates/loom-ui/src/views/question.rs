@@ -18,6 +18,10 @@ pub enum QuestionAction {
         workstream_id: String,
         session_id: String,
     },
+    SetCollapsed {
+        question_id: String,
+        collapsed: bool,
+    },
 }
 
 /// Where a question card is shown, which decides how much session context it repeats.
@@ -42,6 +46,10 @@ pub fn apply_question_actions(app: &mut LoomApp, actions: Vec<QuestionAction>) {
                 workstream_id,
                 session_id,
             } => app.open_workstream(&workstream_id, Some(&session_id)),
+            QuestionAction::SetCollapsed {
+                question_id,
+                collapsed,
+            } => app.set_question_collapsed(&question_id, collapsed),
         }
     }
 }
@@ -54,6 +62,9 @@ pub fn render_question_card(
     p: &Palette,
 ) -> Option<QuestionAction> {
     let in_inbox = placement == QuestionCardPlacement::Inbox;
+    if !in_inbox && app.collapsed_questions.contains(&q.id) {
+        return render_collapsed_question(ui, q, p);
+    }
     let sess = app.session(&q.session_id).cloned();
     let session_title = sess
         .as_ref()
@@ -95,8 +106,8 @@ pub fn render_question_card(
                 }
                 ui.label(RichText::new(&age).size(11.5).color(p.text_muted));
 
-                if in_inbox {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if in_inbox {
                         if secondary_button(ui, "Open Session ↗", p)
                             .on_hover_text("Jump to the requesting session's terminal")
                             .clicked()
@@ -106,8 +117,16 @@ pub fn render_question_card(
                                 session_id: q.session_id.clone(),
                             });
                         }
-                    });
-                }
+                    } else if secondary_button(ui, "Hide", p)
+                        .on_hover_text(HIDE_HINT)
+                        .clicked()
+                    {
+                        action = Some(QuestionAction::SetCollapsed {
+                            question_id: q.id.clone(),
+                            collapsed: true,
+                        });
+                    }
+                });
             });
 
             if in_inbox {
@@ -278,6 +297,61 @@ pub fn render_question_card(
             });
         });
 
+    action
+}
+
+const HIDE_HINT: &str = "Hide this question to see the whole session. It stays pending, and your answer so far is kept.";
+
+/// A hidden question as a one-line bar, so the terminal gets the space back but
+/// the question stays visible as pending.
+fn render_collapsed_question(
+    ui: &mut egui::Ui,
+    q: &Question,
+    p: &Palette,
+) -> Option<QuestionAction> {
+    let show = || QuestionAction::SetCollapsed {
+        question_id: q.id.clone(),
+        collapsed: false,
+    };
+    let mut btn_rect = egui::Rect::NOTHING;
+    let mut action = None;
+    let frame = egui::Frame::NONE
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.accent))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                pill_badge(ui, "Agent is asking", p.needs_you, p.needs_you_soft);
+                let reserve = 64.0;
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - reserve).max(40.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(&q.prompt).size(13.0).strong().color(p.text))
+                            .truncate(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = secondary_button(ui, "Show", p)
+                        .on_hover_text("Show the question so you can answer it");
+                    btn_rect = btn.rect;
+                    if btn.clicked() {
+                        action = Some(show());
+                    }
+                });
+            });
+        });
+    let mut bar = frame.response.rect;
+    bar.max.x = (btn_rect.min.x - 4.0).max(bar.min.x);
+    if ui
+        .interact(bar, ui.scope_id().with(("q_collapsed", &q.id)), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(&q.prompt)
+        .clicked()
+    {
+        action = Some(show());
+    }
     action
 }
 
