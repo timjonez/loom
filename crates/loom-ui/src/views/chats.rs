@@ -2,6 +2,7 @@ use crate::app::LoomApp;
 use crate::keys::LeaderAction;
 use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
+use crate::views::question::{QuestionCardPlacement, apply_question_actions, render_question_card};
 use crate::widgets::{
     UNSEEN_IDLE_HINT, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
     primary_button, program_chip, secondary_button, status_pill,
@@ -123,6 +124,7 @@ pub(crate) fn render_session_card(
         let dot_col = status_color(sess.status, p);
         let host = app.host_label(&sess.host_id);
         let program = app.session_program(sess).filter(|_| !is_archived);
+        let has_question = !is_archived && app.has_pending_question(&sess.id);
         let mut btn_clicked = false;
         let restore = restore_hint(sess);
         let (btn_label, btn_hint, hover_fg, hover_bg) = if is_archived {
@@ -195,6 +197,13 @@ pub(crate) fn render_session_card(
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
+                                if has_question {
+                                    ui.scope(|ui| {
+                                        pill_badge(ui, "Question", p.needs_you, p.needs_you_soft)
+                                    })
+                                    .response
+                                    .on_hover_text("This session's agent is waiting on your answer");
+                                }
                                 if let Some(program) = &program {
                                     program_chip(ui, program, p);
                                 }
@@ -291,6 +300,39 @@ pub(crate) fn render_session_card(
     });
 
     (action, card_rect, btn_rect)
+}
+
+/// The session's pending agent questions, answerable in place above its
+/// terminal. Capped in height so the terminal stays usable.
+fn render_session_questions(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sid: &str) {
+    let questions = app.session_questions(sid);
+    if questions.is_empty() {
+        return;
+    }
+    let max_height = (ui.available_height() * 0.5).max(160.0);
+    let mut actions = Vec::new();
+    ui.scope(|ui| {
+        // A solid bar, so it's obvious when the answer buttons are scrolled out of view.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical()
+            .id_salt(("session_questions", sid))
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, q) in questions.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(8.0);
+                    }
+                    if let Some(act) =
+                        render_question_card(app, ui, q, QuestionCardPlacement::InSession, p)
+                    {
+                        actions.push(act);
+                    }
+                }
+            });
+    });
+    ui.add_space(10.0);
+    apply_question_actions(app, actions);
 }
 
 /// Header and the harness's own TUI for one session.
@@ -411,6 +453,8 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
             });
 
             ui.add_space(10.0);
+
+            render_session_questions(app, ui, p, &sess.id);
 
             match terminal {
                 Some(term) => {
