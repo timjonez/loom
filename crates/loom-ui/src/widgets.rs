@@ -23,6 +23,29 @@ pub fn unseen_idle_summary(count: usize) -> String {
     }
 }
 
+/// Leading status dot for a session row or card.
+///
+/// Normal/read sessions render as a hollow ring in the session's status color;
+/// unread (unseen-idle) sessions render as a solid filled dot with a subtle
+/// soft halo so they stand out without a separate corner badge.
+pub fn paint_session_dot(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: Color32,
+    unread: bool,
+) {
+    if unread {
+        let halo_radius = radius * 1.65;
+        painter.circle_filled(center, halo_radius, color.gamma_multiply(0.28));
+        painter.circle_filled(center, radius, color);
+    } else {
+        let stroke_w = (radius * 0.375).max(1.0);
+        let ring_radius = (radius - stroke_w * 0.5).max(0.5);
+        painter.circle_stroke(center, ring_radius, Stroke::new(stroke_w, color));
+    }
+}
+
 /// The bubble marking sessions that went idle while you weren't looking,
 /// painted inside the top-right corner of `rect`. A plain dot for one session,
 /// or a numbered pill when `count` is given. `ring` should match the fill

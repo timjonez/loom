@@ -3,7 +3,7 @@ use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::trackers;
 use crate::widgets::{
-    centered_column, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
+    UNSEEN_IDLE_HINT, centered_column, danger_button, empty_state_card, paint_session_dot, pill_badge,
     primary_button, secondary_button, status_pill,
 };
 use eframe::egui::epaint::CubicBezierShape;
@@ -217,6 +217,16 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
         if resp.clicked() {
             actions.open_workstream = Some((sess.workstream_id.clone(), Some(sess.id.clone())));
         }
+        let unseen = app.is_unseen_idle(&sess.id);
+        let has_question = app.has_pending_question(&sess.id);
+        let resp = match (has_question, unseen) {
+            (true, true) => resp.on_hover_text(format!(
+                "This session's agent is waiting on your answer\n{UNSEEN_IDLE_HINT}"
+            )),
+            (true, false) => resp.on_hover_text("This session's agent is waiting on your answer"),
+            (false, true) => resp.on_hover_text(UNSEEN_IDLE_HINT),
+            (false, false) => resp,
+        };
         resp.context_menu(|ui| session_menu(ui, sess, &mut actions));
         let selected = app.graph_selection == GraphSelection::Session(sess.id.clone());
         paint_satellite(
@@ -225,7 +235,8 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             sess,
             selected || dragging_this,
             resp.hovered(),
-            app.is_unseen_idle(&sess.id),
+            unseen,
+            has_question,
             zoom,
             p,
         );
@@ -507,6 +518,7 @@ fn paint_satellite(
     selected: bool,
     hovered: bool,
     unseen: bool,
+    has_question: bool,
     zoom: f32,
     p: &Palette,
 ) {
@@ -521,7 +533,7 @@ fn paint_satellite(
     let fill = mix_color(base_fill, status_col, fill_tint);
     let border = if selected {
         Stroke::new(1.8_f32, p.accent)
-    } else if sess.status == SessionStatus::NeedsYou {
+    } else if has_question || sess.status == SessionStatus::NeedsYou {
         Stroke::new(1.5_f32, p.needs_you)
     } else if hovered {
         Stroke::new(1.4_f32, mix_color(p.border, status_col, 0.85))
@@ -543,34 +555,63 @@ fn paint_satellite(
         CornerRadius::same(2),
         status_col,
     );
-    let bubble_w = if unseen {
-        paint_unseen_bubble(painter, rect, None, fill, p).width() + 8.0
-    } else {
-        0.0
-    };
     if zoom < 0.4 {
         return;
     }
     let clip = painter.with_clip_rect(rect.shrink(4.0));
     let x = rect.left() + 12.0 * zoom;
-    let max_w = rect.right() - x - 8.0 * zoom - bubble_w;
+    let dot_r = 3.5 * zoom;
+    let dot_center = Pos2::new(x + dot_r, rect.top() + 14.5 * zoom);
+    paint_session_dot(&clip, dot_center, dot_r, status_col, unseen);
+    let title_x = x + dot_r * 2.0 + 6.0 * zoom;
+    let max_w = rect.right() - title_x - 8.0 * zoom;
     text_elided(
         &clip,
-        Pos2::new(x, rect.top() + 8.0 * zoom),
+        Pos2::new(title_x, rect.top() + 8.0 * zoom),
         Align2::LEFT_TOP,
         &sess.title,
         FontId::proportional(12.0 * zoom),
         p.text,
         max_w,
     );
+    let status_max_w = if has_question {
+        let galley = clip.layout_no_wrap(
+            "Question".into(),
+            FontId::proportional(9.5 * zoom),
+            p.needs_you,
+        );
+        let pad_x = 6.0 * zoom;
+        let pad_y = 1.5 * zoom;
+        let pill_size = Vec2::new(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - 8.0 * zoom - pill_size.x,
+                rect.top() + 28.0 * zoom + (12.0 * zoom - pill_size.y) * 0.5,
+            ),
+            pill_size,
+        );
+        clip.rect_filled(
+            pill_rect,
+            CornerRadius::same((pill_size.y * 0.5) as u8),
+            p.needs_you_soft,
+        );
+        clip.galley(
+            pill_rect.center() - galley.size() * 0.5,
+            galley,
+            Color32::PLACEHOLDER,
+        );
+        (max_w - pill_size.x - 6.0 * zoom).max(0.0)
+    } else {
+        max_w
+    };
     text_elided(
         &clip,
-        Pos2::new(x, rect.top() + 28.0 * zoom),
+        Pos2::new(title_x, rect.top() + 28.0 * zoom),
         Align2::LEFT_TOP,
         sess.status.display_label(),
         FontId::proportional(10.5 * zoom),
         status_col,
-        max_w,
+        status_max_w,
     );
 }
 
@@ -588,7 +629,10 @@ fn paint_hub(
 ) {
     let ticket = app.ticket_for_workstream(workstream);
     let own: Vec<&Session> = sessions.iter().filter(|s| s.workstream_id == workstream.id).collect();
-    let needs_you = own.iter().filter(|s| s.status == SessionStatus::NeedsYou).count();
+    let needs_you = own
+        .iter()
+        .filter(|s| s.status == SessionStatus::NeedsYou || app.has_pending_question(&s.id))
+        .count();
     let blocked = !app.blocked_by(&workstream.id).is_empty();
 
     let fill = if selected || hovered { p.card_hover } else { p.elevated };

@@ -4,7 +4,7 @@ use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
 use crate::views::question::{QuestionCardPlacement, apply_question_actions, render_question_card};
 use crate::widgets::{
-    UNSEEN_IDLE_HINT, danger_button, empty_state_card, paint_unseen_bubble, pill_badge,
+    UNSEEN_IDLE_HINT, danger_button, empty_state_card, paint_session_dot, pill_badge,
     primary_button, program_chip, secondary_button, status_pill,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -121,6 +121,7 @@ pub(crate) fn render_session_card(
 
     ui.push_id(&sess.id, |ui| {
         let active = app.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let unseen = !is_archived && app.is_unseen_idle(&sess.id);
         let dot_col = status_color(sess.status, p);
         let host = app.host_label(&sess.host_id);
         let program = app.session_program(sess).filter(|_| !is_archived);
@@ -174,7 +175,7 @@ pub(crate) fn render_session_card(
                         }
                         let (dot_rect, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+                        paint_session_dot(ui.painter(), dot_rect.center(), 4.0, dot_col, unseen);
                         ui.vertical(|ui| {
                             ui.set_width(text_w);
                             ui.set_max_width(text_w);
@@ -248,10 +249,6 @@ pub(crate) fn render_session_card(
             });
 
         card_rect = frame_resp.response.rect;
-        let unseen = !is_archived && app.is_unseen_idle(&sess.id);
-        if unseen {
-            paint_unseen_bubble(ui.painter(), card_rect, None, card_fill, p);
-        }
         let mut click_rect = card_rect;
         if btn_rect.is_positive() {
             click_rect.max.x = (btn_rect.min.x - 4.0).max(click_rect.min.x);
