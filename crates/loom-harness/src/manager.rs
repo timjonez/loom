@@ -1,7 +1,7 @@
 use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
 use crate::notify::{Notifier, NotifyKind, NotifyTarget};
 use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
-use crate::program::ProgramState;
+use crate::program::{ProgramState, is_shell};
 use crate::questions::QuestionBroker;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
 use crate::ssh_control::SshControlForwards;
@@ -40,9 +40,12 @@ const AGENT_PROBE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub enum HarnessEvent {
-    /// A new terminal started.
-    Launched,
+    /// A new terminal started. `at_prompt` when it runs a plain shell rather
+    /// than a command, so nothing is working yet.
+    Launched { at_prompt: bool },
     StatusChanged(SessionStatus),
+    /// The terminal's foreground is its shell again: whatever ran has ended.
+    AtPrompt,
     RexAssigned(RexTarget),
     /// The terminal process exited.
     Exited(i32),
@@ -231,11 +234,22 @@ impl EventBus {
         };
         let before = s.status;
         match event {
-            HarnessEvent::Launched => s.status = SessionStatus::Working,
+            HarnessEvent::Launched { at_prompt } => {
+                s.status = if *at_prompt {
+                    SessionStatus::Idle
+                } else {
+                    SessionStatus::Working
+                };
+            }
             HarnessEvent::StatusChanged(status) => {
                 // A status reported after exit comes from the last output.
                 if before.is_running() {
                     s.status = *status;
+                }
+            }
+            HarnessEvent::AtPrompt => {
+                if before.is_running() {
+                    s.status = SessionStatus::Idle;
                 }
             }
             HarnessEvent::RexAssigned(t) => {
@@ -264,7 +278,7 @@ impl EventBus {
         }
         s.updated_at = now;
         let _ = self.store.upsert_session(&s);
-        if matches!(event, HarnessEvent::Launched) {
+        if matches!(event, HarnessEvent::Launched { .. }) {
             self.notifier.note_launched(session_id);
         }
         if matches!(event, HarnessEvent::Exited(_)) {
@@ -575,6 +589,9 @@ impl SessionManager {
         let control_sock = self.resolve_session_control_sock(host).await;
         let spec = shell_spec_with(session, argv, control_sock.as_deref());
         let label = format!("loom {}", session.title);
+        let launched = HarnessEvent::Launched {
+            at_prompt: spec.argv.is_empty(),
+        };
 
         let created = self
             .bus
@@ -592,12 +609,12 @@ impl SessionManager {
         match created {
             Ok((sock, target)) => {
                 self.emit(&sid, HarnessEvent::RexAssigned(target.clone()));
-                self.emit(&sid, HarnessEvent::Launched);
+                self.emit(&sid, launched);
                 self.attach_rex_with_recovery(&sid, host, sock, target).await
             }
             Err(LinkError::NotInstalled) => {
                 tracing::info!("rex isn't installed on {}; the session won't survive Loom closing", host.name);
-                self.emit(&sid, HarnessEvent::Launched);
+                self.emit(&sid, launched);
                 self.start_pty(&sid, host, &spec)
             }
             Err(LinkError::Other(e)) => Err(e.context(format!("reach Rex on {}", host.name))),
@@ -734,10 +751,14 @@ impl SessionManager {
                             continue;
                         }
                         RexEvent::Foreground(name) => {
+                            let at_prompt = name.as_deref().is_some_and(is_shell);
                             if live.update_program(|p| p.foreground = name) {
                                 bus.ctx.request_repaint();
                             }
-                            continue;
+                            if !at_prompt || live.stopped.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            HarnessEvent::AtPrompt
                         }
                         RexEvent::Status(s) => {
                             if live.stopped.load(Ordering::Acquire) {
@@ -917,6 +938,9 @@ impl SessionManager {
                     Osc7501Event::PromptStart => {
                         if osc_live.update_program(|p| p.app = None) {
                             bus.ctx.request_repaint();
+                        }
+                        if !osc_live.stopped.load(Ordering::Acquire) {
+                            bus.emit(&out_sid, HarnessEvent::AtPrompt);
                         }
                     }
                     Osc7501Event::Query { bell_terminated } => {
@@ -1206,7 +1230,7 @@ mod tests {
         let (mgr, _rx, sent) = recording_manager(store.clone());
         let ev = |e: HarnessEvent| mgr.apply_event("s", &e);
 
-        ev(HarnessEvent::Launched);
+        ev(HarnessEvent::Launched { at_prompt: false });
         ev(HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
         ev(HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
         ev(HarnessEvent::StatusChanged(SessionStatus::Working));
@@ -1227,9 +1251,15 @@ mod tests {
         ev(HarnessEvent::Exited(143));
         assert_eq!(kinds(&sent).len(), 2, "a user stop isn't news");
 
-        ev(HarnessEvent::Launched);
+        ev(HarnessEvent::Launched { at_prompt: false });
         ev(HarnessEvent::Exited(1));
         assert_eq!(kinds(&sent).last(), Some(&NotifyKind::Failed));
+
+        let before = kinds(&sent).len();
+        ev(HarnessEvent::Launched { at_prompt: true });
+        ev(HarnessEvent::StatusChanged(SessionStatus::Working));
+        ev(HarnessEvent::AtPrompt);
+        assert_eq!(kinds(&sent).len(), before, "a shell reaching its prompt isn't news");
     }
 
     #[test]
@@ -1274,7 +1304,7 @@ mod tests {
         mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::Working));
         assert_eq!(status(), SessionStatus::Finished, "no run is active");
 
-        mgr.apply_event("s", &HarnessEvent::Launched);
+        mgr.apply_event("s", &HarnessEvent::Launched { at_prompt: false });
         assert_eq!(status(), SessionStatus::Working);
         mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::Idle));
         assert_eq!(status(), SessionStatus::Idle);
@@ -1295,9 +1325,20 @@ mod tests {
         mgr.apply_event("s", &HarnessEvent::Detached("block closed".into()));
         assert_eq!(status(), SessionStatus::Failed);
 
-        mgr.apply_event("s", &HarnessEvent::Launched);
+        mgr.apply_event("s", &HarnessEvent::Launched { at_prompt: false });
         mgr.apply_event("s", &HarnessEvent::Detached("gone".into()));
         assert_eq!(status(), SessionStatus::Finished, "a lost run without a terminal ends");
+
+        mgr.apply_event("s", &HarnessEvent::AtPrompt);
+        assert_eq!(status(), SessionStatus::Finished, "a prompt after exit changes nothing");
+        mgr.apply_event("s", &HarnessEvent::Launched { at_prompt: true });
+        assert_eq!(status(), SessionStatus::Idle, "a plain shell starts idle");
+        mgr.apply_event("s", &HarnessEvent::StatusChanged(SessionStatus::NeedsYou));
+        mgr.apply_event("s", &HarnessEvent::AtPrompt);
+        assert_eq!(status(), SessionStatus::Idle, "back at the shell, nothing runs");
+        mgr.apply_event("s", &HarnessEvent::Launched { at_prompt: false });
+        mgr.apply_event("s", &HarnessEvent::AtPrompt);
+        assert_eq!(status(), SessionStatus::Idle);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1338,7 +1379,7 @@ mod tests {
         store.upsert_session(&sess).unwrap();
 
         let (mgr, mut rx, _sent) = recording_manager(store.clone());
-        mgr.emit(&sess.id, HarnessEvent::Launched);
+        mgr.emit(&sess.id, HarnessEvent::Launched { at_prompt: false });
 
         // Mirrors how harnesses like `agy` probe OSC 7501 support in a PTY:
         // send `OSC 7501;? BEL` plus a trailing `CSI c` (DA1) sentinel in one
@@ -1435,7 +1476,7 @@ mod tests {
             cwd: "/tmp".into(),
             env: Vec::new(),
         };
-        mgr.emit(&sess.id, HarnessEvent::Launched);
+        mgr.emit(&sess.id, HarnessEvent::Launched { at_prompt: false });
         mgr.start_pty(&sess.id, &host, &spec).unwrap();
 
         mgr.stop(&sess, &host).await;
@@ -1508,7 +1549,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 env: vec![("LOOM_SESSION_ID".into(), sid.into())],
             };
-            mgr.emit(sid, HarnessEvent::Launched);
+            mgr.emit(sid, HarnessEvent::Launched { at_prompt: false });
             mgr.start_pty(sid, &host, &spec).unwrap();
             sess
         };

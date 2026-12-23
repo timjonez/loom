@@ -398,8 +398,8 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
     .unwrap();
 
     // Put both sessions into Working.
-    mgr.apply_event(&s1, &HarnessEvent::Launched);
-    mgr.apply_event(&s2, &HarnessEvent::Launched);
+    mgr.apply_event(&s1, &HarnessEvent::Launched { at_prompt: false });
+    mgr.apply_event(&s2, &HarnessEvent::Launched { at_prompt: false });
 
     // 1. Timeout when nothing changes.
     let sock_to = sock.clone();
