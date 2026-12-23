@@ -2,7 +2,7 @@ use crate::app::LoomApp;
 use crate::keys::LeaderAction;
 use crate::omarchy::mix_color;
 use crate::theme::{Palette, status_color};
-use crate::views::question::{QuestionCardPlacement, apply_question_actions, render_question_card};
+use crate::views::question::{apply_question_actions, render_collapsed_question};
 use crate::widgets::{
     UNSEEN_IDLE_HINT, danger_button, empty_state_card, paint_session_dot, pill_badge,
     primary_button, program_chip, secondary_button, status_pill,
@@ -299,35 +299,27 @@ pub(crate) fn render_session_card(
     (action, card_rect, btn_rect)
 }
 
-/// The session's pending agent questions, answerable in place above its
-/// terminal. Capped in height so the terminal stays usable.
+/// Hidden pending agent questions for this session, rendered as slim one-line
+/// bars above the terminal so the user can reopen the modal at any time.
+/// Uncollapsed questions pop up in front as a modal (`render_session_question_modal`).
 fn render_session_questions(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sid: &str) {
-    let questions = app.session_questions(sid);
-    if questions.is_empty() {
+    let collapsed: Vec<_> = app
+        .session_questions(sid)
+        .into_iter()
+        .filter(|q| app.collapsed_questions.contains(&q.id))
+        .collect();
+    if collapsed.is_empty() {
         return;
     }
-    let max_height = (ui.available_height() * 0.5).max(160.0);
     let mut actions = Vec::new();
-    ui.scope(|ui| {
-        // A solid bar, so it's obvious when the answer buttons are scrolled out of view.
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::vertical()
-            .id_salt(("session_questions", sid))
-            .max_height(max_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (i, q) in questions.iter().enumerate() {
-                    if i > 0 {
-                        ui.add_space(8.0);
-                    }
-                    if let Some(act) =
-                        render_question_card(app, ui, q, QuestionCardPlacement::InSession, p)
-                    {
-                        actions.push(act);
-                    }
-                }
-            });
-    });
+    for (i, q) in collapsed.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(6.0);
+        }
+        if let Some(act) = render_collapsed_question(ui, q, p) {
+            actions.push(act);
+        }
+    }
     ui.add_space(10.0);
     apply_question_actions(app, actions);
 }
@@ -472,7 +464,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                                     .set_font(TerminalFont::new(FontSettings {
                                         font_type: egui::FontId::monospace(13.0),
                                     }))
-                                    .set_focus(app.focus_terminal)
+                                    .set_focus(app.focus_terminal && !app.has_sub_modal())
                                     .on_empty_paste(&mut empty_paste_mods)
                                     .on_paste_image(&mut pasted_image);
                                 if ui.add(view).has_focus() {
