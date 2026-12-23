@@ -330,12 +330,24 @@ impl<'a> TerminalView<'a> {
                     if has_focus {
                         // Typing here takes the size back from a phone.
                         self.backend.reclaim_size();
-                        input_actions.push(process_keyboard_event(
+                        let plain_copy = cfg!(not(any(target_os = "ios", target_os = "macos")))
+                            && matches!(event, egui::Event::Copy)
+                            && !modifiers.shift;
+                        let action = process_keyboard_event(
                             event,
                             self.backend,
                             &self.bindings_layout,
                             modifiers,
-                        ))
+                        );
+                        // Dropping the highlight lets the next Ctrl+C interrupt.
+                        let clear = plain_copy
+                            && matches!(action, InputAction::WriteToClipboard(_));
+                        input_actions.push(action);
+                        if clear {
+                            input_actions.push(InputAction::BackendCall(
+                                BackendCommand::SelectClear,
+                            ));
+                        }
                     }
                 },
                 egui::Event::MouseWheel { .. }
@@ -590,13 +602,18 @@ fn process_keyboard_event(
             process_paste_event(&text, backend)
         },
         egui::Event::Copy => {
+            // Ctrl+C copies a highlight, as in Windows Terminal and VS Code,
+            // and only interrupts the program when nothing is highlighted.
             #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-            if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT) {
+            {
                 let content = backend.selectable_content();
-                InputAction::WriteToClipboard(content)
-            } else {
-                // Hotfix - Send ^C when there's not selection on view.
-                InputAction::BackendCall(BackendCommand::Write([0x3].to_vec()))
+                if modifiers.contains(Modifiers::COMMAND | Modifiers::SHIFT)
+                    || !content.is_empty()
+                {
+                    InputAction::WriteToClipboard(content)
+                } else {
+                    InputAction::BackendCall(BackendCommand::Write([0x3].to_vec()))
+                }
             }
             #[cfg(any(target_os = "ios", target_os = "macos"))]
             {

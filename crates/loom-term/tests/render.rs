@@ -484,6 +484,51 @@ fn copy_shortcut_puts_the_highlight_on_the_clipboard() {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn ctrl_c_frame(ctx: &egui::Context, backend: &mut TerminalBackend) -> Option<String> {
+    // egui-winit turns Ctrl+C into `Event::Copy` and drops the key.
+    let mods = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![egui::Event::ModifiersChanged(mods), egui::Event::Copy],
+        ..Default::default()
+    };
+    let out = run_headless(ctx, input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let view = TerminalView::new(ui, backend).set_focus(true);
+            ui.add(view);
+        });
+    });
+    out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+        _ => None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_c_copies_a_highlight_instead_of_interrupting() {
+    let (ctx, mut backend, io) = terminal_with_text(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    drag(&ctx, &mut backend, egui::Modifiers::SHIFT, egui::pos2(9.0, 12.0), egui::pos2(400.0, 12.0));
+    let copied = ctrl_c_frame(&ctx, &mut backend);
+    assert_eq!(copied.as_deref(), Some("hello world"));
+    assert!(io.writes.lock().unwrap().is_empty(), "Ctrl+C with a highlight must not send ^C");
+    assert!(backend.last_content().selectable_range.is_none(), "copy drops the highlight");
+
+    let copied = ctrl_c_frame(&ctx, &mut backend);
+    assert!(copied.is_none());
+    assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x03", "the next Ctrl+C interrupts");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn ctrl_c_without_a_highlight_sends_ctrl_c() {
+    let (ctx, mut backend, io) = terminal_with_text(b"");
+    let copied = ctrl_c_frame(&ctx, &mut backend);
+    assert!(copied.is_none());
+    assert_eq!(io.writes.lock().unwrap().as_slice(), b"\x03");
+}
+
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn copy_key_bindings_put_highlight_on_clipboard() {
     let cases = [
