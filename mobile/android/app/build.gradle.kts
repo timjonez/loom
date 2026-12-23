@@ -16,7 +16,7 @@ android {
         targetSdk = 36
         // Release builds take these from the git tag; see .github/workflows/android.yml.
         versionCode = (project.findProperty("loomVersionCode") as String?)?.toInt() ?: 1
-        versionName = (project.findProperty("loomVersionName") as String?) ?: "0.3.0"
+        versionName = (project.findProperty("loomVersionName") as String?) ?: "0.3.1"
     }
 
     signingConfigs {
