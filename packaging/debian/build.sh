@@ -28,7 +28,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
 
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/usr/src/loom"
-  cargo build --locked --release -p loom-cli -p loom-ui
+  cargo build --locked --release -p loom-cli -p loom-server -p loom-ui
 fi
 
 if [[ "${SKIP_TESTS:-0}" != "1" ]]; then
@@ -36,10 +36,12 @@ if [[ "${SKIP_TESTS:-0}" != "1" ]]; then
 fi
 
 loom_bin="$work_dir/loom.bin"
+loomd_bin="$work_dir/loomd.bin"
 desktop_bin="$work_dir/loom-desktop.bin"
 cp "$CARGO_TARGET_DIR/release/loom" "$loom_bin"
+cp "$CARGO_TARGET_DIR/release/loomd" "$loomd_bin"
 cp "$CARGO_TARGET_DIR/release/loom-ui" "$desktop_bin"
-strip --strip-unneeded "$loom_bin" "$desktop_bin"
+strip --strip-unneeded "$loom_bin" "$loomd_bin" "$desktop_bin"
 
 # Compute exact shared library dependencies using dpkg-shlibdeps.
 mkdir -p "$work_dir/shlibs/debian"
@@ -55,14 +57,13 @@ Architecture: ${deb_arch}
 EOF
 
 resolve_shlibs() {
-  local bin_path="$1"
   (
     cd "$work_dir/shlibs"
-    dpkg-shlibdeps -O "$bin_path" | sed -n 's/^shlibs:Depends=//p'
+    dpkg-shlibdeps -O "$@" | sed -n 's/^shlibs:Depends=//p'
   )
 }
 
-loom_shlibs="$(resolve_shlibs "$loom_bin")"
+loom_shlibs="$(resolve_shlibs "$loom_bin" "$loomd_bin")"
 desktop_shlibs="$(resolve_shlibs "$desktop_bin")"
 
 append_dep() {
@@ -110,9 +111,11 @@ build_deb() {
   dpkg-deb --root-owner-group --build "$pkg_root" "$deb_file"
 }
 
-# --- Package 1: loom (CLI) ---
+# --- Package 1: loom (CLI + headless loomd server) ---
 loom_root="$work_dir/pkg-loom"
 install -Dm755 "$loom_bin" "$loom_root/usr/bin/loom"
+install -Dm755 "$loomd_bin" "$loom_root/usr/bin/loomd"
+install -Dm644 packaging/systemd/loomd.service "$loom_root/usr/lib/systemd/user/loomd.service"
 install -Dm644 packaging/debian/copyright "$loom_root/usr/share/doc/loom/copyright"
 write_changelog loom "$loom_root/usr/share/doc/loom"
 
@@ -128,10 +131,12 @@ Installed-Size: ${loom_size}
 Maintainer: ${maintainer}
 Homepage: ${homepage}
 Depends: ${loom_depends}
-Suggests: loom-desktop
-Description: CLI for inspecting and orchestrating Loom workstreams and sessions
- Command-line interface for creating, inspecting, and controlling Loom
- workstreams and agent sessions over the local control socket.
+Recommends: git
+Suggests: loom-desktop, libnotify-bin
+Description: Headless Loom server daemon (loomd) and CLI (loom)
+ Headless server daemon (\`loomd\`, with systemd user service) and command-line
+ interface (\`loom\`) for managing Loom workstreams, agent sessions, trackers,
+ and Remote Control over Unix socket and TLS WebSockets.
 EOF
 
 build_deb loom
@@ -158,11 +163,11 @@ Installed-Size: ${desktop_size}
 Maintainer: ${maintainer}
 Homepage: ${homepage}
 Depends: ${desktop_depends}
-Recommends: git, openssh-client
-Suggests: loom, libnotify-bin, wl-clipboard, xclip
-Description: Native Linux GUI for organizing AI agent sessions around tickets
- Organize Claude Code, OpenCode, and Antigravity (agy) agent sessions around
- Linear and self-hosted Huly tickets with SSH and Rex support.
+Recommends: loom
+Suggests: libnotify-bin, wl-clipboard, xclip
+Description: Native Linux GUI client for Loom
+ Connect to local and remote \`loomd\` servers to organize Claude Code, OpenCode,
+ and Antigravity (agy) agent sessions around Linear and self-hosted Huly tickets.
 EOF
 
 build_deb loom-desktop
