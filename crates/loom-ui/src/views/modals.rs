@@ -291,7 +291,7 @@ fn render_edit_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pale
         app.edit_workstream.open = false;
         return;
     };
-    let hosts = app.hosts.clone();
+    let hosts = app.session_hosts(&workstream);
     let mut open = true;
     let mut save = false;
     let mut delete = false;
@@ -899,7 +899,7 @@ fn render_link_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette) {
     let candidates: Vec<(String, String)> = app
         .active_workstreams()
         .into_iter()
-        .filter(|u| u.id != workstream.id)
+        .filter(|u| u.id != workstream.id && app.can_link(&workstream.id, &u.id))
         .map(|u| (u.id.clone(), app.workstream_label(&u)))
         .collect();
     let mut open = true;

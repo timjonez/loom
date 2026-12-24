@@ -13,7 +13,7 @@ use loom_core::control::{
     ControlRequest, ControlResponse, DirListParams, QuestionAnswerParams, QuestionAskParams,
     QuestionAskResult, QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams,
     SessionIdParams, SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams,
-    SessionReadResult, SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry,
+    SessionReadResult, SessionRestoreParams, SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry,
     SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult,
     WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams,
     WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
@@ -675,9 +675,14 @@ async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Val
             let res = handle_session_delete(state, p).await?;
             Ok(res)
         }
-        "session.restore" => {
+        "session.archive" => {
             let p: SessionIdParams = parse_params(params)?;
-            let res = handle_session_restore(state, p)?;
+            let res = handle_session_archive(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "session.restore" => {
+            let p: SessionRestoreParams = parse_params(params)?;
+            let res = handle_session_restore(state, p).await?;
             Ok(serde_json::to_value(res)?)
         }
         "dir.list" => {
@@ -1075,11 +1080,29 @@ async fn handle_workstream_inspect_archive(
     Ok(items)
 }
 
-fn handle_session_restore(state: &ControlApi, p: SessionIdParams) -> Result<SessionView> {
+/// Stops a session if it's running and hides it from its workstream.
+async fn handle_session_archive(state: &ControlApi, p: SessionIdParams) -> Result<SessionView> {
+    let s = require_session(state, &p.session_id)?;
+    stop_workstream_sessions(state, std::slice::from_ref(&s)).await?;
+    state
+        .manager
+        .store()
+        .set_session_archived(&s.id, Some(Utc::now().timestamp()))?;
+    (state.on_change)();
+    Ok(session_view(state, &require_session(state, &s.id)?))
+}
+
+async fn handle_session_restore(state: &ControlApi, p: SessionRestoreParams) -> Result<SessionView> {
     let store = state.manager.store();
     let s = require_session(state, &p.session_id)?;
     store.set_session_archived(&s.id, None)?;
     (state.on_change)();
+    if p.launch && !s.status.is_running() && state.manager.terminal(&s.id).is_none() {
+        let host = resolve_host(state, &s.host_id)?;
+        let argv = s.agent_session.as_ref().map(|a| a.resume_argv()).unwrap_or_default();
+        state.manager.launch_with_command(&s, &host, argv).await?;
+        (state.on_change)();
+    }
     let fresh = require_session(state, &s.id)?;
     Ok(session_view(state, &fresh))
 }
