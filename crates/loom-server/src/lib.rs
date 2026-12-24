@@ -4,19 +4,24 @@
 //! local Unix control socket, and the [`RemoteController`] WSS gateway without
 //! any GUI dependencies.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use loom_core::control::resolve_socket_path;
+use loom_core::control::{
+    SessionIdParams, TicketCommentParams, TicketIdParams, resolve_socket_path,
+};
 use loom_core::hosts::local_host;
 use loom_core::models::{Host, Session};
 use loom_core::store::SqliteStore;
-use loom_harness::control::{ControlApi, ControlServerHandle, serve_control_socket};
+use loom_harness::control::{ControlApi, ControlExtension, ControlServerHandle, serve_control_socket};
 use loom_harness::manager::SessionManager;
 use loom_harness::notify::{NotificationSettings, Notifier};
+use loom_harness::summary::terminal_excerpt;
 use loom_remote::{RemoteControlMethods, RemoteController};
 use loom_tracker::{TrackerRegistry, TrackerSettings, TrackerSyncService};
 use loom_tracker_huly::HulyPlugin;
 use loom_tracker_linear::LinearPlugin;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -119,9 +124,16 @@ impl LoomServer {
             api.clone(),
             tokio::runtime::Handle::current(),
             &config.config_dir,
-            on_change,
+            on_change.clone(),
         );
-        api.set_extension(Some(Arc::new(RemoteControlMethods(remote.clone()))));
+        let tracker_cfg_path = config.config_dir.join("trackers.json");
+        api.set_extension(Some(Arc::new(ServerControlMethods {
+            remote: RemoteControlMethods(remote.clone()),
+            store: store.clone(),
+            manager: manager.clone(),
+            tracker_cfg_path: tracker_cfg_path.clone(),
+            on_change: on_change.clone(),
+        })));
 
         let control_handle = serve_control_socket(api.clone())?;
 
@@ -130,7 +142,6 @@ impl LoomServer {
         }
 
         if config.background_tracker_sync {
-            let tracker_cfg_path = config.config_dir.join("trackers.json");
             bg_tasks.push(spawn_tracker_sync(store.clone(), tracker_cfg_path));
         }
 
@@ -220,4 +231,156 @@ fn spawn_tracker_sync(store: SqliteStore, cfg_path: PathBuf) -> JoinHandle<()> {
             tokio::time::sleep(interval.unwrap_or(Duration::from_secs(60))).await;
         }
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerFieldView {
+    pub key: String,
+    pub label: String,
+    pub placeholder: String,
+    pub secret: bool,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerPluginView {
+    pub id: String,
+    pub name: String,
+    pub settings_label: String,
+    pub fields: Vec<TrackerFieldView>,
+}
+
+struct ServerControlMethods {
+    remote: RemoteControlMethods,
+    store: SqliteStore,
+    manager: Arc<SessionManager>,
+    tracker_cfg_path: PathBuf,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ServerControlMethods {
+    fn sync_service(&self) -> TrackerSyncService {
+        let cfg = TrackerSettings::load(&self.tracker_cfg_path, tracker_registry());
+        TrackerSyncService::from_settings(self.store.clone(), tracker_registry(), &cfg)
+    }
+}
+
+#[async_trait::async_trait]
+impl ControlExtension for ServerControlMethods {
+    async fn call(&self, method: &str, params: Value) -> Option<Result<Value>> {
+        if let Some(res) = self.remote.call(method, params.clone()).await {
+            return Some(res);
+        }
+        match method {
+            "tracker.plugins" => {
+                let plugins: Vec<TrackerPluginView> = tracker_registry()
+                    .plugins()
+                    .iter()
+                    .map(|p| TrackerPluginView {
+                        id: p.id().to_string(),
+                        name: p.name().to_string(),
+                        settings_label: p.settings_label().to_string(),
+                        fields: p
+                            .config_fields()
+                            .iter()
+                            .map(|f| TrackerFieldView {
+                                key: f.key.to_string(),
+                                label: f.label.to_string(),
+                                placeholder: f.placeholder.to_string(),
+                                secret: f.secret,
+                                required: f.required,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                Some(serde_json::to_value(plugins).map_err(Into::into))
+            }
+            "tracker.config.get" => {
+                let cfg = TrackerSettings::load(&self.tracker_cfg_path, tracker_registry());
+                Some(serde_json::to_value(cfg).map_err(Into::into))
+            }
+            "tracker.config.set" => {
+                let res = serde_json::from_value::<TrackerSettings>(params)
+                    .context("invalid tracker settings")
+                    .and_then(|cfg| {
+                        cfg.save(&self.tracker_cfg_path)?;
+                        (self.on_change)();
+                        Ok(json!({"saved": true}))
+                    });
+                Some(res)
+            }
+            "tracker.sync" => {
+                let svc = self.sync_service();
+                Some(async move {
+                    if !svc.is_configured() {
+                        bail!("no tracker plugin is configured");
+                    }
+                    let synced = svc.sync_all().await?;
+                    Ok(json!({"synced": synced}))
+                }.await)
+            }
+            "ticket.get_details" => {
+                let p = match serde_json::from_value::<TicketIdParams>(params) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(anyhow::anyhow!("invalid params: {e}"))),
+                };
+                let store = self.store.clone();
+                let svc = self.sync_service();
+                Some(async move {
+                    let ticket = store
+                        .get_ticket(&p.ticket_id)?
+                        .with_context(|| format!("ticket not found: {}", p.ticket_id))?;
+                    let details = svc.fetch_ticket_details(&ticket).await?;
+                    Ok(serde_json::to_value(details)?)
+                }.await)
+            }
+            "ticket.post_comment" => {
+                let p = match serde_json::from_value::<TicketCommentParams>(params) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(anyhow::anyhow!("invalid params: {e}"))),
+                };
+                let store = self.store.clone();
+                let svc = self.sync_service();
+                Some(async move {
+                    let ticket = store
+                        .get_ticket(&p.ticket_id)?
+                        .with_context(|| format!("ticket not found: {}", p.ticket_id))?;
+                    svc.post_comment(&ticket, &p.body).await?;
+                    Ok(json!({"posted": true}))
+                }.await)
+            }
+            "session.post_summary" => {
+                let p = match serde_json::from_value::<SessionIdParams>(params) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(anyhow::anyhow!("invalid params: {e}"))),
+                };
+                let store = self.store.clone();
+                let manager = self.manager.clone();
+                let svc = self.sync_service();
+                Some(async move {
+                    let sess = store
+                        .get_session(&p.session_id)?
+                        .with_context(|| format!("session not found: {}", p.session_id))?;
+                    let ws = store
+                        .get_workstream(&sess.workstream_id)?
+                        .with_context(|| format!("workstream not found: {}", sess.workstream_id))?;
+                    let ticket_id = ws
+                        .ticket_id
+                        .as_deref()
+                        .context("workstream has no linked ticket")?;
+                    let ticket = store
+                        .get_ticket(ticket_id)?
+                        .with_context(|| format!("ticket not found: {ticket_id}"))?;
+                    let tail = manager
+                        .read_tail(&sess.id, 120)
+                        .unwrap_or_default();
+                    let body = terminal_excerpt(&tail)
+                        .context("session has no terminal output to summarize")?;
+                    svc.post_comment(&ticket, &body).await?;
+                    Ok(json!({"posted": true}))
+                }.await)
+            }
+            _ => None,
+        }
+    }
 }

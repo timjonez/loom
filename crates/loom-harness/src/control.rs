@@ -7,17 +7,20 @@
 use crate::manager::SessionManager;
 use crate::notify::NotifyTarget;
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use chrono::Utc;
 use loom_core::control::{
-    ControlRequest, ControlResponse, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
-    QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams, SessionIdParams,
-    SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
-    SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry, SessionWaitParams,
-    SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams,
-    WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams, WorkstreamListParams,
-    WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams, WorkstreamView,
-    WhoamiParams, WhoamiResult, default_wait_statuses,
+    ControlRequest, ControlResponse, DirListParams, QuestionAnswerParams, QuestionAskParams,
+    QuestionAskResult, QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams,
+    SessionIdParams, SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams,
+    SessionReadResult, SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry,
+    SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult,
+    WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams,
+    WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
+    WorkstreamView, WorktreeInspectItem, WhoamiParams, WhoamiResult, default_wait_statuses,
 };
+use loom_core::dirs::list_dirs;
+use loom_core::history::list_history;
 use loom_core::hosts::local_host;
 use loom_core::models::{
     Host, Question, QuestionOption, QuestionStatus, Session, SessionStatus, Workstream,
@@ -26,16 +29,21 @@ use loom_core::models::{
 use loom_core::worktree::{create_session_worktree, inspect_session_worktree, remove_session_worktree};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+const UNIX_OUTBOX: usize = 512;
+static NEXT_UNIX_CONN_ID: AtomicU64 = AtomicU64::new(1 << 62);
 
 const DEFAULT_READ_LINES: usize = 100;
 const MAX_READ_LINES: usize = 5000;
@@ -79,6 +87,7 @@ pub struct ControlApi {
     path: PathBuf,
     manager: Arc<SessionManager>,
     on_change: Arc<dyn Fn() + Send + Sync>,
+    changes: broadcast::Sender<()>,
     extension: Arc<RwLock<Option<Arc<dyn ControlExtension>>>>,
 }
 
@@ -89,10 +98,12 @@ impl ControlApi {
         manager: Arc<SessionManager>,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let (changes, _) = broadcast::channel(64);
         Self {
             path,
             manager,
             on_change,
+            changes,
             extension: Arc::new(RwLock::new(None)),
         }
     }
@@ -101,9 +112,15 @@ impl ControlApi {
         &self.manager
     }
 
-    /// Tells the desktop app that something changed.
+    /// Tells the desktop app and local event subscribers that something changed.
     pub fn notify_change(&self) {
+        let _ = self.changes.send(());
         (self.on_change)();
+    }
+
+    /// Subscribes to `state.changed` notifications triggered by control mutations.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub fn session_view(&self, s: &Session) -> SessionView {
@@ -195,31 +212,350 @@ fn prepare_socket_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+struct UnixConnState {
+    id: u64,
+    events_task: Option<JoinHandle<()>>,
+    streams: HashMap<String, JoinHandle<()>>,
+    sized: HashSet<String>,
+}
+
+impl UnixConnState {
+    fn new() -> Self {
+        Self {
+            id: NEXT_UNIX_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            events_task: None,
+            streams: HashMap::new(),
+            sized: HashSet::new(),
+        }
+    }
+
+    fn close(&mut self, state: &ControlApi) {
+        if let Some(t) = self.events_task.take() {
+            t.abort();
+        }
+        for (_, t) in self.streams.drain() {
+            t.abort();
+        }
+        for sid in std::mem::take(&mut self.sized) {
+            state.manager.release_remote_size(&sid, self.id);
+        }
+    }
+}
+
+fn json_line<T: serde::Serialize>(val: &T) -> String {
+    let mut s = serde_json::to_string(val).unwrap_or_else(|_| "{}".into());
+    s.push('\n');
+    s
+}
+
+fn event_line(name: &str, data: Value) -> String {
+    json_line(&json!({"event": name, "data": data}))
+}
+
 async fn handle_connection(stream: UnixStream, state: ControlApi) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(UNIX_OUTBOX);
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if write_half.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut conn = UnixConnState::new();
     let mut line = String::new();
-    loop {
+    let res: Result<()> = loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = match reader.read_line(&mut line).await {
+            Ok(n) => n,
+            Err(e) => break Err(e.into()),
+        };
         if n == 0 {
-            return Ok(());
+            break Ok(());
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<ControlRequest>(trimmed) {
-            Ok(req) => match state.call(&req.method, req.params).await {
-                Ok(val) => ControlResponse::ok(req.id, val),
-                Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
-            },
-            Err(e) => ControlResponse::err(0, format!("invalid request JSON: {e}")),
+        let req = match serde_json::from_str::<ControlRequest>(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = out_tx
+                    .send(json_line(&ControlResponse::err(
+                        0,
+                        format!("invalid request JSON: {e}"),
+                    )))
+                    .await;
+                continue;
+            }
         };
-        let mut out = serde_json::to_string(&resp)?;
-        out.push('\n');
-        write_half.write_all(out.as_bytes()).await?;
-        write_half.flush().await?;
+        match req.method.as_str() {
+            "events.subscribe" => {
+                if conn.events_task.is_none() {
+                    conn.events_task = Some(tokio::spawn(forward_unix_events(
+                        state.clone(),
+                        out_tx.clone(),
+                    )));
+                }
+                let _ = out_tx
+                    .send(json_line(&ControlResponse::ok(
+                        req.id,
+                        json!({"subscribed": true}),
+                    )))
+                    .await;
+            }
+            "terminal.stream.subscribe" => {
+                let sid_res = req
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .context("missing session_id")
+                    .and_then(|sid| {
+                        if state.manager.terminal(&sid).is_none() {
+                            bail!("session {sid} has no live terminal");
+                        }
+                        Ok(sid)
+                    });
+                match sid_res {
+                    Ok(sid) => {
+                        if let Some(old) = conn.streams.remove(&sid) {
+                            old.abort();
+                        }
+                        let _ = out_tx
+                            .send(json_line(&ControlResponse::ok(
+                                req.id,
+                                json!({"subscribed": true}),
+                            )))
+                            .await;
+                        let task = tokio::spawn(stream_unix_terminal_bytes(
+                            state.clone(),
+                            sid.clone(),
+                            out_tx.clone(),
+                        ));
+                        conn.streams.insert(sid, task);
+                    }
+                    Err(e) => {
+                        let _ = out_tx
+                            .send(json_line(&ControlResponse::err(req.id, format!("{e:#}"))))
+                            .await;
+                    }
+                }
+            }
+            "terminal.stream.unsubscribe" => {
+                let res = req
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .context("missing session_id")
+                    .map(|sid| {
+                        if let Some(t) = conn.streams.remove(sid) {
+                            t.abort();
+                        }
+                        if conn.sized.remove(sid) {
+                            state.manager.release_remote_size(sid, conn.id);
+                        }
+                        json!({"unsubscribed": true})
+                    });
+                let resp = match res {
+                    Ok(v) => ControlResponse::ok(req.id, v),
+                    Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
+                };
+                let _ = out_tx.send(json_line(&resp)).await;
+            }
+            "terminal.resize" => {
+                let res = (|| -> Result<Value> {
+                    let sid = req
+                        .params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .context("missing session_id")?
+                        .to_string();
+                    let cols = req
+                        .params
+                        .get("cols")
+                        .and_then(Value::as_u64)
+                        .context("missing cols")?
+                        .clamp(20, 500) as u16;
+                    let rows = req
+                        .params
+                        .get("rows")
+                        .and_then(Value::as_u64)
+                        .context("missing rows")?
+                        .clamp(5, 300) as u16;
+                    state.manager.set_remote_size(&sid, conn.id, cols, rows)?;
+                    conn.sized.insert(sid);
+                    Ok(json!({"cols": cols, "rows": rows}))
+                })();
+                let resp = match res {
+                    Ok(v) => ControlResponse::ok(req.id, v),
+                    Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
+                };
+                let _ = out_tx.send(json_line(&resp)).await;
+            }
+            "terminal.release" => {
+                let res = req
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .context("missing session_id")
+                    .map(|sid| {
+                        if conn.sized.remove(sid) {
+                            state.manager.release_remote_size(sid, conn.id);
+                        }
+                        json!({"released": true})
+                    });
+                let resp = match res {
+                    Ok(v) => ControlResponse::ok(req.id, v),
+                    Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
+                };
+                let _ = out_tx.send(json_line(&resp)).await;
+            }
+            _ => {
+                let st = state.clone();
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let resp = match st.call(&req.method, req.params).await {
+                        Ok(val) => ControlResponse::ok(req.id, val),
+                        Err(e) => ControlResponse::err(req.id, format!("{e:#}")),
+                    };
+                    let _ = out_tx.send(json_line(&resp)).await;
+                });
+            }
+        }
+    };
+
+    conn.close(&state);
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    res
+}
+
+async fn forward_unix_events(state: ControlApi, out_tx: mpsc::Sender<String>) {
+    let mut harness = state.manager.subscribe_events();
+    let mut changes = state.subscribe_changes();
+    let mut last_status: HashMap<String, SessionStatus> = state
+        .manager
+        .store()
+        .list_sessions(None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id, s.status))
+        .collect();
+    loop {
+        let msg = tokio::select! {
+            r = harness.recv() => match r {
+                Ok((sid, _)) => {
+                    let Ok(Some(s)) = state.manager.store().get_session(&sid) else {
+                        continue;
+                    };
+                    let ws = state.manager.store().get_workstream(&s.workstream_id).ok().flatten();
+                    let prev = last_status.insert(s.id.clone(), s.status);
+                    event_line(
+                        "session.updated",
+                        json!({
+                            "session": state.session_view(&s),
+                            "previous_status": prev,
+                            "workstream_title": ws.as_ref().map(|w| w.title.as_str()).unwrap_or(""),
+                            "workstream_muted": ws.is_some_and(|w| w.muted),
+                        }),
+                    )
+                }
+                Err(RecvError::Lagged(_)) => event_line("state.changed", json!({})),
+                Err(RecvError::Closed) => return,
+            },
+            r = changes.recv() => match r {
+                Ok(()) | Err(RecvError::Lagged(_)) => event_line("state.changed", json!({})),
+                Err(RecvError::Closed) => return,
+            },
+        };
+        if out_tx.send(msg).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn stream_unix_terminal_bytes(
+    state: ControlApi,
+    sid: String,
+    out_tx: mpsc::Sender<String>,
+) {
+    let Some(live) = state.manager.terminal(&sid) else {
+        let _ = out_tx
+            .send(event_line("terminal.closed", json!({"session_id": sid})))
+            .await;
+        return;
+    };
+    let make_init = |live: &Arc<crate::manager::LiveTerminal>,
+                     snap: &crate::manager::TerminalStreamSnapshot| {
+        let screen = live.backend.lock().expect("terminal backend").screen_snapshot();
+        event_line(
+            "terminal.stream.init",
+            json!({
+                "session_id": sid,
+                "cols": screen.cols,
+                "rows": screen.rows,
+                "remote_sized": screen.remote_sized,
+                "seq": snap.seq,
+                "truncated": snap.truncated,
+                "data_b64": base64::engine::general_purpose::STANDARD.encode(&snap.replay),
+            }),
+        )
+    };
+
+    let (snap, mut rx) = live.subscribe_stream();
+    if out_tx.send(make_init(&live, &snap)).await.is_err() {
+        return;
+    }
+
+    let mut alive_check = tokio::time::interval(Duration::from_millis(250));
+    alive_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => match chunk {
+                Ok(c) => {
+                    let msg = event_line(
+                        "terminal.bytes",
+                        json!({
+                            "session_id": sid,
+                            "seq": c.seq,
+                            "reset": c.reset,
+                            "data_b64": base64::engine::general_purpose::STANDARD.encode(&c.bytes),
+                        }),
+                    );
+                    if out_tx.send(msg).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    let (resync, new_rx) = live.subscribe_stream();
+                    rx = new_rx;
+                    if out_tx.send(make_init(&live, &resync)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    let _ = out_tx
+                        .send(event_line("terminal.closed", json!({"session_id": sid})))
+                        .await;
+                    return;
+                }
+            },
+            _ = alive_check.tick() => {
+                if state.manager.terminal(&sid).is_none() || !live.is_attached() {
+                    let _ = out_tx
+                        .send(event_line("terminal.closed", json!({"session_id": sid})))
+                        .await;
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -278,6 +614,15 @@ async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Val
             let res = handle_workstream_archive(state, p).await?;
             Ok(serde_json::to_value(res)?)
         }
+        "workstream.inspect_archive" => {
+            let p: WorkstreamGetParams = parse_params(params)?;
+            let res = handle_workstream_inspect_archive(state, p).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "workstream.links" => {
+            let links = state.manager.store().list_workstream_links()?;
+            Ok(serde_json::to_value(links)?)
+        }
         "workstream.unarchive" => {
             let p: WorkstreamGetParams = parse_params(params)?;
             let res = handle_workstream_unarchive(state, p)?;
@@ -329,6 +674,28 @@ async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Val
             let p: SessionIdParams = parse_params(params)?;
             let res = handle_session_delete(state, p).await?;
             Ok(res)
+        }
+        "session.restore" => {
+            let p: SessionIdParams = parse_params(params)?;
+            let res = handle_session_restore(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "dir.list" => {
+            let p: DirListParams = parse_params(params)?;
+            let res = tokio::task::spawn_blocking(move || list_dirs(&local_host(), &p.path))
+                .await
+                .context("dir.list task failed")??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "history.list" => {
+            let res = tokio::task::spawn_blocking(move || list_history(&local_host()))
+                .await
+                .context("history.list task failed")??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "ticket.list" => {
+            let tickets = state.manager.store().list_tickets()?;
+            Ok(serde_json::to_value(tickets)?)
         }
         "session.read" => {
             let p: SessionReadParams = parse_params(params)?;
@@ -408,6 +775,8 @@ fn session_view(state: &ControlApi, s: &Session) -> SessionView {
         attached: live.as_ref().is_some_and(|t| t.is_attached()),
         persistent: live.as_ref().is_some_and(|t| t.is_persistent()),
         muted: s.muted,
+        program: live.as_ref().and_then(|t| t.program()),
+        archived_at: s.archived_at,
         created_at: s.created_at,
         updated_at: s.updated_at,
     }
@@ -436,7 +805,7 @@ fn handle_server_info(state: &ControlApi) -> Result<ServerInfo> {
         name: hostname.clone(),
         hostname,
         loom_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol: 1,
+        protocol: 2,
         rex_available,
     })
 }
@@ -638,10 +1007,11 @@ async fn handle_workstream_archive(
         }
         let host = resolve_host(state, &s.host_id)?;
         let repo = s.cwd.clone();
+        let force = p.force_worktrees;
         // Ok(None): removed. Ok(Some(why)): kept on disk.
         let outcome = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
             let st = inspect_session_worktree(&host, &wt)?;
-            if !st.is_safe_to_remove() {
+            if !force && !st.is_safe_to_remove() {
                 let what = match (st.dirty, st.unpushed_commits) {
                     (true, 0) => "uncommitted changes".to_string(),
                     (false, n) => format!("{n} unpushed commit(s)"),
@@ -649,7 +1019,7 @@ async fn handle_workstream_archive(
                 };
                 return Ok(Some(format!("{wt} (has {what})")));
             }
-            remove_session_worktree(&host, &repo, &st, false)?;
+            remove_session_worktree(&host, &repo, &st, force)?;
             Ok(None)
         })
         .await
@@ -675,6 +1045,43 @@ async fn handle_workstream_archive(
         removed_worktrees: removed,
         kept_worktrees: kept,
     })
+}
+
+async fn handle_workstream_inspect_archive(
+    state: &ControlApi,
+    p: WorkstreamGetParams,
+) -> Result<Vec<WorktreeInspectItem>> {
+    let store = state.manager.store();
+    let w = require_workstream(state, &p.workstream_id)?;
+    let sessions = store.list_sessions(Some(&w.id))?;
+    let mut items = Vec::new();
+    for s in sessions {
+        let Some(wt) = s.worktree_path.clone() else {
+            continue;
+        };
+        let host = resolve_host(state, &s.host_id)?;
+        let wt_clone = wt.clone();
+        let res = tokio::task::spawn_blocking(move || inspect_session_worktree(&host, &wt_clone))
+            .await
+            .context("inspect worktree task panicked")?;
+        items.push(WorktreeInspectItem {
+            session_id: s.id,
+            session_title: s.title,
+            repo_cwd: s.cwd,
+            worktree_path: wt,
+            state: res.map_err(|e| format!("{e:#}")),
+        });
+    }
+    Ok(items)
+}
+
+fn handle_session_restore(state: &ControlApi, p: SessionIdParams) -> Result<SessionView> {
+    let store = state.manager.store();
+    let s = require_session(state, &p.session_id)?;
+    store.set_session_archived(&s.id, None)?;
+    (state.on_change)();
+    let fresh = require_session(state, &s.id)?;
+    Ok(session_view(state, &fresh))
 }
 
 fn handle_workstream_unarchive(state: &ControlApi, p: WorkstreamGetParams) -> Result<WorkstreamView> {

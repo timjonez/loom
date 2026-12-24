@@ -4,16 +4,17 @@
 use crate::hosts::ssh_exec_args;
 use crate::models::{Host, HostKind};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
     pub name: String,
     /// Has a `.git` entry (a repo root or worktree).
     pub is_repo: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirListing {
     /// Absolute, resolved path that was listed.
     pub path: String,
