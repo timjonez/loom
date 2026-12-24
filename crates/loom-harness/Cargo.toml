@@ -8,7 +8,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
 chrono.workspace = true
-egui.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 loom-core = { path = "../loom-core" }
 loom-term = { path = "../loom-term" }
@@ -19,6 +18,3 @@ tokio-tungstenite = "0.28"
 tracing.workspace = true
 uuid.workspace = true
 vte.workspace = true
-
-[dev-dependencies]
-egui.workspace = true

@@ -13,8 +13,11 @@ use loom_core::models::{
     Host, HostKind, Question, QuestionAnswer, QuestionStatus, Session, SessionStatus,
 };
 use loom_core::store::SqliteStore;
-use loom_term::{BackendCommand, PtyChild, PtyCommand, TermFeeder, TermIo, TerminalBackend, spawn_pty};
-use std::collections::HashMap;
+use loom_term::{
+    BackendCommand, PtyChild, PtyCommand, RepaintCallback, TermFeeder, TermIo, TerminalBackend,
+    noop_repaint, spawn_pty,
+};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +63,105 @@ struct RexLink {
     target: RexTarget,
 }
 
+/// Maximum bytes kept in a terminal's raw output replay buffer (512 KiB).
+pub const STREAM_REPLAY_LIMIT: usize = 512 * 1024;
+
+/// A live chunk of raw PTY/Rex output broadcast to remote/desktop terminal
+/// stream subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalStreamChunk {
+    /// Monotonic sequence number for this terminal's output stream.
+    pub seq: u64,
+    /// When true, subscribers should reset their local terminal emulator before
+    /// feeding `bytes` (e.g. after a Rex full-screen repaint).
+    pub reset: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// Replay buffer returned atomically when subscribing to a terminal's raw byte
+/// stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalStreamSnapshot {
+    /// Sequence number corresponding to the end of `replay`.
+    pub seq: u64,
+    /// True if earlier output was dropped because the replay buffer exceeded
+    /// [`STREAM_REPLAY_LIMIT`].
+    pub truncated: bool,
+    pub replay: Vec<u8>,
+}
+
+struct OutputStream {
+    buf: VecDeque<u8>,
+    truncated: bool,
+    seq: u64,
+    tx: broadcast::Sender<TerminalStreamChunk>,
+}
+
+impl OutputStream {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            buf: VecDeque::new(),
+            truncated: false,
+            seq: 0,
+            tx,
+        }
+    }
+
+    fn push_capped(&mut self, bytes: &[u8]) {
+        if bytes.len() >= STREAM_REPLAY_LIMIT {
+            self.buf.clear();
+            let tail = &bytes[bytes.len() - STREAM_REPLAY_LIMIT..];
+            self.buf.extend(tail);
+            if bytes.len() > STREAM_REPLAY_LIMIT {
+                self.truncated = true;
+            }
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(STREAM_REPLAY_LIMIT);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.truncated = true;
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn record_output(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        self.push_capped(bytes);
+        let _ = self.tx.send(TerminalStreamChunk {
+            seq: self.seq,
+            reset: false,
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    fn record_reset(&mut self, bytes: &[u8]) {
+        self.seq += 1;
+        self.buf.clear();
+        self.truncated = false;
+        self.push_capped(bytes);
+        let _ = self.tx.send(TerminalStreamChunk {
+            seq: self.seq,
+            reset: true,
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    fn subscribe(&self) -> (TerminalStreamSnapshot, broadcast::Receiver<TerminalStreamChunk>) {
+        let rx = self.tx.subscribe();
+        let snap = TerminalStreamSnapshot {
+            seq: self.seq,
+            truncated: self.truncated,
+            replay: self.buf.iter().copied().collect(),
+        };
+        (snap, rx)
+    }
+}
+
 /// A session's terminal: the emulator Loom draws, and what feeds it.
 pub struct LiveTerminal {
     pub backend: Mutex<TerminalBackend>,
@@ -75,6 +177,7 @@ pub struct LiveTerminal {
     agent_seen: AtomicBool,
     agent_probe_in_flight: AtomicBool,
     agent_probe_last: Mutex<Option<Instant>>,
+    stream: Mutex<OutputStream>,
 }
 
 impl LiveTerminal {
@@ -92,6 +195,22 @@ impl LiveTerminal {
     /// without arguments, when known.
     pub fn program(&self) -> Option<String> {
         self.program.lock().expect("program lock").label()
+    }
+
+    /// Atomically returns the buffered raw output replay and a live receiver
+    /// starting at the next sequence number.
+    pub fn subscribe_stream(
+        &self,
+    ) -> (TerminalStreamSnapshot, broadcast::Receiver<TerminalStreamChunk>) {
+        self.stream.lock().expect("stream lock").subscribe()
+    }
+
+    fn record_output(&self, bytes: &[u8]) {
+        self.stream.lock().expect("stream lock").record_output(bytes);
+    }
+
+    fn record_reset(&self, bytes: &[u8]) {
+        self.stream.lock().expect("stream lock").record_reset(bytes);
     }
 
     /// Applies `f` to the program state; true when the label changed.
@@ -112,7 +231,7 @@ impl LiveTerminal {
 
 struct EventBus {
     store: SqliteStore,
-    ctx: egui::Context,
+    on_repaint: RepaintCallback,
     live: Arc<Mutex<HashMap<String, Arc<LiveTerminal>>>>,
     control_sock: Mutex<Option<PathBuf>>,
     ssh_forwards: SshControlForwards,
@@ -123,6 +242,9 @@ struct EventBus {
 }
 
 impl EventBus {
+    fn request_repaint(&self) {
+        (self.on_repaint)();
+    }
     fn control_socket(&self) -> Option<PathBuf> {
         self.control_sock.lock().expect("control_sock lock").clone()
     }
@@ -224,7 +346,7 @@ impl EventBus {
         self.apply_event(sid, &ev);
         let _ = self.broadcast_tx.send((sid.to_string(), ev.clone()));
         let _ = self.event_tx.send((sid.to_string(), ev));
-        self.ctx.request_repaint();
+        self.request_repaint();
     }
 
     fn apply_event(&self, session_id: &str, event: &HarnessEvent) {
@@ -314,21 +436,36 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// A manager that shows desktop notifications.
+    /// A manager that shows desktop notifications and invokes `on_repaint` /
+    /// `on_focus` for a local GUI window.
     pub fn new(
         store: SqliteStore,
-        ctx: egui::Context,
+        on_repaint: RepaintCallback,
+        on_focus: Arc<dyn Fn() + Send + Sync>,
     ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
         let (click_tx, click_rx) = mpsc::unbounded_channel();
-        let notifier = Notifier::desktop(ctx.clone(), click_tx);
-        let (mgr, event_rx) = Self::with_notifier(store, ctx, notifier);
+        let repaint_on_click = on_repaint.clone();
+        let focus = Arc::new(move || {
+            on_focus();
+            repaint_on_click();
+        });
+        let notifier = Notifier::desktop(focus, click_tx);
+        let (mgr, event_rx) = Self::with_notifier(store, on_repaint, notifier);
         *mgr.notification_clicks.lock().expect("clicks lock") = Some(click_rx);
         (mgr, event_rx)
     }
 
+    /// A headless manager with no GUI repaint callback.
+    pub fn headless(
+        store: SqliteStore,
+        notifier: Notifier,
+    ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
+        Self::with_notifier(store, noop_repaint(), notifier)
+    }
+
     pub fn with_notifier(
         store: SqliteStore,
-        ctx: egui::Context,
+        on_repaint: RepaintCallback,
         notifier: Notifier,
     ) -> (Self, mpsc::UnboundedReceiver<(String, HarnessEvent)>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -336,7 +473,7 @@ impl SessionManager {
         let live = Arc::new(Mutex::new(HashMap::new()));
         let bus = Arc::new(EventBus {
             store,
-            ctx,
+            on_repaint,
             live,
             control_sock: Mutex::new(None),
             ssh_forwards: SshControlForwards::new(),
@@ -436,7 +573,7 @@ impl SessionManager {
         q.answer = Some(answer);
         q.answered_at = Some(now);
         self.bus.questions.notify(&q);
-        self.bus.ctx.request_repaint();
+        self.bus.request_repaint();
         Ok(q)
     }
 
@@ -462,7 +599,7 @@ impl SessionManager {
         q.status = QuestionStatus::Dismissed;
         q.answered_at = Some(now);
         self.bus.questions.notify(&q);
-        self.bus.ctx.request_repaint();
+        self.bus.request_repaint();
         Ok(q)
     }
 
@@ -535,7 +672,7 @@ impl SessionManager {
             .lock()
             .expect("terminal backend")
             .set_size_override(owner, cols, rows);
-        self.bus.ctx.request_repaint();
+        self.bus.request_repaint();
         Ok(())
     }
 
@@ -548,7 +685,7 @@ impl SessionManager {
                 .expect("terminal backend")
                 .release_size_override(owner)
         {
-            self.bus.ctx.request_repaint();
+            self.bus.request_repaint();
         }
     }
 
@@ -733,16 +870,18 @@ impl SessionManager {
                             }
                             feeder.feed(FULL_RESET);
                             feeder.feed(content.as_bytes());
+                            live.record_reset(content.as_bytes());
                             continue;
                         }
                         RexEvent::Output(bytes) => {
                             feeder.feed(&bytes);
+                            live.record_output(&bytes);
                             continue;
                         }
                         RexEvent::App(app) => {
                             let reported = app.is_some();
                             if live.update_program(|p| p.app = app) {
-                                bus.ctx.request_repaint();
+                                bus.request_repaint();
                             }
                             if reported {
                                 live.agent_seen.store(true, Ordering::Release);
@@ -753,7 +892,7 @@ impl SessionManager {
                         RexEvent::Foreground(name) => {
                             let at_prompt = name.as_deref().is_some_and(is_shell);
                             if live.update_program(|p| p.foreground = name) {
-                                bus.ctx.request_repaint();
+                                bus.request_repaint();
                             }
                             if !at_prompt || live.stopped.load(Ordering::Acquire) {
                                 continue;
@@ -928,7 +1067,7 @@ impl SessionManager {
                     Osc7501Event::App(app) => {
                         let reported = app.is_some();
                         if osc_live.update_program(|p| p.app = app) {
-                            bus.ctx.request_repaint();
+                            bus.request_repaint();
                         }
                         if reported {
                             osc_live.agent_seen.store(true, Ordering::Release);
@@ -937,7 +1076,7 @@ impl SessionManager {
                     }
                     Osc7501Event::PromptStart => {
                         if osc_live.update_program(|p| p.app = None) {
-                            bus.ctx.request_repaint();
+                            bus.request_repaint();
                         }
                         if !osc_live.stopped.load(Ordering::Acquire) {
                             bus.emit(&out_sid, HarnessEvent::AtPrompt);
@@ -949,6 +1088,7 @@ impl SessionManager {
                 }
             }
             feeder.feed(bytes);
+            osc_live.record_output(bytes);
         };
         let bus = self.bus.clone();
         let exit_sid = sid.to_string();
@@ -978,7 +1118,8 @@ impl SessionManager {
         rex: Option<RexLink>,
     ) -> (Arc<LiveTerminal>, TermFeeder) {
         let id = self.next_term_id.fetch_add(1, Ordering::Relaxed);
-        let (backend, feeder) = TerminalBackend::new(id, self.bus.ctx.clone(), io, answer_queries);
+        let (backend, feeder) =
+            TerminalBackend::new(id, self.bus.on_repaint.clone(), io, answer_queries);
         (
             Arc::new(LiveTerminal {
                 backend: Mutex::new(backend),
@@ -990,6 +1131,7 @@ impl SessionManager {
                 agent_seen: AtomicBool::new(false),
                 agent_probe_in_flight: AtomicBool::new(false),
                 agent_probe_last: Mutex::new(None),
+                stream: Mutex::new(OutputStream::new()),
             }),
             feeder,
         )
@@ -1183,7 +1325,7 @@ mod tests {
         let sent: Sent = Arc::new(Mutex::new(Vec::new()));
         let sink = sent.clone();
         let notifier = Notifier::new(Box::new(move |n| sink.lock().unwrap().push(n)));
-        let (mgr, rx) = SessionManager::with_notifier(store, egui::Context::default(), notifier);
+        let (mgr, rx) = SessionManager::headless(store, notifier);
         (mgr, rx, sent)
     }
 
@@ -1683,5 +1825,61 @@ mod tests {
         assert_eq!(*first.resizes.lock().unwrap(), vec![(80, 24)]);
         assert_eq!(*second.writes.lock().unwrap(), vec![b"b".to_vec()]);
         assert_eq!(*second.resizes.lock().unwrap(), vec![(120, 40)]);
+    }
+
+    #[test]
+    fn output_stream_replays_live_chunks_and_resets() {
+        let mut stream = OutputStream::new();
+        stream.record_output(b"hello ");
+        stream.record_output(b"world");
+
+        let (snap, mut rx) = stream.subscribe();
+        assert_eq!(snap.seq, 2);
+        assert!(!snap.truncated);
+        assert_eq!(snap.replay, b"hello world");
+
+        stream.record_output(b"!");
+        let chunk = rx.try_recv().expect("live chunk");
+        assert_eq!(
+            chunk,
+            TerminalStreamChunk {
+                seq: 3,
+                reset: false,
+                bytes: b"!".to_vec(),
+            }
+        );
+
+        stream.record_reset(b"fresh screen");
+        let reset_chunk = rx.try_recv().expect("reset chunk");
+        assert_eq!(
+            reset_chunk,
+            TerminalStreamChunk {
+                seq: 4,
+                reset: true,
+                bytes: b"fresh screen".to_vec(),
+            }
+        );
+
+        let (snap2, _rx2) = stream.subscribe();
+        assert_eq!(snap2.seq, 4);
+        assert!(!snap2.truncated);
+        assert_eq!(snap2.replay, b"fresh screen");
+    }
+
+    #[test]
+    fn output_stream_caps_replay_buffer_and_marks_truncated() {
+        let mut stream = OutputStream::new();
+        let half = vec![b'a'; STREAM_REPLAY_LIMIT / 2 + 10];
+        stream.record_output(&half);
+        stream.record_output(&half);
+
+        let (snap, _) = stream.subscribe();
+        assert_eq!(snap.replay.len(), STREAM_REPLAY_LIMIT);
+        assert!(snap.truncated);
+
+        stream.record_reset(b"clean");
+        let (snap_after_reset, _) = stream.subscribe();
+        assert!(!snap_after_reset.truncated);
+        assert_eq!(snap_after_reset.replay, b"clean");
     }
 }

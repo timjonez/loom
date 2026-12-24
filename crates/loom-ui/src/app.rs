@@ -599,7 +599,16 @@ impl LoomApp {
         );
         // Keys belong to the session; egui's Ctrl+Plus/Minus/0 zoom would take them.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let (manager, event_rx) = SessionManager::new(store.clone(), ctx.clone());
+        let repaint_ctx = ctx.clone();
+        let on_repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            repaint_ctx.request_repaint();
+        });
+        let focus_ctx = ctx.clone();
+        let on_focus: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            focus_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        });
+        let (manager, event_rx) = SessionManager::new(store.clone(), on_repaint, on_focus);
         let notification_clicks = manager.take_notification_clicks();
         let manager = Arc::new(manager);
         let (ui_tx, ui_rx) = mpsc::channel(64);

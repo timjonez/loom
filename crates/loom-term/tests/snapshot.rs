@@ -10,7 +10,7 @@ impl TermIo for NullIo {
 }
 
 fn backend() -> (TerminalBackend, loom_term::TermFeeder) {
-    TerminalBackend::new(1, egui::Context::default(), Arc::new(NullIo), false)
+    TerminalBackend::new(1, loom_term::noop_repaint(), Arc::new(NullIo), false)
 }
 
 #[test]

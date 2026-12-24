@@ -1,3 +1,4 @@
+#[cfg(feature = "ui")]
 use egui::Vec2;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -12,6 +13,7 @@ impl Size {
     }
 }
 
+#[cfg(feature = "ui")]
 impl From<Vec2> for Size {
     fn from(value: Vec2) -> Self {
         Self {

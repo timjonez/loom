@@ -27,8 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let mut host = local_host();
     host.rex_enabled = false;
     store.upsert_host(&host)?;
-    let (mgr, _events) =
-        SessionManager::with_notifier(store.clone(), egui::Context::default(), Notifier::new(Box::new(|_| {})));
+    let (mgr, _events) = SessionManager::headless(store.clone(), Notifier::new(Box::new(|_| {})));
     let dir = tempfile::tempdir()?;
     let api = ControlApi::new(dir.path().join("control.sock"), Arc::new(mgr), Arc::new(|| {}));
 

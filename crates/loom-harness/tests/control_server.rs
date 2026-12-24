@@ -25,7 +25,10 @@ fn temp_socket_path(label: &str) -> PathBuf {
 fn setup_manager() -> Arc<SessionManager> {
     let store = SqliteStore::open_in_memory().unwrap();
     store.upsert_host(&local_host()).unwrap();
-    let (mgr, _rx) = SessionManager::new(store, egui::Context::default());
+    let (mgr, _rx) = SessionManager::headless(
+        store,
+        loom_harness::notify::Notifier::new(Box::new(|_| {})),
+    );
     Arc::new(mgr)
 }
 

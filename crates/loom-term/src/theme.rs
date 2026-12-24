@@ -1,4 +1,5 @@
 use alacritty_terminal::vte::ansi::{self, NamedColor};
+#[cfg(feature = "ui")]
 use egui::Color32;
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -95,7 +96,7 @@ impl Default for ColorPalette {
 #[derive(Debug, Clone)]
 pub struct TerminalTheme {
     palette: Box<ColorPalette>,
-    ansi256_colors: HashMap<u8, Color32>,
+    ansi256_colors: HashMap<u8, ansi::Rgb>,
 }
 
 impl Default for TerminalTheme {
@@ -115,7 +116,7 @@ impl TerminalTheme {
         }
     }
 
-    fn get_ansi256_colors() -> HashMap<u8, Color32> {
+    fn get_ansi256_colors() -> HashMap<u8, ansi::Rgb> {
         let mut ansi256_colors = HashMap::new();
 
         for r in 0..6 {
@@ -123,11 +124,11 @@ impl TerminalTheme {
                 for b in 0..6 {
                     // Reserve the first 16 colors for config.
                     let index = 16 + r * 36 + g * 6 + b;
-                    let color = Color32::from_rgb(
-                        if r == 0 { 0 } else { r * 40 + 55 },
-                        if g == 0 { 0 } else { g * 40 + 55 },
-                        if b == 0 { 0 } else { b * 40 + 55 },
-                    );
+                    let color = ansi::Rgb {
+                        r: if r == 0 { 0 } else { r * 40 + 55 },
+                        g: if g == 0 { 0 } else { g * 40 + 55 },
+                        b: if b == 0 { 0 } else { b * 40 + 55 },
+                    };
                     ansi256_colors.insert(index, color);
                 }
             }
@@ -136,8 +137,14 @@ impl TerminalTheme {
         let index: u8 = 232;
         for i in 0..24 {
             let value = i * 10 + 8;
-            ansi256_colors
-                .insert(index + i, Color32::from_rgb(value, value, value));
+            ansi256_colors.insert(
+                index + i,
+                ansi::Rgb {
+                    r: value,
+                    g: value,
+                    b: value,
+                },
+            );
         }
 
         ansi256_colors
@@ -145,17 +152,22 @@ impl TerminalTheme {
 
     /// The color for alacritty color index `index`; see [`query_color`].
     pub fn query_rgb(&self, index: usize) -> ansi::Rgb {
-        let color = match index {
-            0..=255 => self.get_color(ansi::Color::Indexed(index as u8)),
-            257 => self.get_color(ansi::Color::Named(NamedColor::Background)),
-            _ => self.get_color(ansi::Color::Named(NamedColor::Foreground)),
-        };
-        ansi::Rgb { r: color.r(), g: color.g(), b: color.b() }
+        match index {
+            0..=255 => self.get_rgb(ansi::Color::Indexed(index as u8)),
+            257 => self.get_rgb(ansi::Color::Named(NamedColor::Background)),
+            _ => self.get_rgb(ansi::Color::Named(NamedColor::Foreground)),
+        }
     }
 
+    #[cfg(feature = "ui")]
     pub fn get_color(&self, c: ansi::Color) -> Color32 {
+        let rgb = self.get_rgb(c);
+        Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+    }
+
+    pub fn get_rgb(&self, c: ansi::Color) -> ansi::Rgb {
         match c {
-            ansi::Color::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
+            ansi::Color::Spec(rgb) => rgb,
             ansi::Color::Indexed(index) => {
                 if index <= 15 {
                     let color = match index {
@@ -180,14 +192,14 @@ impl TerminalTheme {
                         _ => &self.palette.background,
                     };
 
-                    return hex_to_color(color)
+                    return hex_to_rgb(color)
                         .unwrap_or_else(|_| panic!("invalid color {}", color));
                 }
 
                 // Other colors
                 match self.ansi256_colors.get(&index) {
                     Some(color) => *color,
-                    None => Color32::from_rgb(0, 0, 0),
+                    None => ansi::Rgb { r: 0, g: 0, b: 0 },
                 }
             },
             ansi::Color::Named(c) => {
@@ -231,7 +243,7 @@ impl TerminalTheme {
                     _ => &self.palette.background,
                 };
 
-                hex_to_color(color)
+                hex_to_rgb(color)
                     .unwrap_or_else(|_| panic!("invalid color {}", color))
             },
         }
@@ -257,7 +269,7 @@ mod tests {
     }
 }
 
-fn hex_to_color(hex: &str) -> anyhow::Result<Color32> {
+fn hex_to_rgb(hex: &str) -> anyhow::Result<ansi::Rgb> {
     if hex.len() != 7 {
         return Err(anyhow::format_err!("input string is in non valid format"));
     }
@@ -266,5 +278,5 @@ fn hex_to_color(hex: &str) -> anyhow::Result<Color32> {
     let g = u8::from_str_radix(&hex[3..5], 16)?;
     let b = u8::from_str_radix(&hex[5..7], 16)?;
 
-    Ok(Color32::from_rgb(r, g, b))
+    Ok(ansi::Rgb { r, g, b })
 }
