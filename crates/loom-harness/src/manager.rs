@@ -1,14 +1,12 @@
-use crate::command::{ShellSpec, local_shell, shell_line, shell_spec_with};
+use crate::command::{ShellSpec, local_shell, shell_spec_with};
 use crate::notify::{Notifier, NotifyKind, NotifyTarget};
 use crate::osc::{Osc7501Event, Osc7501StreamParser, osc7501_query_response};
 use crate::program::{ProgramState, is_shell};
 use crate::questions::QuestionBroker;
 use crate::rex::{self, RexEvent, RexTarget, link::LinkError};
-use crate::ssh_control::SshControlForwards;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use loom_core::agent::{AgentSession, probe_agent_session};
-use loom_core::hosts::{ssh_master_opts, ssh_target};
 use loom_core::models::{
     Host, HostKind, Question, QuestionAnswer, QuestionStatus, Session, SessionStatus,
 };
@@ -234,7 +232,6 @@ struct EventBus {
     on_repaint: RepaintCallback,
     live: Arc<Mutex<HashMap<String, Arc<LiveTerminal>>>>,
     control_sock: Mutex<Option<PathBuf>>,
-    ssh_forwards: SshControlForwards,
     event_tx: mpsc::UnboundedSender<(String, HarnessEvent)>,
     broadcast_tx: broadcast::Sender<(String, HarnessEvent)>,
     notifier: Notifier,
@@ -245,40 +242,24 @@ impl EventBus {
     fn request_repaint(&self) {
         (self.on_repaint)();
     }
+
     fn control_socket(&self) -> Option<PathBuf> {
         self.control_sock.lock().expect("control_sock lock").clone()
     }
 
     async fn resolve_session_control_sock(&self, host: &Host) -> Option<PathBuf> {
-        let local_sock = self.control_socket()?;
         match host.kind {
-            HostKind::Local => Some(local_sock),
-            HostKind::Ssh => match self.ssh_forwards.ensure(host, &local_sock).await {
-                Ok(remote) => Some(remote),
-                Err(e) => {
-                    tracing::warn!(
-                        "couldn't forward Loom control socket to {}: {e:#}",
-                        host.name
-                    );
-                    None
-                }
-            },
+            HostKind::Local => self.control_socket(),
+            HostKind::Ssh => None,
         }
     }
 
-    /// Rebuilds the Rex tunnel and socket forward for `host`, and re-establishes
-    /// the reverse Loom control socket forward on the fresh SSH master.
     async fn rebuild_rex_link(
         &self,
         host: &Host,
         failed_gen: Option<u64>,
     ) -> Result<PathBuf, LinkError> {
-        let sock = rex::link::rebuild_server_socket(host, failed_gen).await?;
-        if host.kind == HostKind::Ssh {
-            self.ssh_forwards.invalidate(&host.id).await;
-            let _ = self.resolve_session_control_sock(host).await;
-        }
-        Ok(sock)
+        rex::link::rebuild_server_socket(host, failed_gen).await
     }
 
     /// Runs a Rex operation against `host`, rebuilding the SSH tunnel and
@@ -476,7 +457,6 @@ impl SessionManager {
             on_repaint,
             live,
             control_sock: Mutex::new(None),
-            ssh_forwards: SshControlForwards::new(),
             event_tx,
             broadcast_tx,
             notifier,
@@ -803,9 +783,6 @@ impl SessionManager {
             if !exists {
                 return Ok(false);
             }
-            if host.kind == HostKind::Ssh {
-                let _ = self.resolve_session_control_sock(host).await;
-            }
             self.attach_rex_with_recovery(&sid, host, sock, target).await?;
             Ok::<_, anyhow::Error>(true)
         }
@@ -1026,16 +1003,7 @@ impl SessionManager {
                 }
             }
             HostKind::Ssh => {
-                let target = ssh_target(host).context("missing ssh target")?;
-                let mut args = vec!["-t".to_string()];
-                args.extend(ssh_master_opts());
-                args.extend([target, shell_line(spec)]);
-                PtyCommand {
-                    program: "ssh".into(),
-                    args,
-                    cwd: None,
-                    env: Vec::new(),
-                }
+                bail!("SSH hosts are retired; run loomd on the remote machine instead");
             }
         };
 

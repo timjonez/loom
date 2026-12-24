@@ -1,4 +1,3 @@
-use crate::hosts::ssh_exec_args;
 use crate::models::{Host, HostKind, Workstream};
 use anyhow::{Context, Result, bail};
 use std::process::{Command, Output};
@@ -88,22 +87,15 @@ pub fn worktree_path(repo_cwd: &str, workstream: &Workstream, session_id: &str) 
     )
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Runs `argv` locally, or on the SSH host as a quoted remote command.
+/// Runs `argv` on the local host.
 fn run_on_host(host: &Host, argv: &[&str]) -> Result<Output> {
-    if host.kind == HostKind::Ssh {
-        let remote = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-        let args = ssh_exec_args(host, &remote).context("missing ssh target")?;
-        Command::new("ssh").args(args).output().context("run ssh")
-    } else {
-        Command::new(argv[0])
-            .args(&argv[1..])
-            .output()
-            .with_context(|| format!("run {}", argv[0]))
+    if host.kind != HostKind::Local {
+        bail!("SSH hosts are retired; connect to a remote loomd server instead");
     }
+    Command::new(argv[0])
+        .args(&argv[1..])
+        .output()
+        .with_context(|| format!("run {}", argv[0]))
 }
 
 fn run_ok(host: &Host, argv: &[&str]) -> Result<String> {

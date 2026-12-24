@@ -5,7 +5,6 @@
 //! (`~/.gemini/antigravity-cli/conversation_summaries.db`), matching the
 //! read-only discovery pattern used by Herdr desktop.
 
-use crate::hosts::ssh_exec_args;
 use crate::models::{Host, HostKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -363,9 +362,6 @@ out.sort(key=lambda s: -s["time"])
 print(json.dumps(out[:600]))
 "#;
 
-pub(crate) const REMOTE_PYTHON_CMD: &str =
-    "sh -c 'command -v python3 >/dev/null 2>&1 || exit 127; exec python3 -'";
-
 /// Parses the JSON output produced by `DISCOVERY_SCRIPT`, skipping entries
 /// with unknown agents or empty ids/titles and sorting newest first.
 pub fn parse_history_json(stdout: &str) -> Result<Vec<HistorySession>> {
@@ -386,18 +382,13 @@ pub fn parse_history_json(stdout: &str) -> Result<Vec<HistorySession>> {
     Ok(sessions)
 }
 
-/// Discovers past agent sessions on `host` (locally or over SSH).
+/// Discovers past agent sessions on the local host.
 pub fn list_history(host: &Host) -> Result<Vec<HistorySession>> {
-    let cmd = if host.kind == HostKind::Ssh {
-        let args = ssh_exec_args(host, REMOTE_PYTHON_CMD).context("missing ssh target")?;
-        let mut c = Command::new("ssh");
-        c.args(args);
-        c
-    } else {
-        let mut c = Command::new("python3");
-        c.arg("-");
-        c
-    };
+    if host.kind != HostKind::Local {
+        bail!("SSH hosts are retired; connect to a remote loomd server instead");
+    }
+    let mut cmd = Command::new("python3");
+    cmd.arg("-");
     run_discovery_command(cmd, &host.name)
 }
 
@@ -597,16 +588,6 @@ mod tests {
         assert_eq!(agy.title, "Arch Linux CI Packaging");
         assert_eq!(agy.dir, "/home/tim/Projects/my app");
         assert!(agy.time_ms > 1_700_000_000_000);
-
-        // Also verify REMOTE_PYTHON_CMD runs cleanly under installed login shells.
-        for shell in ["sh", "bash", "zsh", "fish"] {
-            let mut sh_cmd = Command::new(shell);
-            sh_cmd.arg("-c").arg(REMOTE_PYTHON_CMD).env("HOME", &root);
-            let Ok(res) = run_discovery_command(sh_cmd, shell) else {
-                continue;
-            };
-            assert_eq!(res.len(), 3, "shell={shell}");
-        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
