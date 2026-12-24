@@ -24,7 +24,7 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/debug/$pkgbase"
-  cargo build --frozen --release -p loom-cli -p loom-ui
+  cargo build --frozen --release -p loom-cli -p loom-server -p loom-ui
 }
 
 check() {
@@ -35,19 +35,23 @@ check() {
 }
 
 package_loom() {
-  pkgdesc='CLI for inspecting and orchestrating Loom workstreams and sessions'
+  pkgdesc='Headless Loom server daemon (loomd) and CLI (loom) for orchestrating agent sessions'
   depends=('gcc-libs' 'glibc')
   optdepends=(
-    'loom-desktop: native Linux GUI for Loom'
+    'loom-desktop: native Linux GUI client for Loom'
+    'git: isolated git worktree support for sessions'
+    'libnotify: desktop notifications when sessions need input'
   )
 
   cd "$pkgbase-$pkgver"
   install -Dm755 target/release/loom "$pkgdir/usr/bin/loom"
+  install -Dm755 target/release/loomd "$pkgdir/usr/bin/loomd"
+  install -Dm644 packaging/systemd/loomd.service "$pkgdir/usr/lib/systemd/user/loomd.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
 
 package_loom-desktop() {
-  pkgdesc='Native Linux GUI for organizing AI agent sessions around Linear and Huly tickets'
+  pkgdesc='Native Linux GUI client for organizing AI agent sessions across one or more loomd servers'
   depends=(
     'gcc-libs'
     'glibc'
@@ -56,9 +60,7 @@ package_loom-desktop() {
     'libxkbcommon'
   )
   optdepends=(
-    'loom: CLI for orchestrating workstreams and sessions from terminals'
-    'git: isolated git worktree support for sessions'
-    'openssh: remote SSH host support'
+    'loom: local loomd server daemon and CLI'
     'libnotify: desktop notifications when sessions need input'
     'wl-clipboard: Wayland clipboard image pasting'
     'xclip: X11 clipboard image pasting'
