@@ -18,8 +18,9 @@ use loom_client::{
     pair_remote, parse_pairing_uri,
 };
 use loom_core::control::{
-    QuestionAnswerParams, QuestionIdParams, SessionIdParams, SessionLaunchParams,
-    SessionUpdateParams, resolve_socket_path,
+    DirListParams, QuestionAnswerParams, QuestionIdParams, SessionCreateParams, SessionIdParams,
+    SessionLaunchParams, SessionUpdateParams, SessionView, WorkstreamCreateParams,
+    WorkstreamTicketParams, WorkstreamView, resolve_socket_path,
 };
 use loom_core::dirs::{DirEntry, DirListing, join_dir, list_dirs, listing_key, match_entries, split_query};
 use loom_core::history::{
@@ -150,12 +151,36 @@ pub struct RemoteSnapshot {
     pub session_program: HashMap<String, String>,
 }
 
+/// A workstream or session created on a remote `loomd`, with the state that includes it.
+pub struct RemoteCreated {
+    pub workstream_id: String,
+    pub session_id: Option<String>,
+    pub snapshot: Box<RemoteSnapshot>,
+    /// Something that went wrong after the item itself was created.
+    pub warning: Option<String>,
+}
+
+/// Prefix of the host ids that stand for paired `loomd` servers. These hosts
+/// live on that server, not in the local database.
+const SERVER_HOST_PREFIX: &str = "server:";
+
+fn server_host_id(server_key: &str) -> String {
+    format!("{SERVER_HOST_PREFIX}{server_key}")
+}
+
+/// The server a host id stands for, or `None` for hosts in the local database.
+pub fn host_server_key(host_id: &str) -> Option<&str> {
+    host_id.strip_prefix(SERVER_HOST_PREFIX)
+}
+
 /// Messages from background tasks back to the UI thread.
 pub enum UiEvent {
     Banner(String),
     Reload,
     RemoteSynced(Box<RemoteSnapshot>),
     ServerPaired(Result<RemoteServerEntry, String>),
+    RemoteWorkstreamCreated(Result<RemoteCreated, String>),
+    RemoteSessionCreated(Result<RemoteCreated, String>),
     ArchiveInspected {
         workstream_id: String,
         reports: Vec<WorktreeReport>,
@@ -364,6 +389,8 @@ pub struct NewWorkstreamForm {
     pub host_id: String,
     pub cwd: String,
     pub details: String,
+    /// Waiting for a remote server to create it.
+    pub creating: bool,
 }
 
 #[derive(Default)]
@@ -394,6 +421,8 @@ pub struct AddSessionForm {
     /// The (host, cwd) last probed for a `.git` dir, so the worktree default
     /// is only recomputed when the location changes.
     pub worktree_probe: Option<(String, String)>,
+    /// Waiting for a remote server to create it.
+    pub creating: bool,
 }
 
 impl Default for AddSessionForm {
@@ -406,6 +435,7 @@ impl Default for AddSessionForm {
             cwd: String::new(),
             use_worktree: false,
             worktree_probe: None,
+            creating: false,
         }
     }
 }
@@ -1298,6 +1328,19 @@ impl LoomApp {
         b.pending.insert(key.clone());
         let generation = b.generation;
         let tx = self.ui_tx.clone();
+        if let Some(server_key) = host_server_key(&host.id).map(str::to_string) {
+            let pool = self.pool.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                let result = pool
+                    .call(&server_key, "dir.list", &DirListParams { path: key.clone() })
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiEvent::DirListed { generation, key, result }).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         self.runtime.spawn(async move {
             let path = key.clone();
             let result = tokio::task::spawn_blocking(move || list_dirs(&host, &path))
@@ -1351,18 +1394,10 @@ impl LoomApp {
                 UiEvent::Banner(msg) => self.status_banner = Some(msg),
                 UiEvent::Reload => {}
                 UiEvent::RemoteSynced(snap) => {
-                    self.server_statuses = snap.statuses;
-                    self.remote_hosts = snap.hosts;
-                    self.remote_workstreams = snap.workstreams;
-                    self.remote_sessions = snap.sessions;
-                    self.remote_links = snap.links;
-                    self.remote_questions = snap.questions;
-                    self.remote_tickets = snap.tickets;
-                    self.workstream_server = snap.workstream_server;
-                    self.session_server = snap.session_server;
-                    self.question_server = snap.question_server;
-                    self.remote_session_program = snap.session_program;
+                    self.apply_remote_snapshot(*snap);
                 }
+                UiEvent::RemoteWorkstreamCreated(res) => self.finish_remote_workstream(res),
+                UiEvent::RemoteSessionCreated(res) => self.finish_remote_session(res),
                 UiEvent::ServerPaired(res) => {
                     self.add_server_busy = false;
                     match res {
@@ -1443,6 +1478,20 @@ impl LoomApp {
             self.reload();
             self.open_notified_session(sid);
         }
+    }
+
+    fn apply_remote_snapshot(&mut self, snap: RemoteSnapshot) {
+        self.server_statuses = snap.statuses;
+        self.remote_hosts = snap.hosts;
+        self.remote_workstreams = snap.workstreams;
+        self.remote_sessions = snap.sessions;
+        self.remote_links = snap.links;
+        self.remote_questions = snap.questions;
+        self.remote_tickets = snap.tickets;
+        self.workstream_server = snap.workstream_server;
+        self.session_server = snap.session_server;
+        self.question_server = snap.question_server;
+        self.remote_session_program = snap.session_program;
     }
 
     pub fn reload(&mut self) {
@@ -2363,11 +2412,30 @@ impl LoomApp {
             cwd: self.default_cwd_for_host(&host_id).unwrap_or_default(),
             host_id,
             details: String::new(),
+            creating: false,
         };
+    }
+
+    /// Changes the new-workstream host and re-derives the directory. A path from
+    /// this machine means nothing on a remote server, so there it falls back to
+    /// the last directory used on that server, or blank.
+    pub fn set_new_workstream_host(&mut self, host_id: String) {
+        if host_id == self.new_workstream.host_id {
+            return;
+        }
+        if let Some(root) = self.default_cwd_for_host(&host_id) {
+            self.new_workstream.cwd = root;
+        } else if host_server_key(&host_id).is_some() {
+            self.new_workstream.cwd = self.recent_dirs(&host_id).into_iter().next().unwrap_or_default();
+        }
+        self.new_workstream.host_id = host_id;
     }
 
     pub fn create_workstream_from_form(&mut self) {
         let form = &self.new_workstream;
+        if form.creating {
+            return;
+        }
         if let Some(tid) = &form.ticket_id
             && let Some(u) = self.workstream_for_ticket(tid) {
                 let uid = u.id.clone();
@@ -2389,6 +2457,17 @@ impl LoomApp {
                 .unwrap_or_else(|| "Untitled workstream".into()),
             t => t.to_string(),
         };
+        if let Some(server_key) = host_server_key(&form.host_id).map(str::to_string) {
+            let params = WorkstreamCreateParams {
+                title,
+                host_id: None,
+                cwd,
+                details: Some(form.details.trim().to_string()),
+            };
+            let ticket_id = form.ticket_id.clone();
+            self.create_remote_workstream(server_key, params, ticket_id);
+            return;
+        }
         let now = Utc::now().timestamp();
         let workstream = Workstream {
             id: format!("u-{}", uuid::Uuid::new_v4()),
@@ -2410,6 +2489,72 @@ impl LoomApp {
                 self.open_add_session(&workstream.id);
             }
             Err(e) => self.status_banner = Some(format!("Could not create workstream: {e:#}")),
+        }
+    }
+
+    /// Creates a workstream on a paired server, which owns it and its sessions.
+    fn create_remote_workstream(
+        &mut self,
+        server_key: String,
+        params: WorkstreamCreateParams,
+        ticket_id: Option<String>,
+    ) {
+        self.new_workstream.creating = true;
+        let pool = self.pool.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let created: anyhow::Result<WorkstreamView> =
+                pool.call(&server_key, "workstream.create", &params).await;
+            let result = match created {
+                Ok(ws) => {
+                    let mut warning = None;
+                    if let Some(ticket) = ticket_id {
+                        let attached: anyhow::Result<WorkstreamView> = pool
+                            .call(
+                                &server_key,
+                                "workstream.set_ticket",
+                                &WorkstreamTicketParams {
+                                    workstream_id: ws.id.clone(),
+                                    ticket: Some(ticket),
+                                },
+                            )
+                            .await;
+                        warning = attached
+                            .err()
+                            .map(|e| format!("Created the workstream, but could not attach its ticket: {e:#}"));
+                    }
+                    Ok(RemoteCreated {
+                        workstream_id: ws.id,
+                        session_id: None,
+                        snapshot: Box::new(fetch_remote_snapshot(&pool).await),
+                        warning,
+                    })
+                }
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = ui_tx.send(UiEvent::RemoteWorkstreamCreated(result)).await;
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_remote_workstream(&mut self, result: Result<RemoteCreated, String>) {
+        // False when the form was closed while waiting: don't pull the user back in.
+        let waiting = std::mem::take(&mut self.new_workstream.creating) && self.new_workstream.open;
+        match result {
+            Ok(created) => {
+                self.apply_remote_snapshot(*created.snapshot);
+                self.reload();
+                if created.warning.is_some() {
+                    self.status_banner = created.warning;
+                }
+                if waiting {
+                    self.new_workstream.open = false;
+                    self.open_workstream(&created.workstream_id, None);
+                    self.open_add_session(&created.workstream_id);
+                }
+            }
+            Err(e) => self.status_banner = Some(format!("Could not create workstream: {e}")),
         }
     }
 
@@ -2639,7 +2784,21 @@ impl LoomApp {
         self.add_session.worktree_probe = Some(key);
     }
 
+    /// Hosts a workstream's sessions can run on: sessions live on the server
+    /// that owns the workstream.
+    pub fn session_hosts(&self, workstream: &Workstream) -> Vec<Host> {
+        let server = host_server_key(&workstream.default_host_id);
+        self.hosts
+            .iter()
+            .filter(|h| host_server_key(&h.id) == server)
+            .cloned()
+            .collect()
+    }
+
     pub fn create_session_from_form(&mut self) {
+        if self.add_session.creating {
+            return;
+        }
         let Some(workstream) = self.workstream(&self.add_session.workstream_id).cloned() else {
             self.status_banner = Some("Workstream no longer exists.".into());
             return;
@@ -2654,6 +2813,19 @@ impl LoomApp {
             "" => format!("Session {}", self.workstream_sessions(&workstream.id).len() + 1),
             t => t.to_string(),
         };
+        if let Some(server_key) = self.workstream_server.get(&workstream.id).cloned() {
+            let params = SessionCreateParams {
+                workstream_id: workstream.id,
+                title: Some(title),
+                host_id: None,
+                cwd: Some(cwd),
+                use_worktree: form.use_worktree,
+                command: Vec::new(),
+                launch: self.launches_sessions(),
+            };
+            self.create_remote_session(server_key, params);
+            return;
+        }
         let host = self
             .host(&form.host_id)
             .cloned()
@@ -2702,6 +2874,54 @@ impl LoomApp {
         self.reload();
         self.open_workstream(&workstream.id, Some(&sid));
         self.launch_session_obj(sess);
+    }
+
+    fn launches_sessions(&self) -> bool {
+        #[cfg(test)]
+        if self.skip_launch {
+            return false;
+        }
+        true
+    }
+
+    /// Creates and launches a session on the server that owns its workstream.
+    fn create_remote_session(&mut self, server_key: String, params: SessionCreateParams) {
+        self.add_session.creating = true;
+        let pool = self.pool.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let created: anyhow::Result<SessionView> =
+                pool.call(&server_key, "session.create", &params).await;
+            let result = match created {
+                Ok(s) => Ok(RemoteCreated {
+                    workstream_id: s.workstream_id,
+                    session_id: Some(s.id),
+                    snapshot: Box::new(fetch_remote_snapshot(&pool).await),
+                    warning: None,
+                }),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = ui_tx.send(UiEvent::RemoteSessionCreated(result)).await;
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_remote_session(&mut self, result: Result<RemoteCreated, String>) {
+        let waiting = std::mem::take(&mut self.add_session.creating) && self.add_session.open;
+        match result {
+            Ok(created) => {
+                self.apply_remote_snapshot(*created.snapshot);
+                self.reload();
+                if waiting {
+                    self.add_session.open = false;
+                    self.add_session.title.clear();
+                    self.open_workstream(&created.workstream_id, created.session_id.as_deref());
+                    self.focus_terminal = true;
+                }
+            }
+            Err(e) => self.status_banner = Some(format!("Could not create session: {e}")),
+        }
     }
 
     pub fn launch_session(&mut self, sid: &str) {
@@ -3752,7 +3972,7 @@ async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
             loom_client::ConnectionState::Connected(info) if info.rex_available
         );
         snap.hosts.push(Host {
-            id: format!("server:{}", st.key),
+            id: server_host_id(&st.key),
             name: st.display_name.clone(),
             kind: HostKind::Ssh,
             ssh_uri: None,
@@ -3762,7 +3982,7 @@ async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
     }
 
     for ws in pool.list_workstreams(true).await {
-        let host_id = format!("server:{}", ws.server_key);
+        let host_id = server_host_id(&ws.server_key);
         snap.workstream_server
             .insert(ws.item.id.clone(), ws.server_key.clone());
         snap.workstreams.push(Workstream {
@@ -3780,7 +4000,7 @@ async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
     }
 
     for s in pool.list_sessions(true).await {
-        let host_id = format!("server:{}", s.server_key);
+        let host_id = server_host_id(&s.server_key);
         snap.session_server
             .insert(s.item.id.clone(), s.server_key.clone());
         if let Some(prog) = s.item.program {
@@ -4121,6 +4341,126 @@ mod tests {
         assert_eq!(app.workstream(&uid).unwrap().status, WorkstreamStatus::Archived);
         assert!(app.blocked_by(&one_off).is_empty(), "archived blockers don't count");
         render_all(&mut app);
+    }
+
+    /// Runs the event loop until `done`, or fails after 10 seconds.
+    fn poll_until(app: &mut LoomApp, what: &str, done: impl Fn(&LoomApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "timed out: {what}; banner: {:?}", app.status_banner);
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_events();
+        }
+    }
+
+    /// An app paired with a real `loomd` as `server:box`.
+    fn app_with_server(dir: &Path) -> (LoomApp, loom_server::LoomServer) {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        let cfg = loom_server::ServerConfig {
+            db_path: dir.join("loom.db"),
+            config_dir: dir.join("config"),
+            socket_path: dir.join("control.sock"),
+            enable_notifications: false,
+            reattach_sessions: false,
+            background_tracker_sync: false,
+        };
+        let store = SqliteStore::open_in_memory().unwrap();
+        let pool = app.pool.clone();
+        let (server, snap) = app.runtime.block_on(async {
+            let server = loom_server::LoomServer::start_with_store(store, cfg).await.unwrap();
+            let remote = server.remote();
+            remote
+                .update_settings(RemoteSettings {
+                    enabled: true,
+                    bind_address: Some("127.0.0.1".into()),
+                    port: 0,
+                })
+                .unwrap();
+            let status = remote.status();
+            let (address, fingerprint) = (status.address.unwrap(), status.fingerprint.unwrap());
+            let code = remote.begin_pairing().unwrap().code;
+            let welcome = pair_remote(&address, &code, "test", &fingerprint).await.unwrap();
+            let endpoint = ServerEndpoint::Wss { address, fingerprint, token: welcome.token.unwrap() };
+            pool.add_server("box", "Box", endpoint).await;
+            pool.wait_connected("box", Duration::from_secs(5)).await.unwrap();
+            (server, fetch_remote_snapshot(&pool).await)
+        });
+        app.apply_remote_snapshot(snap);
+        app.reload();
+        (app, server)
+    }
+
+    #[test]
+    fn creating_on_a_paired_server_goes_to_that_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        app.open_new_workstream(None);
+        app.set_new_workstream_host("server:box".into());
+        assert_eq!(app.new_workstream.cwd, "", "a local path isn't offered for the server");
+        app.new_workstream.title = "Remote work".into();
+
+        // Browsing lists the server's directories.
+        app.open_dir_browser(DirPickTarget::NewWorkstream, "server:box".into(), &cwd);
+        poll_until(&mut app, "dir.list", |a| a.dir_browser.current().is_some());
+        assert!(app.dir_browser.current().unwrap().is_ok());
+        app.dir_browser_select(cwd.clone());
+        assert_eq!(app.new_workstream.cwd, cwd);
+
+        app.create_workstream_from_form();
+        app.create_workstream_from_form(); // a second click must not create another
+        poll_until(&mut app, "workstream.create", |a| !a.new_workstream.creating);
+        assert_eq!(app.status_banner, None);
+        assert!(!app.new_workstream.open);
+        let on_server = server.store().list_workstreams(true).unwrap();
+        assert_eq!(on_server.len(), 1);
+        assert_eq!(on_server[0].title, "Remote work");
+        assert_eq!(on_server[0].default_host_id, "local");
+        assert!(app.store.list_workstreams(true).unwrap().is_empty());
+        let wid = on_server[0].id.clone();
+        assert_eq!(app.open_workstream_id.as_deref(), Some(wid.as_str()));
+
+        // The add-session form follows, limited to that server.
+        assert!(app.add_session.open);
+        let ws = app.workstream(&wid).unwrap().clone();
+        let hosts: Vec<_> = app.session_hosts(&ws).into_iter().map(|h| h.id).collect();
+        assert_eq!(hosts, ["server:box"]);
+        app.create_session_from_form();
+        poll_until(&mut app, "session.create", |a| !a.add_session.creating);
+        assert_eq!(app.status_banner, None);
+        assert!(!app.add_session.open);
+        let sessions = server.store().list_sessions(Some(&wid)).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(app.selected_session_id.as_deref(), Some(sessions[0].id.as_str()));
+        assert!(app.store.list_sessions(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_workstream_survives_a_ticket_the_server_lacks_and_reports_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+
+        app.open_new_workstream(Some("linear:1".into()));
+        app.set_new_workstream_host("server:box".into());
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        poll_until(&mut app, "workstream.create", |a| !a.new_workstream.creating);
+        let on_server = server.store().list_workstreams(true).unwrap();
+        assert_eq!(on_server.len(), 1);
+        assert_eq!(on_server[0].ticket_id, None);
+        assert_eq!(app.open_workstream_id.as_deref(), Some(on_server[0].id.as_str()));
+        assert!(app.status_banner.take().unwrap().contains("could not attach its ticket"));
+
+        // An unreachable server leaves the form open to retry.
+        app.open_new_workstream(None);
+        app.new_workstream.host_id = "server:gone".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        poll_until(&mut app, "failed create", |a| !a.new_workstream.creating);
+        assert!(app.new_workstream.open);
+        assert!(app.status_banner.as_deref().unwrap().contains("Could not create workstream"));
     }
 
     /// A one-off workstream with one unlaunched session, opened.
