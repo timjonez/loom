@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -126,6 +126,14 @@ CREATE TABLE IF NOT EXISTS remote_device (
 );
 "#;
 
+const SERVER_META_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS server_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    server_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"#;
+
 const REMOTE_DEVICE_COLS: &str = "id, name, token_hash, last_seen_at, last_ip, created_at, updated_at";
 
 const QUESTION_COLS: &str = "id, session_id, workstream_id, prompt, context, options, multi_select, allow_custom, status, answer, created_at, answered_at";
@@ -163,6 +171,34 @@ impl SqliteStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Returns this Loom server's stable, persisted UUID.
+    pub fn server_id(&self) -> Result<String> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        if let Some(id) = conn
+            .query_row("SELECT server_id FROM server_meta WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        conn.execute(
+            "INSERT OR IGNORE INTO server_meta (id, server_id, created_at) VALUES (1, ?1, ?2)",
+            params![id, now],
+        )?;
+        let stored: String = conn.query_row(
+            "SELECT server_id FROM server_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(stored)
     }
 
     // ---- hosts ----
@@ -941,6 +977,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(GRAPH_POSITIONS_SQL)?;
         tx.execute_batch(QUESTIONS_SQL)?;
         tx.execute_batch(REMOTE_DEVICE_SQL)?;
+        tx.execute_batch(SERVER_META_SQL)?;
+        ensure_server_meta_row(&tx)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     } else if version == 1 {
@@ -1110,9 +1148,32 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version == 11 {
         let tx = conn.transaction()?;
         tx.execute_batch(REMOTE_DEVICE_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 12;")?;
+        tx.commit()?;
+    }
+
+    // v13: stable server identity (`server_meta`).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 12 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SERVER_META_SQL)?;
+        ensure_server_meta_row(&tx)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+fn ensure_server_meta_row(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT OR IGNORE INTO server_meta (id, server_id, created_at) VALUES (1, ?1, ?2)",
+        params![id, now],
+    )?;
     Ok(())
 }
 
@@ -1826,9 +1887,32 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 11;").unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 12);
+        assert_eq!(v, SCHEMA_VERSION);
         assert!(table_has_column(&conn, "remote_device", "token_hash").unwrap());
         assert!(table_has_column(&conn, "remote_device", "updated_at").unwrap());
+        assert!(table_has_column(&conn, "server_meta", "server_id").unwrap());
+    }
+
+    #[test]
+    fn migrates_v12_to_v13_adds_server_meta() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA user_version = 12;").unwrap();
+        migrate(&mut conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 13);
+        let id: String = conn
+            .query_row("SELECT server_id FROM server_meta WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(!id.is_empty());
+    }
+
+    #[test]
+    fn server_id_is_stable_across_calls() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let first = store.server_id().unwrap();
+        let second = store.server_id().unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
     }
 
     #[test]

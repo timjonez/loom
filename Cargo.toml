@@ -5,6 +5,7 @@ members = [
     "crates/loom-core",
     "crates/loom-harness",
     "crates/loom-remote",
+    "crates/loom-server",
     "crates/loom-term",
     "crates/loom-tracker",
     "crates/loom-tracker-huly",

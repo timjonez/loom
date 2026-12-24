@@ -50,12 +50,14 @@ pub enum BackendCommand {
     MouseReport(MouseButton, Modifiers, Point, bool),
 }
 
+#[cfg(feature = "ui")]
 #[derive(Debug, Clone)]
 pub enum MouseMode {
     Sgr,
     Normal(bool),
 }
 
+#[cfg(feature = "ui")]
 impl From<TermMode> for MouseMode {
     fn from(term_mode: TermMode) -> Self {
         if term_mode.contains(TermMode::SGR_MOUSE) {
@@ -68,6 +70,7 @@ impl From<TermMode> for MouseMode {
     }
 }
 
+#[cfg(feature = "ui")]
 #[derive(Debug, Clone)]
 pub enum MouseButton {
     LeftButton = 0,
@@ -480,6 +483,7 @@ impl TerminalBackend {
         );
     }
 
+    #[cfg(feature = "ui")]
     fn mouse_report(
         &self,
         mode: TermMode,
@@ -506,6 +510,7 @@ impl TerminalBackend {
         }
     }
 
+    #[cfg(feature = "ui")]
     fn sgr_mouse_report(&self, point: Point, button: u8, pressed: bool) {
         let c = if pressed { 'M' } else { 'm' };
 
@@ -520,6 +525,7 @@ impl TerminalBackend {
         self.io.write(msg.as_bytes().to_vec());
     }
 
+    #[cfg(feature = "ui")]
     fn normal_mouse_report(&self, point: Point, button: u8, is_utf8: bool) {
         let Point { line, column } = point;
         let max_point = if is_utf8 { 2015 } else { 223 };

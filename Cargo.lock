@@ -2306,6 +2306,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -2353,6 +2354,25 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "loom-server"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "loom-core",
+ "loom-harness",
+ "loom-remote",
+ "loom-tracker",
+ "loom-tracker-huly",
+ "loom-tracker-linear",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
