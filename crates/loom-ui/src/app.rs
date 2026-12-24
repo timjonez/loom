@@ -1,3 +1,4 @@
+use crate::clipboard::{PasteTarget, remote_error};
 use crate::daemon;
 use crate::keys::{
     Chord, KeySettings, LeaderAction, LeaderOutcome, LeaderState, render_leader_hint,
@@ -46,7 +47,7 @@ use loom_remote::{PairingInfo, RemoteControlMethods, RemoteController, RemoteSet
 use loom_harness::manager::{HarnessEvent, LiveTerminal, SessionManager};
 use loom_harness::notify::{Attention, NotificationSettings};
 use loom_harness::rex::link::server_socket;
-use loom_harness::summary::terminal_excerpt;
+use loom_harness::summary::{SUMMARY_LINES, summary_comment};
 use loom_tracker::sync::DISABLED_PROVIDER;
 use loom_tracker::{PluginConfig, TicketDetails, TrackerSettings, TrackerSyncService};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1513,19 +1514,22 @@ impl LoomApp {
         then: impl FnOnce(&mut LoomApp, serde_json::Value) + Send + 'static,
     ) {
         let pool = self.pool.clone();
+        let work = async move { pool.call(&server_key, method, &params).await };
+        self.remote_task(work, failure, then);
+    }
+
+    /// [`Self::remote_action`] for work that takes more than one call.
+    fn remote_task(
+        &self,
+        work: impl Future<Output = anyhow::Result<serde_json::Value>> + Send + 'static,
+        failure: &'static str,
+        then: impl FnOnce(&mut LoomApp, serde_json::Value) + Send + 'static,
+    ) {
+        let pool = self.pool.clone();
         let ui_tx = self.ui_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.runtime.spawn(async move {
-            let result: anyhow::Result<serde_json::Value> =
-                pool.call(&server_key, method, &params).await;
-            let result = result.map_err(|e| {
-                let e = format!("{e:#}");
-                if e.contains("unknown method") {
-                    format!("{failure}: update Loom on that machine first")
-                } else {
-                    format!("{failure}: {e}")
-                }
-            });
+            let result = work.await.map_err(|e| format!("{failure}: {}", remote_error(&e)));
             let snapshot = fetch_remote_snapshot(&pool).await;
             let done = RemoteDone { result, snapshot, then: Box::new(then) };
             let _ = ui_tx.send(UiEvent::RemoteDone(Box::new(done))).await;
@@ -2191,6 +2195,18 @@ impl LoomApp {
             self.session_history.loading_hosts.insert(host_id.clone());
             let tx = self.ui_tx.clone();
             let ctx = self.egui_ctx.clone();
+            if let Some(server_key) = host_server_key(&host_id).map(str::to_string) {
+                let pool = self.pool.clone();
+                self.runtime.spawn(async move {
+                    let result = pool
+                        .call(&server_key, "history.list", &serde_json::json!({}))
+                        .await
+                        .map_err(|e| remote_error(&e));
+                    let _ = tx.send(UiEvent::HistoryLoaded { generation, host_id, result }).await;
+                    ctx.request_repaint();
+                });
+                continue;
+            }
             self.runtime.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || list_history(&host))
                     .await
@@ -2367,14 +2383,19 @@ impl LoomApp {
                 .unwrap_or_else(|| "~".into())
         };
 
+        let ws_cwd = match effective_cwd.split_once("/.loom-worktrees/") {
+            Some((repo_root, _)) if !repo_root.is_empty() => repo_root.to_string(),
+            _ => effective_cwd.clone(),
+        };
+        if let Some(server_key) = host_server_key(host_id).map(str::to_string) {
+            self.reopen_remote_history(server_key, entry, effective_cwd, ws_cwd);
+            return;
+        }
+
         let now = Utc::now().timestamp();
         let target_ws_id = self
             .find_target_workstream_for_history(&resolved_host.id, &effective_cwd)
             .unwrap_or_else(|| {
-                let ws_cwd = match effective_cwd.split_once("/.loom-worktrees/") {
-                    Some((repo_root, _)) if !repo_root.is_empty() => repo_root.to_string(),
-                    _ => effective_cwd.clone(),
-                };
                 let ws = Workstream {
                     id: format!("u-{}", uuid::Uuid::new_v4()),
                     title: workstream_title_for_dir(&effective_cwd, &entry.title),
@@ -2428,6 +2449,67 @@ impl LoomApp {
         self.reload();
         self.open_workstream(&target_ws_id, Some(&sid));
         self.launch_session_with_command(sess, entry.resume_argv());
+    }
+
+    /// Reopens a session from a server's history on that server, in a matching
+    /// workstream there or a new one.
+    fn reopen_remote_history(
+        &mut self,
+        server_key: String,
+        entry: &HistorySession,
+        cwd: String,
+        ws_cwd: String,
+    ) {
+        let host_id = server_host_id(&server_key);
+        let existing = self
+            .find_target_workstream_for_history(&host_id, &cwd)
+            .filter(|w| self.workstream_server.get(w) == Some(&server_key));
+        let new_workstream = WorkstreamCreateParams {
+            title: workstream_title_for_dir(&cwd, &entry.title),
+            host_id: None,
+            cwd: ws_cwd,
+            details: None,
+        };
+        let command = entry.resume_argv();
+        #[cfg(test)]
+        {
+            self.last_launched_argv = Some(command.clone());
+        }
+        let title = truncate_title(&entry.title, 40);
+        let launch = self.launches_sessions();
+        let pool = self.pool.clone();
+        let waiting = format!("Reopening \"{title}\" on {}…", self.host_label(&host_id));
+        self.status_banner = Some(waiting.clone());
+        let key = (host_id, entry.agent, entry.id.clone());
+        let work = async move {
+            let workstream_id = match existing {
+                Some(id) => id,
+                None => {
+                    let ws: WorkstreamView =
+                        pool.call(&server_key, "workstream.create", &new_workstream).await?;
+                    ws.id
+                }
+            };
+            let params = SessionCreateParams {
+                workstream_id,
+                title: Some(title),
+                host_id: None,
+                cwd: Some(cwd),
+                use_worktree: false,
+                command,
+                launch,
+            };
+            pool.call(&server_key, "session.create", &params).await
+        };
+        self.remote_task(work, "Could not reopen session", move |app, value| {
+            if app.status_banner.as_deref() == Some(waiting.as_str()) {
+                app.status_banner = None;
+            }
+            let Ok(sess) = serde_json::from_value::<SessionView>(value) else { return };
+            app.session_history.reopened_sessions.insert(key, sess.id.clone());
+            app.open_workstream(&sess.workstream_id, Some(&sess.id));
+            app.focus_terminal = true;
+        });
     }
 
     fn find_target_workstream_for_history(&self, host_id: &str, cwd: &str) -> Option<String> {
@@ -3237,6 +3319,19 @@ impl LoomApp {
         });
     }
 
+    /// Where pastes into a session have to go, or `None` if it no longer exists.
+    fn paste_target(&self, sid: &str) -> Option<PasteTarget> {
+        let sess = self.session(sid)?;
+        Some(match self.session_server.get(sid) {
+            Some(key) => PasteTarget::Server {
+                pool: self.pool.clone(),
+                key: key.clone(),
+                name: self.host_label(&sess.host_id),
+            },
+            None => PasteTarget::Local(self.manager.clone()),
+        })
+    }
+
     /// Delivers already-decoded image bytes (e.g. from an HTML data-URI paste)
     /// to the session as a temporary file path.
     pub fn paste_image_bytes(
@@ -3247,16 +3342,14 @@ impl LoomApp {
         ext: &'static str,
         ctx: egui::Context,
     ) {
-        let Some(sess) = self.session(sid).cloned() else {
+        let Some(target) = self.paste_target(sid) else {
             return;
         };
-        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
-        let mgr = self.manager.clone();
         let tx = self.ui_tx.clone();
         let sid = sid.to_string();
         self.runtime.spawn(async move {
             crate::clipboard::deliver_bytes_to_session(
-                mgr, sid, host, mode, bytes, ext, tx, ctx,
+                target, sid, mode, bytes, ext, tx, ctx,
             )
             .await;
         });
@@ -3271,11 +3364,9 @@ impl LoomApp {
         modifiers: egui::Modifiers,
         ctx: egui::Context,
     ) {
-        let Some(sess) = self.session(sid).cloned() else {
+        let Some(target) = self.paste_target(sid) else {
             return;
         };
-        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
-        let mgr = self.manager.clone();
         let tx = self.ui_tx.clone();
         let sid = sid.to_string();
         self.runtime.spawn(async move {
@@ -3285,16 +3376,16 @@ impl LoomApp {
                 .flatten();
             if let Some((bytes, ext)) = img {
                 crate::clipboard::deliver_bytes_to_session(
-                    mgr, sid, host, mode, bytes, ext, tx, ctx,
+                    target, sid, mode, bytes, ext, tx, ctx,
                 )
                 .await;
             } else if cfg!(not(any(target_os = "ios", target_os = "macos"))) && !modifiers.shift {
-                let _ = mgr.write_input(&sid, vec![0x16]);
+                let _ = target.write(&sid, vec![0x16]).await;
             }
         });
     }
 
-    /// Pastes dropped files into a running session, uploading to remote hosts first.
+    /// Pastes dropped files into a running session, copying them over first if it runs on another machine.
     pub fn drop_files_into_session(
         &self,
         sid: &str,
@@ -3302,30 +3393,27 @@ impl LoomApp {
         files: Vec<egui::DroppedFileHandle>,
         ctx: egui::Context,
     ) {
-        let Some(sess) = self.session(sid).cloned() else {
+        let Some(target) = self.paste_target(sid) else {
             return;
         };
-        let host = self.host(&sess.host_id).cloned().unwrap_or_else(local_host);
         for file in files {
-            let mgr = self.manager.clone();
+            let target = target.clone();
             let tx = self.ui_tx.clone();
             let sid = sid.to_string();
-            let host = host.clone();
             let ctx = ctx.clone();
             let path = file.path().to_path_buf();
             if !path.as_os_str().is_empty() {
                 self.runtime.spawn(async move {
                     crate::clipboard::deliver_file_to_session(
-                        mgr, sid, host, mode, path, tx, ctx,
+                        target, sid, mode, path, tx, ctx,
                     )
                     .await;
                 });
             } else if let Ok(bytes) = file.bytes() {
                 self.runtime.spawn(async move {
                     crate::clipboard::deliver_bytes_to_session(
-                        mgr,
+                        target,
                         sid,
-                        host,
                         mode,
                         bytes,
                         "png",
@@ -3626,12 +3714,21 @@ impl LoomApp {
             self.status_banner = Some("This workstream has no ticket to post to.".into());
             return;
         };
-        let body = format!(
-            "**Loom Session ({})**\n\n{}",
-            sess.title,
-            self.session_summary(&sess)
-                .unwrap_or_else(|| format!("Session '{}' finished.", sess.title))
-        );
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            // The server has both the terminal and the tracker the ticket came from.
+            self.remote_action(
+                server_key,
+                "session.post_summary",
+                SessionIdParams { session_id: sess.id },
+                "Failed to post comment",
+                move |app, _| {
+                    app.status_banner = Some(format!("Posted summary to {}.", ticket.external_key));
+                },
+            );
+            return;
+        }
+        let text = self.manager.read_tail(&sess.id, SUMMARY_LINES);
+        let body = summary_comment(&sess.title, text.as_deref());
         self.post_comment(ticket, body);
     }
 
@@ -4035,13 +4132,6 @@ impl LoomApp {
             .unwrap_or_else(|e| format!("Worktree cleanup panicked: {e}"));
             let _ = tx.send(UiEvent::Banner(msg)).await;
         });
-    }
-
-    /// The end of the session's terminal output.
-    fn session_summary(&self, sess: &Session) -> Option<String> {
-        let term = self.manager.terminal(&sess.id)?;
-        let text = term.backend.lock().expect("terminal backend").text_tail(40);
-        terminal_excerpt(&text)
     }
 
     // ---- hosts ----
@@ -4997,6 +5087,152 @@ mod tests {
         assert!(on_server(&second).is_none());
         assert!(app.session(&second).is_none());
         assert_eq!(app.status_banner, None);
+    }
+
+    #[test]
+    fn history_lists_and_reopens_sessions_on_their_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        app.open_session_history();
+        poll_until(&mut app, "history.list", |a| a.session_history.loading_hosts.is_empty());
+        assert_eq!(app.session_history.failed_hosts.get("server:box"), None);
+        assert!(app.session_history.entries_by_host.contains_key("server:box"));
+
+        let entry = |id: &str, dir: &str| HistorySession {
+            agent: HistoryAgent::Claude,
+            id: id.into(),
+            title: format!("Past work {id}"),
+            dir: dir.into(),
+            time_ms: 1,
+        };
+        app.reopen_history_session("server:box", &entry("one", "/srv/app/.loom-worktrees/x"));
+        poll_until(&mut app, "reopen", |a| a.selected_session_id.is_some());
+        assert_eq!(app.status_banner, None);
+        assert_eq!(app.last_launched_argv.as_deref().unwrap(), ["claude", "--resume", "one"]);
+        let first = app.selected_session_id.clone().unwrap();
+        let ws = server.store().list_workstreams(true).unwrap();
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].default_cwd, "/srv/app");
+        assert_eq!(app.open_workstream_id.as_deref(), Some(ws[0].id.as_str()));
+        let sess = server.store().get_session(&first).unwrap().unwrap();
+        assert_eq!((sess.title.as_str(), sess.cwd.as_str()), ("Past work one", "/srv/app/.loom-worktrees/x"));
+        assert!(app.store.list_workstreams(true).unwrap().is_empty());
+
+        // Another one from the same project joins that workstream.
+        app.reopen_history_session("server:box", &entry("two", "/srv/app"));
+        poll_until(&mut app, "reopen", |a| a.selected_session_id.as_deref() != Some(first.as_str()));
+        assert_eq!(server.store().list_workstreams(true).unwrap().len(), 1);
+        assert_eq!(server.store().list_sessions(None).unwrap().len(), 2);
+
+        // Picking it again jumps to it.
+        app.close_workstream();
+        app.reopen_history_session("server:box", &entry("one", "/srv/app/.loom-worktrees/x"));
+        assert_eq!(app.selected_session_id.as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn posting_a_remote_summary_asks_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        server.store().upsert_ticket(&app.tickets[0].clone()).unwrap();
+        let (wid, sid) = remote_workstream(&mut app, "A");
+        app.attach_form.open = true;
+        app.attach_form.workstream_id = wid.clone();
+        app.attach_ticket(&wid, "linear:1");
+        poll_until(&mut app, "attach", |a| !a.attach_form.open);
+        app.post_summary_to_tracker(&sid);
+        poll_until(&mut app, "post", |a| a.status_banner.is_some());
+        // The test server has no tracker, so its own error is what comes back.
+        assert_eq!(
+            app.status_banner.as_deref(),
+            Some("Failed to post comment: no linear tracker is set up")
+        );
+    }
+
+    #[test]
+    fn files_and_images_are_copied_to_the_server_and_pasted_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        server.store().upsert_host(&Host { rex_enabled: false, ..local_host() }).unwrap();
+        let (wid, _) = remote_workstream(&mut app, "A");
+        let pool = app.pool.clone();
+        let cat: SessionView = app
+            .runtime
+            .block_on(pool.call(
+                "box",
+                "session.create",
+                &SessionCreateParams {
+                    workstream_id: wid,
+                    title: Some("cat".into()),
+                    host_id: None,
+                    cwd: Some("/tmp".into()),
+                    use_worktree: false,
+                    command: vec!["/bin/cat".into()],
+                    launch: true,
+                },
+            ))
+            .unwrap();
+        let snap = app.runtime.block_on(fetch_remote_snapshot(&pool));
+        app.apply_remote_snapshot(snap);
+        app.reload();
+
+        // The path the terminal was given for a file with this name part.
+        let pasted = |app: &mut LoomApp, needle: &str| -> PathBuf {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.poll_events();
+                let text = server.manager().read_tail(&cat.id, 100).unwrap_or_default().replace('\n', "");
+                if let Some(at) = text.find(needle)
+                    && let Some(start) = text[..at].rfind("/loom-upload-")
+                {
+                    let root = std::env::temp_dir();
+                    return PathBuf::from(format!("{}{}", root.display(), &text[start..at + needle.len()]));
+                }
+                assert!(Instant::now() < deadline, "not pasted; banner {:?}; {text}", app.status_banner);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Larger than one message, and an exact multiple of the chunk size.
+        let big: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let src = dir.path().join("big.bin");
+        std::fs::write(&src, &big).unwrap();
+        let target = app.paste_target(&cat.id).unwrap();
+        app.runtime.block_on(crate::clipboard::deliver_file_to_session(
+            target.clone(),
+            cat.id.clone(),
+            loom_term::TerminalMode::empty(),
+            src.clone(),
+            app.ui_tx.clone(),
+            app.egui_ctx.clone(),
+        ));
+        let there = pasted(&mut app, "big.bin");
+        assert_ne!(there, src);
+        assert!(std::fs::read(&there).unwrap() == big);
+        std::fs::remove_dir_all(there.parent().unwrap()).unwrap();
+
+        let ctx = app.egui_ctx.clone();
+        app.paste_image_bytes(&cat.id, loom_term::TerminalMode::empty(), b"img".to_vec(), "png", ctx.clone());
+        let there = pasted(&mut app, ".png");
+        assert_eq!(std::fs::read(&there).unwrap(), b"img");
+        std::fs::remove_dir_all(there.parent().unwrap()).unwrap();
+        assert_eq!(app.status_banner, None);
+
+        // Folders are refused with a reason.
+        app.runtime.block_on(crate::clipboard::deliver_file_to_session(
+            target,
+            cat.id.clone(),
+            loom_term::TerminalMode::empty(),
+            dir.path().to_path_buf(),
+            app.ui_tx.clone(),
+            ctx,
+        ));
+        poll_until(&mut app, "refusal", |a| a.status_banner.is_some());
+        assert!(app.status_banner.as_deref().unwrap().contains("not folders"));
+        let _: serde_json::Value = app
+            .runtime
+            .block_on(pool.call("box", "session.stop", &SessionIdParams { session_id: cat.id.clone() }))
+            .unwrap();
     }
 
     /// A one-off workstream with one unlaunched session, opened.

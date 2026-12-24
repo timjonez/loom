@@ -7,3 +7,4 @@ pub mod program;
 pub mod questions;
 pub mod rex;
 pub mod summary;
+pub mod upload;

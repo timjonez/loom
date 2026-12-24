@@ -166,7 +166,7 @@ impl TrackerSyncService {
     pub async fn post_comment(&self, ticket: &Ticket, body: &str) -> Result<()> {
         match self.client_for(ticket) {
             Some(client) => client.post_comment(ticket, body).await,
-            None => Ok(()),
+            None => anyhow::bail!("no {} tracker is set up", ticket.provider),
         }
     }
 }

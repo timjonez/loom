@@ -15,7 +15,7 @@ use loom_core::store::SqliteStore;
 use loom_harness::control::{ControlApi, ControlExtension, ControlServerHandle, serve_control_socket};
 use loom_harness::manager::SessionManager;
 use loom_harness::notify::{NotificationSettings, Notifier};
-use loom_harness::summary::terminal_excerpt;
+use loom_harness::summary::{SUMMARY_LINES, summary_comment};
 use loom_remote::{RemoteControlMethods, RemoteController};
 use loom_tracker::{TrackerRegistry, TrackerSettings, TrackerSyncService};
 use loom_tracker_huly::HulyPlugin;
@@ -371,11 +371,8 @@ impl ControlExtension for ServerControlMethods {
                     let ticket = store
                         .get_ticket(ticket_id)?
                         .with_context(|| format!("ticket not found: {ticket_id}"))?;
-                    let tail = manager
-                        .read_tail(&sess.id, 120)
-                        .unwrap_or_default();
-                    let body = terminal_excerpt(&tail)
-                        .context("session has no terminal output to summarize")?;
+                    let tail = manager.read_tail(&sess.id, SUMMARY_LINES);
+                    let body = summary_comment(&sess.title, tail.as_deref());
                     svc.post_comment(&ticket, &body).await?;
                     Ok(json!({"posted": true}))
                 }.await)
