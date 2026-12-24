@@ -6,6 +6,7 @@ pub mod modals;
 pub mod next;
 pub mod question;
 pub mod remote;
+pub mod servers;
 pub mod settings;
 pub mod sidebar;
 pub mod tracker;
