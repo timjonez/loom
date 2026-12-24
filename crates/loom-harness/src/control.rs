@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use chrono::Utc;
 use loom_core::control::{
-    ControlRequest, ControlResponse, DirListParams, QuestionAnswerParams, QuestionAskParams,
+    ControlRequest, ControlResponse, DirListParams, FileUploadParams, QuestionAnswerParams, QuestionAskParams,
     QuestionAskResult, QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams,
     SessionIdParams, SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams,
     SessionReadResult, SessionRestoreParams, SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry,
@@ -690,6 +690,15 @@ async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Val
             let res = tokio::task::spawn_blocking(move || list_dirs(&local_host(), &p.path))
                 .await
                 .context("dir.list task failed")??;
+            Ok(serde_json::to_value(res)?)
+        }
+        "file.upload" => {
+            let p: FileUploadParams = parse_params(params)?;
+            let res = tokio::task::spawn_blocking(move || {
+                crate::upload::store_chunk(&std::env::temp_dir(), &p)
+            })
+            .await
+            .context("file.upload task failed")??;
             Ok(serde_json::to_value(res)?)
         }
         "history.list" => {

@@ -9,9 +9,27 @@ pub fn terminal_excerpt(text: &str) -> Option<String> {
     Some(format!("```\n{trimmed}\n```"))
 }
 
+/// How many lines from the end of the terminal a summary includes.
+pub const SUMMARY_LINES: usize = 40;
+
+/// The comment posted to a ticket for a session, given its terminal text.
+pub fn summary_comment(title: &str, terminal: Option<&str>) -> String {
+    let body = terminal
+        .and_then(terminal_excerpt)
+        .unwrap_or_else(|| format!("Session '{title}' finished."));
+    format!("**Loom Session ({title})**\n\n{body}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_includes_output_or_says_it_finished() {
+        assert_eq!(summary_comment("T", Some("ok\n")), "**Loom Session (T)**\n\n```\nok\n```");
+        assert_eq!(summary_comment("T", Some("\n")), "**Loom Session (T)**\n\nSession 'T' finished.");
+        assert_eq!(summary_comment("T", None), "**Loom Session (T)**\n\nSession 'T' finished.");
+    }
 
     #[test]
     fn excerpt_skips_blank_screens() {

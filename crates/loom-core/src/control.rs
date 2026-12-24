@@ -198,6 +198,28 @@ pub struct DirListParams {
     pub path: String,
 }
 
+/// One chunk of a file being sent to the server. Leave `upload_id` out of the
+/// first chunk, then repeat the one it returns with the same `name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileUploadParams {
+    #[serde(default)]
+    pub upload_id: Option<String>,
+    pub name: String,
+    /// Bytes sent before this chunk.
+    #[serde(default)]
+    pub offset: u64,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileUploadResult {
+    pub upload_id: String,
+    /// Where the file is on the server.
+    pub path: String,
+    /// Bytes received so far.
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TicketIdParams {
     pub ticket_id: String,
