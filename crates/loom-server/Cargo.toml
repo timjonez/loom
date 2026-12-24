@@ -1,0 +1,26 @@
+[package]
+name = "loom-server"
+version.workspace = true
+edition.workspace = true
+description = "Headless Loom server daemon (`loomd`) managing local sessions, workstreams, trackers, control socket, and Remote Control."
+
+[[bin]]
+name = "loomd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+loom-core = { path = "../loom-core" }
+loom-harness = { path = "../loom-harness" }
+loom-remote = { path = "../loom-remote" }
+loom-tracker = { path = "../loom-tracker" }
+loom-tracker-huly = { path = "../loom-tracker-huly" }
+loom-tracker-linear = { path = "../loom-tracker-linear" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

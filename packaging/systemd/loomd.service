@@ -1,0 +1,12 @@
+[Unit]
+Description=Loom server daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/loomd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

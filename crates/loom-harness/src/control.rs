@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use loom_core::control::{
     ControlRequest, ControlResponse, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
-    QuestionIdParams, QuestionListParams, SessionCreateParams, SessionIdParams,
+    QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams, SessionIdParams,
     SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
     SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry, SessionWaitParams,
     SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams,
@@ -235,6 +235,10 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T> {
 async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Value> {
     match method {
         "ping" => Ok(json!({"ok": true})),
+        "server.info" => {
+            let res = handle_server_info(state)?;
+            Ok(serde_json::to_value(res)?)
+        }
         "whoami" => {
             let p: WhoamiParams = parse_params(params)?;
             let res = handle_whoami(state, p)?;
@@ -407,6 +411,34 @@ fn session_view(state: &ControlApi, s: &Session) -> SessionView {
         created_at: s.created_at,
         updated_at: s.updated_at,
     }
+}
+
+fn local_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".into())
+}
+
+fn handle_server_info(state: &ControlApi) -> Result<ServerInfo> {
+    let store = state.manager.store();
+    let server_id = store.server_id()?;
+    let hostname = local_hostname();
+    let rex_available = store
+        .list_hosts()?
+        .into_iter()
+        .find(|h| h.id == "local")
+        .map(|h| h.rex_enabled)
+        .unwrap_or(false);
+    Ok(ServerInfo {
+        server_id,
+        name: hostname.clone(),
+        hostname,
+        loom_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol: 1,
+        rex_available,
+    })
 }
 
 fn workstream_view(state: &ControlApi, u: &Workstream) -> Result<WorkstreamView> {

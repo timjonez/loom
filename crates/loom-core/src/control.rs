@@ -71,6 +71,16 @@ impl ControlResponse {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub server_id: String,
+    pub name: String,
+    pub hostname: String,
+    pub loom_version: String,
+    pub protocol: u32,
+    pub rex_available: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionView {
     pub id: String,
