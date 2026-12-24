@@ -1,7 +1,5 @@
-//! Directory listing on a host (locally or over SSH), for browsing to a
-//! working directory on machines the native file picker can't see.
+//! Directory listing on the local host.
 
-use crate::hosts::ssh_exec_args;
 use crate::models::{Host, HostKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -110,12 +108,6 @@ fn list_script(path: &str) -> String {
     )
 }
 
-/// The script wrapped for SSH, which hands commands to the remote login shell
-/// (possibly fish or zsh): always run it under POSIX `sh`.
-fn remote_command(script: &str) -> String {
-    format!("sh -c {}", shell_quote(script))
-}
-
 fn parse_listing(stdout: &str) -> Result<DirListing> {
     let mut lines = stdout.lines();
     let path = lines
@@ -136,15 +128,17 @@ fn parse_listing(stdout: &str) -> Result<DirListing> {
     Ok(DirListing { path, dirs: visible })
 }
 
-/// Lists the subdirectories of `path` on `host`. An empty path lists home.
+/// Lists the subdirectories of `path` on the local host. An empty path lists home.
 pub fn list_dirs(host: &Host, path: &str) -> Result<DirListing> {
+    if host.kind != HostKind::Local {
+        bail!("SSH hosts are retired; connect to a remote loomd server instead");
+    }
     let script = list_script(path);
-    let out = if host.kind == HostKind::Ssh {
-        let args = ssh_exec_args(host, &remote_command(&script)).context("missing ssh target")?;
-        Command::new("ssh").args(args).output().context("run ssh")?
-    } else {
-        Command::new("sh").arg("-c").arg(&script).output().context("run sh")?
-    };
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .context("run sh")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if out.status.code() == Some(3) {
@@ -213,23 +207,6 @@ mod tests {
         assert_eq!(m("lo", true), vec!["loom", "loom-worktrees", "bloom", ".lo"]);
         assert_eq!(m(".", false), vec![".lo"]);
         assert_eq!(m("", false).len(), 4);
-    }
-
-    #[test]
-    fn remote_command_runs_under_any_shell() {
-        let dir = std::env::temp_dir().join(format!("loom-dirs-remote-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("it's here")).unwrap();
-        let cmd = remote_command(&list_script(dir.to_str().unwrap()));
-        // What the remote login shell would receive as its command string.
-        for shell in ["sh", "bash", "zsh", "fish"] {
-            let Ok(out) = Command::new(shell).arg("-c").arg(&cmd).output() else {
-                continue; // shell not installed here
-            };
-            assert!(out.status.success(), "{shell}: {}", String::from_utf8_lossy(&out.stderr));
-            let l = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
-            assert_eq!(names(&l.dirs), vec!["it's here"], "{shell}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

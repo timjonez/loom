@@ -9,8 +9,7 @@
 //!   `~/.claude/sessions/<pid>.json`, an Antigravity presence lock it holds
 //!   open, or a `--resume`/`--session` id on its command line.
 
-use crate::history::{HistoryAgent, REMOTE_PYTHON_CMD};
-use crate::hosts::ssh_exec_args;
+use crate::history::HistoryAgent;
 use crate::models::{Host, HostKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -235,18 +234,13 @@ fn probe_script(loom_session_id: &str) -> String {
 }
 
 /// Reports which agent session runs in the Loom session `loom_session_id` on
-/// `host` (locally or over SSH).
+/// the local host.
 pub fn probe_agent_session(host: &Host, loom_session_id: &str) -> Result<AgentProbe> {
-    let cmd = if host.kind == HostKind::Ssh {
-        let args = ssh_exec_args(host, REMOTE_PYTHON_CMD).context("missing ssh target")?;
-        let mut c = Command::new("ssh");
-        c.args(args);
-        c
-    } else {
-        let mut c = Command::new("python3");
-        c.arg("-");
-        c
-    };
+    if host.kind != HostKind::Local {
+        bail!("SSH hosts are retired; connect to a remote loomd server instead");
+    }
+    let mut cmd = Command::new("python3");
+    cmd.arg("-");
     run_probe(cmd, loom_session_id)
 }
 

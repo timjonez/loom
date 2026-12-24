@@ -6,5 +6,4 @@ pub mod osc;
 pub mod program;
 pub mod questions;
 pub mod rex;
-pub mod ssh_control;
 pub mod summary;

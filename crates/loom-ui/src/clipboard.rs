@@ -1,13 +1,10 @@
 use crate::app::UiEvent;
 use eframe::egui;
-use loom_core::hosts::ssh_exec_args;
 use loom_core::models::{Host, HostKind};
 use loom_harness::manager::SessionManager;
 use loom_term::{TerminalMode, format_paste_bytes};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 const IMAGE_MIME_EXTS: &[(&str, &str)] = &[
@@ -143,12 +140,9 @@ pub async fn deliver_bytes_to_session(
                 .map(|_| path.to_string_lossy().into_owned())
                 .map_err(anyhow::Error::from)
         }
-        HostKind::Ssh => {
-            let remote_path = format!("/tmp/{filename}");
-            upload_via_ssh(&host, &remote_path, &bytes)
-                .await
-                .map(|_| remote_path)
-        }
+        HostKind::Ssh => Err(anyhow::anyhow!(
+            "SSH hosts are retired; image paste to remote loomd servers is not yet supported"
+        )),
     };
 
     match result {
@@ -194,47 +188,14 @@ pub async fn deliver_file_to_session(
                 ctx.request_repaint();
             }
         }
-        HostKind::Ssh => match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                    .unwrap_or("bin");
-                deliver_bytes_to_session(manager, session_id, host, mode, bytes, ext, tx, ctx)
-                    .await;
-            }
-            Err(e) => {
-                let _ = tx
-                    .send(UiEvent::Banner(format!(
-                        "Failed to read dropped file {}: {e}",
-                        path.display()
-                    )))
-                    .await;
-                ctx.request_repaint();
-            }
-        },
+        HostKind::Ssh => {
+            let _ = tx
+                .send(UiEvent::Banner(format!(
+                    "File drop to remote host {} is not supported",
+                    host.name
+                )))
+                .await;
+            ctx.request_repaint();
+        }
     }
-}
-
-async fn upload_via_ssh(host: &Host, remote_path: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    let remote_cmd = format!("cat > '{remote_path}'");
-    let args = ssh_exec_args(host, &remote_cmd)
-        .ok_or_else(|| anyhow::anyhow!("missing SSH target for {}", host.name))?;
-    let mut child = tokio::process::Command::new("ssh")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await?;
-        stdin.shutdown().await?;
-    }
-    let output = child.wait_with_output().await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("ssh upload failed: {}", stderr.trim());
-    }
-    Ok(())
 }
