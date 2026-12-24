@@ -1,6 +1,14 @@
 use alacritty_terminal::grid::Dimensions;
-use loom_term::{TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes};
+use loom_term::{
+    RepaintCallback, TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes,
+    noop_repaint,
+};
 use std::sync::{Arc, Mutex};
+
+fn repaint(ctx: &egui::Context) -> RepaintCallback {
+    let ctx = ctx.clone();
+    Arc::new(move || ctx.request_repaint())
+}
 
 /// Runs one headless egui frame and clears the returned texture deltas so
 /// `epaint`'s drop guard doesn't panic in tests.
@@ -33,7 +41,7 @@ impl TermIo for Recorder {
 fn renders_fed_output_and_forwards_typing_and_size() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     feeder.feed(b"\x1b[31mhello\x1b[0m world\r\nsecond line");
     assert!(backend.text_tail(5).contains("hello world\nsecond line"));
 
@@ -63,7 +71,7 @@ fn renders_fed_output_and_forwards_typing_and_size() {
 fn view_refits_after_feeder_resizes_to_a_remote_size() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     wheel_frame(&ctx, &mut backend, false, Vec::new());
     let fitted = *io.sizes.lock().unwrap().last().expect("view sized the terminal");
 
@@ -80,7 +88,7 @@ fn view_refits_after_feeder_resizes_to_a_remote_size() {
 fn shift_enter_is_distinct_from_enter() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, _feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     let enter = |modifiers| egui::Event::Key {
         key: egui::Key::Enter,
         physical_key: None,
@@ -99,7 +107,7 @@ fn shift_enter_is_distinct_from_enter() {
 fn every_key_reaches_the_program() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, _feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     let key = |key, modifiers| egui::Event::Key {
         key,
         physical_key: None,
@@ -167,7 +175,7 @@ fn format_paste_bytes_respects_bracketed_paste() {
 fn detects_swallowed_paste_shortcut_on_v_release() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, _feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, _feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
 
     let mut run_frame = |events: Vec<egui::Event>, modifiers: egui::Modifiers| {
         let mut empty_paste = None;
@@ -285,7 +293,7 @@ fn wheel_up(lines: f32) -> Vec<egui::Event> {
 fn wheel_scrolls_scrollback_without_focus() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     wheel_frame(&ctx, &mut backend, false, Vec::new());
     for i in 0..200 {
         feeder.feed(format!("line {i}\r\n").as_bytes());
@@ -303,7 +311,7 @@ fn wheel_scrolls_scrollback_without_focus() {
 fn wheel_is_reported_to_programs_that_capture_the_mouse() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     wheel_frame(&ctx, &mut backend, true, Vec::new());
     // Alt screen, button-event mouse tracking, SGR encoding: what TUIs like
     // Claude Code and opencode turn on.
@@ -321,7 +329,7 @@ fn wheel_is_reported_to_programs_that_capture_the_mouse() {
 fn wheel_sends_arrows_on_alt_screen_without_mouse_capture() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     wheel_frame(&ctx, &mut backend, true, Vec::new());
     feeder.feed(b"\x1b[?1049h");
     wheel_frame(&ctx, &mut backend, true, Vec::new());
@@ -341,7 +349,7 @@ fn answers_background_color_queries_with_the_active_theme() {
     )));
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (_backend, mut feeder) = TerminalBackend::new(1, ctx, io.clone(), true);
+    let (_backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     feeder.feed(b"\x1b]11;?\x07\x1b]10;?\x1b\\");
     let reply = String::from_utf8(io.writes.lock().unwrap().clone()).unwrap();
     assert_eq!(
@@ -351,7 +359,7 @@ fn answers_background_color_queries_with_the_active_theme() {
 
     // Without query answering (Rex answers upstream), nothing is written.
     let quiet = Arc::new(Recorder::default());
-    let (_backend, mut feeder) = TerminalBackend::new(2, egui::Context::default(), quiet.clone(), false);
+    let (_backend, mut feeder) = TerminalBackend::new(2, noop_repaint(), quiet.clone(), false);
     feeder.feed(b"\x1b]11;?\x07");
     assert!(quiet.writes.lock().unwrap().is_empty());
 }
@@ -408,7 +416,7 @@ fn drag(
 fn terminal_with_text(modes: &[u8]) -> (egui::Context, TerminalBackend, Arc<Recorder>) {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
     feeder.feed(modes);
     feeder.feed(b"hello world");
@@ -804,7 +812,7 @@ fn osc52_copies_to_clipboard_regardless_of_answer_queries() {
         let ctx = egui::Context::default();
         let io = Arc::new(Recorder::default());
         let (mut backend, mut feeder) =
-            TerminalBackend::new(1, ctx.clone(), io.clone(), answer_queries);
+            TerminalBackend::new(1, repaint(&ctx), io.clone(), answer_queries);
         // "copied via osc52" base64-encoded is "Y29waWVkIHZpYSBvc2M1Mg=="
         feeder.feed(b"\x1b]52;c;Y29waWVkIHZpYSBvc2M1Mg==\x07");
         let input = egui::RawInput {
@@ -836,7 +844,7 @@ fn osc52_copies_to_clipboard_regardless_of_answer_queries() {
 fn multiline_selection_preserves_newlines_and_trims_trailing_cells() {
     let ctx = egui::Context::default();
     let io = Arc::new(Recorder::default());
-    let (mut backend, mut feeder) = TerminalBackend::new(1, ctx.clone(), io.clone(), true);
+    let (mut backend, mut feeder) = TerminalBackend::new(1, repaint(&ctx), io.clone(), true);
     mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());
     feeder.feed(b"first line\r\nsecond line");
     mouse_frame(&ctx, &mut backend, egui::Modifiers::NONE, Vec::new());

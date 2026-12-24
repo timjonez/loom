@@ -76,7 +76,10 @@ async fn shell_launch_reattach_stop() {
     let dir = std::env::temp_dir().join(format!("loom-live-shell-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (store, sess) = setup(dir.to_str().unwrap());
-    let (mgr, mut rx) = SessionManager::new(store.clone(), egui::Context::default());
+    let (mgr, mut rx) = SessionManager::headless(
+        store.clone(),
+        loom_harness::notify::Notifier::new(Box::new(|_| {})),
+    );
 
     mgr.launch(&sess, &local_host()).await;
     let s = wait_for(&mgr, &store, &mut rx, &sess.id, |s| {
@@ -88,7 +91,10 @@ async fn shell_launch_reattach_stop() {
     assert!(term.is_persistent() && term.is_attached());
 
     // A second manager, as after Loom restarts, reattaches to the same shell.
-    let (mgr2, mut rx2) = SessionManager::new(store.clone(), egui::Context::default());
+    let (mgr2, mut rx2) = SessionManager::headless(
+        store.clone(),
+        loom_harness::notify::Notifier::new(Box::new(|_| {})),
+    );
     mgr2.reattach(&s, &local_host()).await;
     assert!(mgr2.terminal(&sess.id).is_some());
     drop(mgr2);

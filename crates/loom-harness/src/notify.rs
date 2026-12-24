@@ -144,17 +144,30 @@ impl Notifier {
     }
 
     /// A notifier that shows notifications with `notify-send`. Clicking one
-    /// raises the window and sends its session id on `clicks`.
-    pub fn desktop(ctx: egui::Context, clicks: mpsc::UnboundedSender<String>) -> Self {
+    /// invokes `on_focus` (and focuses the window on Hyprland) and sends its
+    /// session id on `clicks`.
+    pub fn desktop(
+        on_focus: std::sync::Arc<dyn Fn() + Send + Sync>,
+        clicks: mpsc::UnboundedSender<String>,
+    ) -> Self {
         Self::new(Box::new(move |n| {
-            let ctx = ctx.clone();
+            let on_focus = on_focus.clone();
             let clicks = clicks.clone();
             std::thread::spawn(move || {
                 if show_and_wait_for_click(&n) {
-                    raise_window(&ctx);
+                    raise_window(&*on_focus);
                     let _ = clicks.send(n.session_id);
-                    ctx.request_repaint();
                 }
+            });
+        }))
+    }
+
+    /// A headless notifier that shows desktop notifications via `notify-send`
+    /// without a local GUI window to raise.
+    pub fn headless() -> Self {
+        Self::new(Box::new(|n| {
+            std::thread::spawn(move || {
+                let _ = show_without_click(&n);
             });
         }))
     }
@@ -272,10 +285,20 @@ fn show_and_wait_for_click(n: &DesktopNotification) -> bool {
     }
 }
 
+/// Shows `n` without waiting for a click action.
+fn show_without_click(n: &DesktopNotification) -> bool {
+    let base = ["-a", "Loom", "-i", "loom-desktop", "-h", "string:desktop-entry:loom-desktop"];
+    Command::new("notify-send")
+        .args(base)
+        .args([&n.summary, &n.body])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Brings the Loom window to the front.
-fn raise_window(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+fn raise_window(on_focus: &(dyn Fn() + Send + Sync)) {
+    on_focus();
     // Hyprland ignores focus requests from clients by default.
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let _ = Command::new("hyprctl")

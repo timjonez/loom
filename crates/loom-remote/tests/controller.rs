@@ -12,11 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn controller(dir: &std::path::Path) -> (Arc<RemoteController>, SqliteStore, Arc<AtomicUsize>) {
     let store = SqliteStore::open_in_memory().unwrap();
     store.upsert_host(&local_host()).unwrap();
-    let (mgr, _rx) = SessionManager::with_notifier(
-        store.clone(),
-        egui::Context::default(),
-        Notifier::new(Box::new(|_| {})),
-    );
+    let (mgr, _rx) = SessionManager::headless(store.clone(), Notifier::new(Box::new(|_| {})));
     let changes = Arc::new(AtomicUsize::new(0));
     let c = changes.clone();
     let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {

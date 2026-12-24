@@ -87,11 +87,7 @@ struct Fixture {
 fn start() -> Fixture {
     let store = SqliteStore::open_in_memory().unwrap();
     store.upsert_host(&local_host()).unwrap();
-    let (mgr, _rx) = SessionManager::with_notifier(
-        store.clone(),
-        egui::Context::default(),
-        Notifier::new(Box::new(|_| {})),
-    );
+    let (mgr, _rx) = SessionManager::headless(store.clone(), Notifier::new(Box::new(|_| {})));
     let dir = tempfile::tempdir().unwrap();
     let api = ControlApi::new(dir.path().join("control.sock"), Arc::new(mgr), Arc::new(|| {}));
     let identity = TlsIdentity::load_or_create(&dir.path().join("remote")).unwrap();

@@ -13,10 +13,19 @@ use alacritty_terminal::term::{
     TermMode,
 };
 use alacritty_terminal::Grid;
+#[cfg(feature = "ui")]
 use egui::Modifiers;
 use std::cmp::min;
 use std::ops::{Index, RangeInclusive};
 use std::sync::{Arc, Mutex};
+
+/// Callback invoked whenever new terminal output is fed into the emulator.
+pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// A no-op repaint callback for headless terminals and tests.
+pub fn noop_repaint() -> RepaintCallback {
+    Arc::new(|| {})
+}
 
 pub type TerminalMode = TermMode;
 
@@ -29,6 +38,7 @@ pub enum BackendCommand {
     /// Mouse wheel turned by this many lines (positive is up) with the
     /// pointer over this grid point. Goes to the program when it asked for
     /// mouse or alternate-scroll input, and scrolls the scrollback otherwise.
+    #[cfg(feature = "ui")]
     MouseWheel(i32, Modifiers, Point),
     Resize(Size, Size),
     SelectStart(SelectionType, f32, f32),
@@ -36,6 +46,7 @@ pub enum BackendCommand {
     /// Drops any highlighted selection.
     SelectClear,
     ProcessLink(LinkAction, Point),
+    #[cfg(feature = "ui")]
     MouseReport(MouseButton, Modifiers, Point, bool),
 }
 
@@ -162,7 +173,7 @@ struct SizeOverride {
 pub struct TermFeeder {
     term: Arc<FairMutex<Term<EventProxy>>>,
     parser: ansi::Processor,
-    ctx: egui::Context,
+    on_repaint: RepaintCallback,
 }
 
 impl TermFeeder {
@@ -183,7 +194,7 @@ impl TermFeeder {
         let mut term = self.term.lock();
         self.parser.advance(&mut *term, bytes);
         drop(term);
-        self.ctx.request_repaint();
+        (self.on_repaint)();
     }
 }
 
@@ -193,7 +204,7 @@ impl TerminalBackend {
     /// terminal upstream, such as Rex's, already answers them.
     pub fn new(
         id: u64,
-        ctx: egui::Context,
+        on_repaint: RepaintCallback,
         io: Arc<dyn TermIo>,
         answer_queries: bool,
     ) -> (Self, TermFeeder) {
@@ -221,7 +232,7 @@ impl TerminalBackend {
         let feeder = TermFeeder {
             term: term.clone(),
             parser: ansi::Processor::new(),
-            ctx,
+            on_repaint,
         };
         (
             Self {
@@ -324,6 +335,7 @@ impl TerminalBackend {
             BackendCommand::Scroll(delta) => {
                 self.scroll(&mut term, delta);
             },
+            #[cfg(feature = "ui")]
             BackendCommand::MouseWheel(delta, modifiers, point) => {
                 self.mouse_wheel(&mut term, delta, modifiers, point);
             },
@@ -342,6 +354,7 @@ impl TerminalBackend {
             BackendCommand::ProcessLink(link_action, point) => {
                 self.process_link_action(&term, link_action, point);
             },
+            #[cfg(feature = "ui")]
             BackendCommand::MouseReport(button, modifiers, point, pressed) => {
                 self.process_mouse_report(button, modifiers, point, pressed);
             },
@@ -439,6 +452,7 @@ impl TerminalBackend {
         }
     }
 
+    #[cfg(feature = "ui")]
     fn process_mouse_report(
         &self,
         button: MouseButton,
@@ -654,6 +668,7 @@ impl TerminalBackend {
         }
     }
 
+    #[cfg(feature = "ui")]
     fn mouse_wheel(
         &mut self,
         terminal: &mut Term<EventProxy>,
@@ -799,7 +814,7 @@ mod size_override_tests {
 
     fn backend() -> (TerminalBackend, TermFeeder, Arc<RecordingIo>) {
         let io = Arc::new(RecordingIo::default());
-        let (b, f) = TerminalBackend::new(1, egui::Context::default(), io.clone(), false);
+        let (b, f) = TerminalBackend::new(1, noop_repaint(), io.clone(), false);
         (b, f, io)
     }
 
