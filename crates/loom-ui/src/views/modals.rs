@@ -237,10 +237,7 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
                 if let Some(h) =
                     host_combo(ui, "new_workstream_host", &hosts, &app.new_workstream.host_id, field_w)
                 {
-                    if let Some(root) = app.default_cwd_for_host(&h) {
-                        app.new_workstream.cwd = root;
-                    }
-                    app.new_workstream.host_id = h;
+                    app.set_new_workstream_host(h);
                 }
                 ui.end_row();
 
@@ -259,9 +256,13 @@ fn render_new_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palet
         ui.separator();
         ui.add_space(6.0);
         button_row(ui, |ui| {
-            if primary_button(ui, "Create Workstream", p).clicked() {
-                create = true;
-            }
+            let creating = app.new_workstream.creating;
+            ui.add_enabled_ui(!creating, |ui| {
+                let label = if creating { "Creating…" } else { "Create Workstream" };
+                if primary_button(ui, label, p).clicked() {
+                    create = true;
+                }
+            });
             if secondary_button(ui, "Cancel", p).clicked() {
                 app.new_workstream.open = false;
             }
@@ -502,7 +503,7 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
         app.add_session.open = false;
         return;
     };
-    let hosts = app.hosts.clone();
+    let hosts = app.session_hosts(&workstream);
     let mut open = true;
     let mut create = false;
     let mut new_host: Option<String> = None;
@@ -540,13 +541,13 @@ fn render_add_session_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Palette)
                 });
             ui.add_space(6.0);
             ui.checkbox(&mut form.use_worktree, "Isolate in its own git worktree");
-            let can_create = !form.cwd.trim().is_empty();
+            let can_create = !form.cwd.trim().is_empty() && !form.creating;
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);
             button_row(ui, |ui| {
                 ui.add_enabled_ui(can_create, |ui| {
-                    if primary_button(ui, "Create Session", p).clicked() {
+                    if primary_button(ui, if form.creating { "Creating…" } else { "Create Session" }, p).clicked() {
                         create = true;
                     }
                 });
