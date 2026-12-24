@@ -1,7 +1,9 @@
 mod app;
 mod clipboard;
+mod daemon;
 mod keys;
 mod omarchy;
+mod remote_term;
 mod theme;
 mod trackers;
 mod views;

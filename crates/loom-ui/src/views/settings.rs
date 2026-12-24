@@ -46,6 +46,10 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
                     ui.add_space(16.0);
 
+                    crate::views::servers::render_servers_section(app, ui, p);
+
+                    ui.add_space(16.0);
+
                     crate::views::remote::render_remote_section(app, ui, p);
 
                     ui.add_space(16.0);

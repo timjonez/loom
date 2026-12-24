@@ -334,7 +334,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
         .workstream(&sess.workstream_id)
         .is_some_and(|u| u.ticket_id.is_some());
     let running = sess.status.is_running();
-    let terminal = app.manager.terminal(&sess.id);
+    let terminal = app.session_terminal(&sess.id);
     let attached = terminal.as_ref().is_some_and(|t| t.is_attached());
 
     egui::Frame::NONE
@@ -372,7 +372,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                         }
                         if terminal
                             .as_ref()
-                            .is_some_and(|t| t.backend.lock().expect("terminal backend").has_size_override())
+                            .is_some_and(|t| t.has_size_override())
                         {
                             ui.scope(|ui| pill_badge(ui, "sized for phone", p.accent, p.accent_soft))
                                 .response
@@ -449,8 +449,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                 Some(term) => {
                     let mut empty_paste_mods: Option<egui::Modifiers> = None;
                     let mut pasted_image: Option<(Vec<u8>, &'static str)> = None;
-                    let mode = {
-                        let mut backend = term.backend.lock().expect("terminal backend");
+                    let mode = term.with_backend(|backend| {
                         let size = ui.available_size();
                         egui::Frame::NONE
                             .stroke(Stroke::new(1.0_f32, p.border))
@@ -458,7 +457,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                             .inner_margin(Margin::same(6))
                             .fill(p.term_bg)
                             .show(ui, |ui| {
-                                let view = TerminalView::new(ui, &mut backend)
+                                let view = TerminalView::new(ui, backend)
                                     .set_size(size - egui::vec2(14.0, 14.0))
                                     .set_theme(app.terminal_theme())
                                     .set_font(TerminalFont::new(FontSettings {
@@ -472,7 +471,7 @@ pub fn render_chat_pane(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette, sess:
                                 }
                             });
                         backend.last_content().terminal_mode
-                    };
+                    });
                     app.focus_terminal = false;
                     if let Some((bytes, ext)) = pasted_image {
                         app.paste_image_bytes(&sess.id, mode, bytes, ext, ui.ctx().clone());

@@ -6,8 +6,10 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 arboard = { version = "3.3", default-features = false, features = ["image-data"] }
+base64 = "0.22"
 chrono.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
+loom-client = { path = "../loom-client" }
 loom-core = { path = "../loom-core" }
 loom-harness = { path = "../loom-harness" }
 loom-remote = { path = "../loom-remote" }

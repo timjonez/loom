@@ -1,3 +1,4 @@
+use crate::daemon;
 use crate::keys::{
     Chord, KeySettings, LeaderAction, LeaderOutcome, LeaderState, render_leader_hint,
 };
@@ -5,12 +6,21 @@ use crate::omarchy::{
     OmarchyStamp, OmarchyThemeInfo, current_omarchy_stamp, list_installed_omarchy_themes,
     load_active_omarchy_theme,
 };
+use crate::remote_term::RemoteTerminal;
 use crate::theme::{Palette, ResolvedTheme, ThemeMode, ThemeSettings, configure_theme};
 use crate::trackers;
 use crate::views::{board, graph, modals, next, settings, sidebar, tracker};
+use base64::Engine as _;
 use chrono::Utc;
 use eframe::egui;
-use loom_core::control::resolve_socket_path;
+use loom_client::{
+    MultiServerPool, RemoteServerEntry, ServerEndpoint, ServerEvent, ServerStatus, ServersConfig,
+    pair_remote, parse_pairing_uri,
+};
+use loom_core::control::{
+    QuestionAnswerParams, QuestionIdParams, SessionIdParams, SessionLaunchParams,
+    SessionUpdateParams, resolve_socket_path,
+};
 use loom_core::dirs::{DirEntry, DirListing, join_dir, list_dirs, listing_key, match_entries, split_query};
 use loom_core::history::{
     HistoryAgent, HistorySession, dirs_related, list_history, matches_query, truncate_title,
@@ -30,7 +40,7 @@ use loom_core::models::RemoteDevice;
 use loom_harness::control::{ControlApi, ControlServerHandle, serve_control_socket};
 use loom_remote::qr::QrMatrix;
 use loom_remote::{PairingInfo, RemoteControlMethods, RemoteController, RemoteSettings};
-use loom_harness::manager::{HarnessEvent, SessionManager};
+use loom_harness::manager::{HarnessEvent, LiveTerminal, SessionManager};
 use loom_harness::notify::{Attention, NotificationSettings};
 use loom_harness::rex::link::server_socket;
 use loom_harness::summary::terminal_excerpt;
@@ -80,10 +90,72 @@ pub enum Tab {
     Settings,
 }
 
+/// Terminal handle rendered by `views/chats.rs`, unifying in-process local
+/// terminals and remote `loomd` Protocol v2 raw byte streams.
+#[derive(Clone)]
+pub enum SessionTerminal {
+    Local(Arc<LiveTerminal>),
+    Remote(Arc<RemoteTerminal>),
+}
+
+impl SessionTerminal {
+    pub fn is_attached(&self) -> bool {
+        match self {
+            Self::Local(t) => t.is_attached(),
+            Self::Remote(t) => t.is_attached(),
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        match self {
+            Self::Local(t) => t.is_persistent(),
+            Self::Remote(_) => true,
+        }
+    }
+
+    pub fn has_size_override(&self) -> bool {
+        match self {
+            Self::Local(t) => t.backend.lock().expect("terminal backend").has_size_override(),
+            Self::Remote(t) => t.is_remote_sized(),
+        }
+    }
+
+    pub fn with_backend<R>(&self, f: impl FnOnce(&mut loom_term::TerminalBackend) -> R) -> R {
+        match self {
+            Self::Local(t) => {
+                let mut backend = t.backend.lock().expect("terminal backend");
+                f(&mut backend)
+            }
+            Self::Remote(t) => {
+                let mut backend = t.backend.lock().expect("terminal backend");
+                f(&mut backend)
+            }
+        }
+    }
+}
+
+/// Snapshot of merged state fetched from all connected remote `loomd` servers.
+#[derive(Default)]
+pub struct RemoteSnapshot {
+    pub statuses: Vec<ServerStatus>,
+    pub hosts: Vec<Host>,
+    pub workstreams: Vec<Workstream>,
+    pub sessions: Vec<Session>,
+    pub links: Vec<WorkstreamLink>,
+    pub questions: Vec<Question>,
+    pub tickets: Vec<Ticket>,
+    pub workstream_server: HashMap<String, String>,
+    pub session_server: HashMap<String, String>,
+    pub question_server: HashMap<String, String>,
+    pub session_program: HashMap<String, String>,
+}
+
 /// Messages from background tasks back to the UI thread.
 pub enum UiEvent {
     Banner(String),
     Reload,
+    RemoteSynced(Box<RemoteSnapshot>),
+    ServerPaired(Result<RemoteServerEntry, String>),
     ArchiveInspected {
         workstream_id: String,
         reports: Vec<WorktreeReport>,
@@ -520,6 +592,26 @@ pub struct LoomApp {
     /// Remote Control for the Android app; `None` until the control API starts.
     pub remote: Option<Arc<RemoteController>>,
     pub remote_form: RemoteForm,
+    /// Multi-server client pool connecting to remote `loomd` instances.
+    pub pool: Arc<MultiServerPool>,
+    pub servers_cfg: ServersConfig,
+    servers_cfg_path: Option<PathBuf>,
+    pub server_statuses: Vec<ServerStatus>,
+    pub add_server_uri: String,
+    pub add_server_busy: bool,
+    pub add_server_error: Option<String>,
+    pub pending_remove_server_id: Option<String>,
+    remote_hosts: Vec<Host>,
+    remote_workstreams: Vec<Workstream>,
+    remote_sessions: Vec<Session>,
+    remote_links: Vec<WorkstreamLink>,
+    remote_questions: Vec<Question>,
+    remote_tickets: Vec<Ticket>,
+    workstream_server: HashMap<String, String>,
+    session_server: HashMap<String, String>,
+    question_server: HashMap<String, String>,
+    remote_session_program: HashMap<String, String>,
+    remote_terminals: Arc<Mutex<HashMap<(String, String), Arc<RemoteTerminal>>>>,
     egui_ctx: egui::Context,
     theme_dirty: bool,
     #[cfg(test)]
@@ -549,9 +641,26 @@ impl LoomApp {
         app.load_key_settings();
         app.ui_cfg_path = Some(dirs_ui_cfg_path());
         app.load_ui_settings();
+        let servers_path = ServersConfig::default_path();
+        app.servers_cfg = ServersConfig::load(&servers_path);
+        app.servers_cfg_path = Some(servers_path);
         let _ = app.store.expire_all_pending_questions(Utc::now().timestamp());
         app.reload();
-        app.start_control_server(ctx);
+        let sock_path = resolve_socket_path();
+        if !daemon::is_daemon_running(&sock_path) {
+            match daemon::ensure_local_daemon(&sock_path) {
+                Ok(()) => {
+                    tracing::info!("auto-started local loomd on {}", sock_path.display());
+                }
+                Err(e) => {
+                    tracing::debug!("loomd auto-start unavailable ({e:#}); serving control socket in-process");
+                    app.start_control_server(ctx);
+                }
+            }
+        } else {
+            tracing::info!("external loomd detected on {}", sock_path.display());
+        }
+        app.start_remote_pool();
         app.start_background_sync();
         app.reattach_running_sessions();
         app
@@ -713,6 +822,25 @@ impl LoomApp {
             control_server: None,
             remote: None,
             remote_form: RemoteForm::default(),
+            pool: Arc::new(MultiServerPool::new()),
+            servers_cfg: ServersConfig::default(),
+            servers_cfg_path: None,
+            server_statuses: Vec::new(),
+            add_server_uri: String::new(),
+            add_server_busy: false,
+            add_server_error: None,
+            pending_remove_server_id: None,
+            remote_hosts: Vec::new(),
+            remote_workstreams: Vec::new(),
+            remote_sessions: Vec::new(),
+            remote_links: Vec::new(),
+            remote_questions: Vec::new(),
+            remote_tickets: Vec::new(),
+            workstream_server: HashMap::new(),
+            session_server: HashMap::new(),
+            question_server: HashMap::new(),
+            remote_session_program: HashMap::new(),
+            remote_terminals: Arc::new(Mutex::new(HashMap::new())),
             egui_ctx: ctx,
             theme_dirty: true,
             #[cfg(test)]
@@ -991,7 +1119,10 @@ impl LoomApp {
         if !session.status.is_running() {
             return None;
         }
-        self.manager.terminal(&session.id)?.program()
+        if let Some(local) = self.manager.terminal(&session.id) {
+            return local.program();
+        }
+        self.remote_session_program.get(&session.id).cloned()
     }
 
     pub fn host_label(&self, id: &str) -> String {
@@ -1219,6 +1350,50 @@ impl LoomApp {
             match ev {
                 UiEvent::Banner(msg) => self.status_banner = Some(msg),
                 UiEvent::Reload => {}
+                UiEvent::RemoteSynced(snap) => {
+                    self.server_statuses = snap.statuses;
+                    self.remote_hosts = snap.hosts;
+                    self.remote_workstreams = snap.workstreams;
+                    self.remote_sessions = snap.sessions;
+                    self.remote_links = snap.links;
+                    self.remote_questions = snap.questions;
+                    self.remote_tickets = snap.tickets;
+                    self.workstream_server = snap.workstream_server;
+                    self.session_server = snap.session_server;
+                    self.question_server = snap.question_server;
+                    self.remote_session_program = snap.session_program;
+                }
+                UiEvent::ServerPaired(res) => {
+                    self.add_server_busy = false;
+                    match res {
+                        Ok(entry) => {
+                            self.add_server_uri.clear();
+                            self.add_server_error = None;
+                            self.status_banner = Some(format!("Paired Loom server {}", entry.name));
+                            self.servers_cfg.remote.retain(|e| e.id != entry.id);
+                            self.servers_cfg.remote.push(entry.clone());
+                            if let Some(path) = &self.servers_cfg_path {
+                                let _ = self.servers_cfg.save(path);
+                            }
+                            let pool = self.pool.clone();
+                            self.runtime.spawn(async move {
+                                pool.add_server(
+                                    entry.id,
+                                    entry.name,
+                                    ServerEndpoint::Wss {
+                                        address: entry.address,
+                                        fingerprint: entry.fingerprint,
+                                        token: entry.token,
+                                    },
+                                )
+                                .await;
+                            });
+                        }
+                        Err(err) => {
+                            self.add_server_error = Some(err);
+                        }
+                    }
+                }
                 UiEvent::ArchiveInspected { workstream_id, reports } => {
                     if self.archive_form.workstream_id.as_deref() == Some(workstream_id.as_str()) {
                         self.archive_form.inspecting = false;
@@ -1272,18 +1447,31 @@ impl LoomApp {
 
     pub fn reload(&mut self) {
         self.hosts = self.store.list_hosts().unwrap_or_default();
+        for h in &self.remote_hosts {
+            if !self.hosts.iter().any(|x| x.id == h.id) {
+                self.hosts.push(h.clone());
+            }
+        }
         self.tickets = self.store.list_tickets().unwrap_or_default();
+        for t in &self.remote_tickets {
+            if !self.tickets.iter().any(|x| x.id == t.id) {
+                self.tickets.push(t.clone());
+            }
+        }
         self.workstreams = self.store.list_workstreams(true).unwrap_or_default();
+        self.workstreams.extend(self.remote_workstreams.iter().cloned());
+        self.workstreams.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         self.workstream_links = self.store.list_workstream_links().unwrap_or_default();
-        let before = std::mem::replace(
-            &mut self.sessions,
-            self.store.list_sessions(None).unwrap_or_default(),
-        );
+        self.workstream_links.extend(self.remote_links.iter().cloned());
+        let mut next_sessions = self.store.list_sessions(None).unwrap_or_default();
+        next_sessions.extend(self.remote_sessions.iter().cloned());
+        let before = std::mem::replace(&mut self.sessions, next_sessions);
         update_unseen_idle(&mut self.unseen_idle, &before, &self.sessions);
         self.pending_questions = self
             .store
             .list_questions(Some(QuestionStatus::Pending), None)
             .unwrap_or_default();
+        self.pending_questions.extend(self.remote_questions.iter().cloned());
         let live_qids: HashSet<&str> = self
             .pending_questions
             .iter()
@@ -1386,6 +1574,212 @@ impl LoomApp {
         self.selected_session_id = Some(sid.to_string());
         self.unseen_idle.remove(sid);
         self.focus_terminal = true;
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            self.ensure_remote_terminal_subscribed(&server_key, sid);
+        }
+    }
+
+    /// Returns the live terminal (local or remote `loomd` byte stream) for `sid`.
+    pub fn session_terminal(&self, sid: &str) -> Option<SessionTerminal> {
+        if let Some(local) = self.manager.terminal(sid) {
+            return Some(SessionTerminal::Local(local));
+        }
+        let server_key = self.session_server.get(sid)?;
+        let term = self
+            .remote_terminals
+            .lock()
+            .expect("remote terminals lock")
+            .get(&(server_key.clone(), sid.to_string()))
+            .cloned()?;
+        Some(SessionTerminal::Remote(term))
+    }
+
+    fn ensure_remote_terminal_subscribed(&self, server_key: &str, sid: &str) {
+        let key = (server_key.to_string(), sid.to_string());
+        {
+            let mut map = self.remote_terminals.lock().expect("remote terminals lock");
+            if let Some(existing) = map.get(&key)
+                && existing.is_attached()
+            {
+                return;
+            }
+            let ctx = self.egui_ctx.clone();
+            let on_repaint: loom_term::RepaintCallback = Arc::new(move || ctx.request_repaint());
+            let term = Arc::new(RemoteTerminal::new(
+                self.pool.clone(),
+                self.runtime.handle().clone(),
+                server_key.to_string(),
+                sid.to_string(),
+                on_repaint,
+            ));
+            map.insert(key, term);
+        }
+        let pool = self.pool.clone();
+        let sk = server_key.to_string();
+        let sid = sid.to_string();
+        self.runtime.spawn(async move {
+            let _: anyhow::Result<serde_json::Value> = pool
+                .call(&sk, "terminal.stream.subscribe", &serde_json::json!({"session_id": sid}))
+                .await;
+        });
+    }
+
+    /// Connects `self.pool` to every enabled remote `loomd` server in
+    /// `self.servers_cfg` and pumps events/snapshots into the UI.
+    fn start_remote_pool(&self) {
+        let pool = self.pool.clone();
+        let entries = self.servers_cfg.remote.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let terminals = self.remote_terminals.clone();
+
+        self.runtime.spawn(async move {
+            let mut events = pool.subscribe_events();
+            for entry in entries.into_iter().filter(|e| e.enabled) {
+                pool.add_server(
+                    entry.id,
+                    entry.name,
+                    ServerEndpoint::Wss {
+                        address: entry.address,
+                        fingerprint: entry.fingerprint,
+                        token: entry.token,
+                    },
+                )
+                .await;
+            }
+
+            loop {
+                match events.recv().await {
+                    Ok(ServerEvent::TerminalStreamInit { server_key, init }) => {
+                        if let Ok(bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(&init.data_b64)
+                            && let Some(term) = terminals
+                                .lock()
+                                .expect("remote terminals lock")
+                                .get(&(server_key, init.session_id))
+                                .cloned()
+                        {
+                            term.apply_init(init.cols, init.rows, init.remote_sized, &bytes);
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(ServerEvent::TerminalBytes { server_key, chunk }) => {
+                        if let Ok(bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(&chunk.data_b64)
+                            && let Some(term) = terminals
+                                .lock()
+                                .expect("remote terminals lock")
+                                .get(&(server_key, chunk.session_id))
+                                .cloned()
+                        {
+                            term.apply_bytes(chunk.reset, &bytes);
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(ServerEvent::TerminalClosed {
+                        server_key,
+                        session_id,
+                    }) => {
+                        if let Some(term) = terminals
+                            .lock()
+                            .expect("remote terminals lock")
+                            .get(&(server_key, session_id))
+                            .cloned()
+                        {
+                            term.mark_closed();
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(
+                        ServerEvent::Connected { .. }
+                        | ServerEvent::Disconnected { .. }
+                        | ServerEvent::SessionUpdated { .. }
+                        | ServerEvent::QuestionCreated { .. }
+                        | ServerEvent::StateChanged { .. },
+                    ) => {
+                        let snap = fetch_remote_snapshot(&pool).await;
+                        let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                        ctx.request_repaint();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = fetch_remote_snapshot(&pool).await;
+                        let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                        ctx.request_repaint();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    pub fn pair_remote_server(&mut self) {
+        let uri = self.add_server_uri.trim().to_string();
+        if uri.is_empty() || self.add_server_busy {
+            return;
+        }
+        let parsed = match parse_pairing_uri(&uri) {
+            Ok(p) => p,
+            Err(e) => {
+                self.add_server_error = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        self.add_server_busy = true;
+        self.add_server_error = None;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let device_name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|s| format!("loom-desktop ({})", s.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "loom-desktop".into());
+        self.runtime.spawn(async move {
+            let res = pair_remote(
+                &parsed.address,
+                &parsed.code,
+                &device_name,
+                &parsed.fingerprint,
+            )
+            .await
+            .and_then(|welcome| {
+                let token = welcome
+                    .token
+                    .ok_or_else(|| anyhow::anyhow!("server did not return a pairing token"))?;
+                Ok(RemoteServerEntry {
+                    id: welcome.server_id.unwrap_or(welcome.device_id),
+                    name: if welcome.server_name.is_empty() {
+                        parsed.server_name
+                    } else {
+                        welcome.server_name
+                    },
+                    address: parsed.address,
+                    fingerprint: parsed.fingerprint,
+                    token,
+                    enabled: true,
+                })
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = ui_tx.send(UiEvent::ServerPaired(res)).await;
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn remove_remote_server(&mut self, server_id: &str) {
+        self.pending_remove_server_id = None;
+        self.servers_cfg.remote.retain(|e| e.id != server_id);
+        if let Some(path) = &self.servers_cfg_path {
+            let _ = self.servers_cfg.save(path);
+        }
+        let pool = self.pool.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let sid = server_id.to_string();
+        self.runtime.spawn(async move {
+            pool.remove_server(&sid).await;
+            let snap = fetch_remote_snapshot(&pool).await;
+            let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+            ctx.request_repaint();
+        });
     }
 
     /// Clears the unseen-idle bubble of the session on screen while the window has focus.
@@ -1493,6 +1887,35 @@ impl LoomApp {
         selected_ids: Vec<String>,
         custom_text: Option<String>,
     ) {
+        if let Some(server_key) = self.question_server.get(question_id).cloned() {
+            let pool = self.pool.clone();
+            let qid = question_id.to_string();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.question_drafts.remove(question_id);
+            self.runtime.spawn(async move {
+                let res: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &server_key,
+                        "question.answer",
+                        &QuestionAnswerParams {
+                            question_id: qid,
+                            selected_ids,
+                            custom_text,
+                        },
+                    )
+                    .await;
+                if let Err(e) = res {
+                    let _ = ui_tx
+                        .send(UiEvent::Banner(format!("Could not answer question: {e:#}")))
+                        .await;
+                }
+                let snap = fetch_remote_snapshot(&pool).await;
+                let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         match self
             .manager
             .answer_question(question_id, selected_ids, custom_text)
@@ -1511,6 +1934,31 @@ impl LoomApp {
     }
 
     pub fn dismiss_question(&mut self, question_id: &str) {
+        if let Some(server_key) = self.question_server.get(question_id).cloned() {
+            let pool = self.pool.clone();
+            let qid = question_id.to_string();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.question_drafts.remove(question_id);
+            self.runtime.spawn(async move {
+                let res: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &server_key,
+                        "question.dismiss",
+                        &QuestionIdParams { question_id: qid },
+                    )
+                    .await;
+                if let Err(e) = res {
+                    let _ = ui_tx
+                        .send(UiEvent::Banner(format!("Could not dismiss question: {e:#}")))
+                        .await;
+                }
+                let snap = fetch_remote_snapshot(&pool).await;
+                let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         match self.manager.dismiss_question(question_id) {
             Ok(_) => {
                 self.question_drafts.remove(question_id);
@@ -2257,6 +2705,42 @@ impl LoomApp {
     }
 
     pub fn launch_session(&mut self, sid: &str) {
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let pool = self.pool.clone();
+            let sid_owned = sid.to_string();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.focus_terminal = true;
+            self.runtime.spawn(async move {
+                let res: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &server_key,
+                        "session.launch",
+                        &SessionLaunchParams {
+                            session_id: sid_owned.clone(),
+                            command: Vec::new(),
+                        },
+                    )
+                    .await;
+                if let Err(e) = res {
+                    let _ = ui_tx
+                        .send(UiEvent::Banner(format!("Could not launch remote session: {e:#}")))
+                        .await;
+                } else {
+                    let _: anyhow::Result<serde_json::Value> = pool
+                        .call(
+                            &server_key,
+                            "terminal.stream.subscribe",
+                            &serde_json::json!({"session_id": sid_owned}),
+                        )
+                        .await;
+                }
+                let snap = fetch_remote_snapshot(&pool).await;
+                let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         if let Some(sess) = self.session(sid).cloned() {
             self.launch_session_obj(sess);
         }
@@ -2286,6 +2770,27 @@ impl LoomApp {
     }
 
     pub fn stop_session(&mut self, sid: &str) {
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let pool = self.pool.clone();
+            let sid_owned = sid.to_string();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                let _: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &server_key,
+                        "session.stop",
+                        &SessionIdParams {
+                            session_id: sid_owned,
+                        },
+                    )
+                    .await;
+                let snap = fetch_remote_snapshot(&pool).await;
+                let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         let Some(sess) = self.session(sid).cloned() else {
             return;
         };
@@ -2545,6 +3050,29 @@ impl LoomApp {
         let Some(muted) = self.session(sid).map(|s| s.muted) else {
             return;
         };
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let pool = self.pool.clone();
+            let sid_owned = sid.to_string();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                let _: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &server_key,
+                        "session.update",
+                        &SessionUpdateParams {
+                            session_id: sid_owned,
+                            title: None,
+                            muted: Some(!muted),
+                        },
+                    )
+                    .await;
+                let snap = fetch_remote_snapshot(&pool).await;
+                let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
+                ctx.request_repaint();
+            });
+            return;
+        }
         if let Err(e) = self.store.set_session_muted(sid, !muted) {
             self.status_banner = Some(format!("Could not change notifications: {e:#}"));
         }
@@ -3206,6 +3734,91 @@ pub(crate) fn update_unseen_idle(unseen: &mut HashSet<String>, before: &[Session
             unseen.insert(s.id.clone());
         }
     }
+}
+
+async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
+    let statuses = pool.server_statuses().await;
+    let mut snap = RemoteSnapshot {
+        statuses: statuses.clone(),
+        ..Default::default()
+    };
+
+    for st in &statuses {
+        if st.is_local {
+            continue;
+        }
+        let rex_enabled = matches!(
+            &st.state,
+            loom_client::ConnectionState::Connected(info) if info.rex_available
+        );
+        snap.hosts.push(Host {
+            id: format!("server:{}", st.key),
+            name: st.display_name.clone(),
+            kind: HostKind::Ssh,
+            ssh_uri: None,
+            rex_enabled,
+            default_repo_root: None,
+        });
+    }
+
+    for ws in pool.list_workstreams(true).await {
+        let host_id = format!("server:{}", ws.server_key);
+        snap.workstream_server
+            .insert(ws.item.id.clone(), ws.server_key.clone());
+        snap.workstreams.push(Workstream {
+            id: ws.item.id,
+            title: ws.item.title,
+            ticket_id: ws.item.ticket_id,
+            default_host_id: host_id,
+            default_cwd: ws.item.default_cwd,
+            status: ws.item.status,
+            muted: ws.item.muted,
+            details: ws.item.details,
+            created_at: ws.item.created_at,
+            updated_at: ws.item.updated_at,
+        });
+    }
+
+    for s in pool.list_sessions(true).await {
+        let host_id = format!("server:{}", s.server_key);
+        snap.session_server
+            .insert(s.item.id.clone(), s.server_key.clone());
+        if let Some(prog) = s.item.program {
+            snap.session_program.insert(s.item.id.clone(), prog);
+        }
+        snap.sessions.push(Session {
+            id: s.item.id,
+            workstream_id: s.item.workstream_id,
+            host_id,
+            title: s.item.title,
+            status: s.item.status,
+            rex_session_id: None,
+            rex_block_id: None,
+            cwd: s.item.cwd,
+            worktree_path: s.item.worktree_path,
+            archived_at: s.item.archived_at,
+            muted: s.item.muted,
+            agent_session: None,
+            created_at: s.item.created_at,
+            updated_at: s.item.updated_at,
+        });
+    }
+
+    for l in pool.list_workstream_links().await {
+        snap.links.push(l.item);
+    }
+
+    for q in pool.list_questions(Some(QuestionStatus::Pending)).await {
+        snap.question_server
+            .insert(q.item.id.clone(), q.server_key.clone());
+        snap.questions.push(q.item);
+    }
+
+    for t in pool.list_tickets().await {
+        snap.tickets.push(t.item);
+    }
+
+    snap
 }
 
 fn dirs_db_path() -> PathBuf {
