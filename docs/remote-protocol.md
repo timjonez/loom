@@ -75,14 +75,15 @@ Once signed in, a client can call every method on the local control socket. Para
 | --- | --- |
 | Server | `ping`, `server.info`, `whoami`, `host.list` |
 | Workstreams | `workstream.list`, `workstream.get`, `workstream.create`, `workstream.update`, `workstream.archive`, `workstream.inspect_archive`, `workstream.unarchive`, `workstream.delete`, `workstream.links`, `workstream.link`, `workstream.unlink`, `workstream.set_ticket` |
-| Sessions | `session.list`, `session.get`, `session.create`, `session.update`, `session.launch`, `session.stop`, `session.restore`, `session.delete`, `session.wait`, `session.read`, `session.screen`, `session.send`, `session.input`, `session.post_summary` |
+| Sessions | `session.list`, `session.get`, `session.create`, `session.update`, `session.launch`, `session.stop`, `session.archive`, `session.restore`, `session.delete`, `session.wait`, `session.read`, `session.screen`, `session.send`, `session.input`, `session.post_summary` |
 | Inbox | `question.list`, `question.get`, `question.answer`, `question.dismiss` |
 | Filesystem & History | `dir.list`, `history.list` |
 | Tickets & Trackers | `ticket.list`, `ticket.get_details`, `ticket.post_comment`, `tracker.plugins`, `tracker.config.get`, `tracker.config.set`, `tracker.sync` |
 
-Two of these were added for Remote Control:
+Notes on some of these:
 
 - `session.input {session_id, data}` writes `data` to the terminal as-is, without pressing Enter. Use it for keys such as Esc (`\u001b`), arrows (`\u001b[A`) and Ctrl+C (`\u0003`). `session.send {session_id, data, enter}` types text and, by default, presses Enter.
+- `session.archive {session_id}` stops a session if it's running and hides it from its workstream. `session.restore {session_id, launch}` brings it back and, when `launch` is true, starts it again, resuming its recorded agent session.
 - `session.screen {session_id}` returns the current screen in the same form as a full `terminal.frame`, without `session_id` and `full`. Its `lines` hold every row in order, as `{spans}` without a `row` field.
 
 A phone can **not** call `remote.*` (only the desktop manages Remote Control), `question.ask` (only agents inside sessions ask questions), or `hello`/`pair` again. These fail with `<method> isn't available over Remote Control`.

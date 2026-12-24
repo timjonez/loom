@@ -141,6 +141,17 @@ async fn control_server_workstream_session_crud_and_whoami() {
         assert!(working.is_empty());
 
         // Delete session
+        // Archive hides the session; restore brings it back.
+        let archived: SessionView = client
+            .call("session.archive", &SessionIdParams { session_id: sess.id.clone() })
+            .unwrap();
+        assert!(archived.archived_at.is_some());
+        let restored: SessionView = client
+            .call("session.restore", &SessionIdParams { session_id: sess.id.clone() })
+            .unwrap();
+        assert_eq!(restored.archived_at, None);
+        assert_eq!(restored.status, SessionStatus::Ready, "restoring doesn't launch unless asked");
+
         let del: Value = client
             .call("session.delete", &SessionIdParams { session_id: sess.id.clone() })
             .unwrap();

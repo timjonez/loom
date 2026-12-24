@@ -261,6 +261,15 @@ pub struct SessionIdParams {
     pub session_id: String,
 }
 
+/// Brings an archived session back into its workstream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRestoreParams {
+    pub session_id: String,
+    /// Also start it, resuming its recorded coding-agent session if it has one.
+    #[serde(default)]
+    pub launch: bool,
+}
+
 fn default_true() -> bool {
     true
 }

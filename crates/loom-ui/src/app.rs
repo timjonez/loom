@@ -19,8 +19,10 @@ use loom_client::{
 };
 use loom_core::control::{
     DirListParams, QuestionAnswerParams, QuestionIdParams, SessionCreateParams, SessionIdParams,
-    SessionLaunchParams, SessionUpdateParams, SessionView, WorkstreamCreateParams,
-    WorkstreamTicketParams, WorkstreamView, resolve_socket_path,
+    SessionLaunchParams, SessionRestoreParams, SessionUpdateParams, SessionView,
+    WorkstreamArchiveParams, WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamGetParams,
+    WorkstreamLinkParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
+    WorkstreamView, WorktreeInspectItem, resolve_socket_path,
 };
 use loom_core::dirs::{DirEntry, DirListing, join_dir, list_dirs, listing_key, match_entries, split_query};
 use loom_core::history::{
@@ -160,6 +162,16 @@ pub struct RemoteCreated {
     pub warning: Option<String>,
 }
 
+/// What to do on the UI thread once a remote server has carried out an action.
+type RemoteThen = Box<dyn FnOnce(&mut LoomApp, serde_json::Value) + Send>;
+
+/// The outcome of [`LoomApp::remote_action`].
+pub struct RemoteDone {
+    result: Result<serde_json::Value, String>,
+    snapshot: RemoteSnapshot,
+    then: RemoteThen,
+}
+
 /// Prefix of the host ids that stand for paired `loomd` servers. These hosts
 /// live on that server, not in the local database.
 const SERVER_HOST_PREFIX: &str = "server:";
@@ -181,6 +193,7 @@ pub enum UiEvent {
     ServerPaired(Result<RemoteServerEntry, String>),
     RemoteWorkstreamCreated(Result<RemoteCreated, String>),
     RemoteSessionCreated(Result<RemoteCreated, String>),
+    RemoteDone(Box<RemoteDone>),
     ArchiveInspected {
         workstream_id: String,
         reports: Vec<WorktreeReport>,
@@ -1398,6 +1411,14 @@ impl LoomApp {
                 }
                 UiEvent::RemoteWorkstreamCreated(res) => self.finish_remote_workstream(res),
                 UiEvent::RemoteSessionCreated(res) => self.finish_remote_session(res),
+                UiEvent::RemoteDone(done) => {
+                    self.apply_remote_snapshot(done.snapshot);
+                    self.reload();
+                    match done.result {
+                        Ok(value) => (done.then)(self, value),
+                        Err(msg) => self.status_banner = Some(msg),
+                    }
+                }
                 UiEvent::ServerPaired(res) => {
                     self.add_server_busy = false;
                     match res {
@@ -1478,6 +1499,42 @@ impl LoomApp {
             self.reload();
             self.open_notified_session(sid);
         }
+    }
+
+    /// Runs `method` on the server that owns the item being changed, then
+    /// refreshes remote state and calls `then` if it worked. Failures show as
+    /// "`failure`: reason", and nothing changes locally.
+    fn remote_action(
+        &self,
+        server_key: String,
+        method: &'static str,
+        params: impl serde::Serialize + Send + Sync + 'static,
+        failure: &'static str,
+        then: impl FnOnce(&mut LoomApp, serde_json::Value) + Send + 'static,
+    ) {
+        let pool = self.pool.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let result: anyhow::Result<serde_json::Value> =
+                pool.call(&server_key, method, &params).await;
+            let result = result.map_err(|e| {
+                let e = format!("{e:#}");
+                if e.contains("unknown method") {
+                    format!("{failure}: update Loom on that machine first")
+                } else {
+                    format!("{failure}: {e}")
+                }
+            });
+            let snapshot = fetch_remote_snapshot(&pool).await;
+            let done = RemoteDone { result, snapshot, then: Box::new(then) };
+            let _ = ui_tx.send(UiEvent::RemoteDone(Box::new(done))).await;
+            ctx.request_repaint();
+        });
+    }
+
+    fn workstream_server_key(&self, workstream_id: &str) -> Option<String> {
+        self.workstream_server.get(workstream_id).cloned()
     }
 
     fn apply_remote_snapshot(&mut self, snap: RemoteSnapshot) {
@@ -1641,6 +1698,20 @@ impl LoomApp {
             .get(&(server_key.clone(), sid.to_string()))
             .cloned()?;
         Some(SessionTerminal::Remote(term))
+    }
+
+    /// Asks the server to stream a session's terminal, starting with its current state.
+    fn subscribe_remote_terminal(&self, server_key: String, sid: String) {
+        let pool = self.pool.clone();
+        self.runtime.spawn(async move {
+            let _: anyhow::Result<serde_json::Value> = pool
+                .call(
+                    &server_key,
+                    "terminal.stream.subscribe",
+                    &SessionIdParams { session_id: sid },
+                )
+                .await;
+        });
     }
 
     fn ensure_remote_terminal_subscribed(&self, server_key: &str, sid: &str) {
@@ -2559,6 +2630,24 @@ impl LoomApp {
     }
 
     pub fn attach_ticket(&mut self, workstream_id: &str, ticket_id: &str) {
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            let wid = workstream_id.to_string();
+            self.remote_action(
+                server_key,
+                "workstream.set_ticket",
+                WorkstreamTicketParams {
+                    workstream_id: wid.clone(),
+                    ticket: Some(ticket_id.to_string()),
+                },
+                "Could not attach ticket",
+                move |app, _| {
+                    if app.attach_form.workstream_id == wid {
+                        app.attach_form.open = false;
+                    }
+                },
+            );
+            return;
+        }
         let now = Utc::now().timestamp();
         match self.store.set_workstream_ticket(workstream_id, Some(ticket_id), now) {
             Ok(()) => self.attach_form.open = false,
@@ -2568,6 +2657,19 @@ impl LoomApp {
     }
 
     pub fn detach_ticket(&mut self, workstream_id: &str) {
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            self.remote_action(
+                server_key,
+                "workstream.set_ticket",
+                WorkstreamTicketParams {
+                    workstream_id: workstream_id.to_string(),
+                    ticket: None,
+                },
+                "Could not detach ticket",
+                |_, _| {},
+            );
+            return;
+        }
         let now = Utc::now().timestamp();
         if let Err(e) = self.store.set_workstream_ticket(workstream_id, None, now) {
             self.status_banner = Some(format!("Could not detach ticket: {e:#}"));
@@ -2576,6 +2678,16 @@ impl LoomApp {
     }
 
     pub fn unarchive_workstream(&mut self, workstream_id: &str) {
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            self.remote_action(
+                server_key,
+                "workstream.unarchive",
+                WorkstreamGetParams { workstream_id: workstream_id.to_string() },
+                "Could not unarchive workstream",
+                |_, _| {},
+            );
+            return;
+        }
         let now = Utc::now().timestamp();
         let _ = self.store.set_workstream_status(workstream_id, WorkstreamStatus::Active, now);
         self.reload();
@@ -2621,6 +2733,29 @@ impl LoomApp {
             self.edit_workstream.open = false;
             return;
         };
+        if let Some(server_key) = self.workstream_server_key(&w.id) {
+            let params = WorkstreamUpdateParams {
+                workstream_id: w.id.clone(),
+                title: Some(title.clone()),
+                host_id: None,
+                cwd: Some(cwd),
+                muted: Some(form.muted),
+                details: Some(form.details.trim().to_string()),
+            };
+            self.remote_action(
+                server_key,
+                "workstream.update",
+                params,
+                "Could not save workstream",
+                move |app, _| {
+                    if app.edit_workstream.workstream_id == w.id {
+                        app.edit_workstream.open = false;
+                    }
+                    app.status_banner = Some(format!("Saved \"{title}\"."));
+                },
+            );
+            return;
+        }
         w.title = title;
         w.default_host_id = form.host_id.clone();
         w.default_cwd = cwd;
@@ -2648,6 +2783,16 @@ impl LoomApp {
             return;
         };
         let sessions = self.workstream_sessions(workstream_id);
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            self.remote_action(
+                server_key,
+                "workstream.delete",
+                WorkstreamGetParams { workstream_id: w.id.clone() },
+                "Could not delete workstream",
+                move |app, _| app.after_workstream_deleted(&w, &sessions),
+            );
+            return;
+        }
         for s in &sessions {
             if s.status.is_running() || self.manager.terminal(&s.id).is_some() {
                 self.stop_session(&s.id);
@@ -2657,10 +2802,14 @@ impl LoomApp {
             self.status_banner = Some(format!("Could not delete workstream: {e:#}"));
             return;
         }
-        if self.open_workstream_id.as_deref() == Some(workstream_id) {
+        self.after_workstream_deleted(&w, &sessions);
+    }
+
+    fn after_workstream_deleted(&mut self, w: &Workstream, sessions: &[Session]) {
+        if self.open_workstream_id.as_deref() == Some(w.id.as_str()) {
             self.close_workstream();
         }
-        let gone = |id: &str| id == workstream_id || sessions.iter().any(|s| s.id == id);
+        let gone = |id: &str| id == w.id || sessions.iter().any(|s| s.id == id);
         if matches!(&self.graph_selection, GraphSelection::Workstream(id) | GraphSelection::Session(id) if gone(id)) {
             self.graph_selection = GraphSelection::None;
         }
@@ -2677,6 +2826,20 @@ impl LoomApp {
         let Some(muted) = self.workstream(workstream_id).map(|w| w.muted) else {
             return;
         };
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            self.remote_action(
+                server_key,
+                "workstream.update",
+                WorkstreamUpdateParams {
+                    workstream_id: workstream_id.to_string(),
+                    muted: Some(!muted),
+                    ..Default::default()
+                },
+                "Could not change notifications",
+                |_, _| {},
+            );
+            return;
+        }
         if let Err(e) = self.store.set_workstream_muted(workstream_id, !muted) {
             self.status_banner = Some(format!("Could not change notifications: {e:#}"));
         }
@@ -2685,7 +2848,17 @@ impl LoomApp {
 
     // ---- links ----
 
+    /// Links are stored with the workstreams they join, so both ends have to
+    /// live on the same machine.
+    pub fn can_link(&self, a: &str, b: &str) -> bool {
+        self.workstream_server.get(a) == self.workstream_server.get(b)
+    }
+
     pub fn open_link_form(&mut self, workstream_id: &str, target: Option<String>) {
+        if target.as_deref().is_some_and(|t| !self.can_link(workstream_id, t)) {
+            self.status_banner = Some("Workstreams on different machines can't be linked.".into());
+            return;
+        }
         let kind = target
             .as_deref()
             .and_then(|t| self.existing_link(workstream_id, t))
@@ -2724,6 +2897,25 @@ impl LoomApp {
             LinkChoice::Blocks => (this, target, WorkstreamLinkKind::Blocks),
             LinkChoice::BlockedBy => (target, this, WorkstreamLinkKind::Blocks),
         };
+        if let Some(server_key) = self.workstream_server_key(&from) {
+            let this = self.link_form.workstream_id.clone();
+            self.remote_action(
+                server_key,
+                "workstream.link",
+                WorkstreamLinkParams {
+                    from_workstream_id: from,
+                    to_workstream_id: to,
+                    kind,
+                },
+                "Could not link workstreams",
+                move |app, _| {
+                    if app.link_form.workstream_id == this {
+                        app.link_form.open = false;
+                    }
+                },
+            );
+            return;
+        }
         match self.store.upsert_workstream_link(&WorkstreamLink {
             from_workstream_id: from,
             to_workstream_id: to,
@@ -2736,6 +2928,19 @@ impl LoomApp {
     }
 
     pub fn remove_link(&mut self, from: &str, to: &str) {
+        if let Some(server_key) = self.workstream_server_key(from) {
+            self.remote_action(
+                server_key,
+                "workstream.unlink",
+                WorkstreamUnlinkParams {
+                    workstream_id: from.to_string(),
+                    other_workstream_id: to.to_string(),
+                },
+                "Could not remove link",
+                |_, _| {},
+            );
+            return;
+        }
         let _ = self.store.remove_workstream_link(from, to);
         self.reload();
     }
@@ -3154,7 +3359,38 @@ impl LoomApp {
         }
     }
 
+    /// Moves the selection off a session that just left the rail, unless the
+    /// user has already selected something else.
+    fn after_session_hidden(&mut self, sid: &str, next: Option<String>) {
+        if self.graph_selection == GraphSelection::Session(sid.to_string()) {
+            self.graph_selection = GraphSelection::None;
+        }
+        if self.selected_session_id.as_deref().is_some_and(|s| s != sid) {
+            return;
+        }
+        self.selected_session_id = None;
+        if let Some(next) = next
+            && self
+                .session(&next)
+                .is_some_and(|s| self.open_workstream_id.as_deref() == Some(s.workstream_id.as_str()))
+        {
+            self.select_session(&next);
+        }
+    }
+
     pub fn delete_session(&mut self, sid: &str) {
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let next = self.selection_after_hiding(sid);
+            let sid = sid.to_string();
+            self.remote_action(
+                server_key,
+                "session.delete",
+                SessionIdParams { session_id: sid.clone() },
+                "Could not delete session",
+                move |app, _| app.after_session_hidden(&sid, next),
+            );
+            return;
+        }
         if self.session(sid).is_some_and(|s| {
             s.status.is_running() || s.rex_session_id.is_some()
         }) || self.manager.terminal(sid).is_some()
@@ -3215,6 +3451,18 @@ impl LoomApp {
         let Some(sess) = self.session(sid).cloned() else {
             return;
         };
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let next = self.selection_after_hiding(sid);
+            let sid = sid.to_string();
+            self.remote_action(
+                server_key,
+                "session.archive",
+                SessionIdParams { session_id: sid.clone() },
+                "Could not archive session",
+                move |app, _| app.after_session_hidden(&sid, next),
+            );
+            return;
+        }
         if sess.status.is_running() || self.manager.terminal(sid).is_some() {
             self.stop_session(sid);
         }
@@ -3257,6 +3505,24 @@ impl LoomApp {
             self.rename_session.open = false;
             return;
         };
+        if let Some(server_key) = self.session_server.get(&sess.id).cloned() {
+            self.remote_action(
+                server_key,
+                "session.update",
+                SessionUpdateParams {
+                    session_id: sess.id.clone(),
+                    title: Some(title),
+                    muted: None,
+                },
+                "Could not rename session",
+                move |app, _| {
+                    if app.rename_session.session_id == sess.id {
+                        app.rename_session.open = false;
+                    }
+                },
+            );
+            return;
+        }
         sess.title = title;
         sess.updated_at = Utc::now().timestamp();
         match self.store.upsert_session(&sess) {
@@ -3303,6 +3569,30 @@ impl LoomApp {
     /// it: the coding-agent session recorded for it is resumed, otherwise a
     /// blank terminal starts.
     pub fn restore_session(&mut self, sid: &str) {
+        if let Some(server_key) = self.session_server.get(sid).cloned() {
+            let launch = self.launches_sessions();
+            let sid = sid.to_string();
+            self.remote_action(
+                server_key.clone(),
+                "session.restore",
+                SessionRestoreParams { session_id: sid.clone(), launch },
+                "Could not restore session",
+                move |app, _| {
+                    let open = app.session(&sid).is_some_and(|s| {
+                        app.open_workstream_id.as_deref() == Some(s.workstream_id.as_str())
+                    });
+                    if open {
+                        app.select_session(&sid);
+                        app.focus_terminal = launch;
+                    }
+                    if launch {
+                        // Its earlier stream, if any, ended when it was archived.
+                        app.subscribe_remote_terminal(server_key, sid);
+                    }
+                },
+            );
+            return;
+        }
         if let Err(e) = self.store.set_session_archived(sid, None) {
             self.status_banner = Some(format!("Could not restore session: {e:#}"));
             return;
@@ -3565,6 +3855,10 @@ impl LoomApp {
         if targets.is_empty() {
             return;
         }
+        if let Some(server_key) = self.workstream_server_key(workstream_id) {
+            self.inspect_remote_archive(server_key, workstream_id.to_string(), targets);
+            return;
+        }
         let tx = self.ui_tx.clone();
         let uid = workstream_id.to_string();
         self.runtime.spawn(async move {
@@ -3594,6 +3888,50 @@ impl LoomApp {
         });
     }
 
+    /// Has the server check a workstream's worktrees, which live on its disk.
+    fn inspect_remote_archive(
+        &self,
+        server_key: String,
+        workstream_id: String,
+        targets: Vec<(Session, Host)>,
+    ) {
+        let pool = self.pool.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let res: anyhow::Result<Vec<WorktreeInspectItem>> = pool
+                .call(
+                    &server_key,
+                    "workstream.inspect_archive",
+                    &WorkstreamGetParams { workstream_id: workstream_id.clone() },
+                )
+                .await;
+            let mut states = res.map(|items| {
+                items
+                    .into_iter()
+                    .map(|i| (i.session_id, i.state))
+                    .collect::<HashMap<_, _>>()
+            });
+            let reports = targets
+                .into_iter()
+                .map(|(s, host)| WorktreeReport {
+                    state: match &mut states {
+                        Ok(m) => m
+                            .remove(&s.id)
+                            .unwrap_or_else(|| Err("the server didn't report on this worktree".into())),
+                        Err(e) => Err(format!("{e:#}")),
+                    },
+                    session_id: s.id,
+                    session_title: s.title,
+                    repo_cwd: s.cwd,
+                    host,
+                })
+                .collect();
+            let _ = tx.send(UiEvent::ArchiveInspected { workstream_id, reports }).await;
+            ctx.request_repaint();
+        });
+    }
+
     pub fn confirm_archive(&mut self) {
         let form = std::mem::take(&mut self.archive_form);
         let Some(workstream_id) = form.workstream_id else {
@@ -3602,6 +3940,40 @@ impl LoomApp {
         let Some(workstream) = self.workstream(&workstream_id).cloned() else {
             return;
         };
+
+        if let Some(server_key) = self.workstream_server_key(&workstream_id) {
+            // Without a successful check, nothing was shown to agree to removing.
+            let checked = form.reports.iter().any(|r| r.state.is_ok());
+            let remove = form.remove_worktrees && checked;
+            self.remote_action(
+                server_key,
+                "workstream.archive",
+                WorkstreamArchiveParams {
+                    workstream_id: workstream_id.clone(),
+                    keep_worktrees: !remove,
+                    force_worktrees: remove && form.force,
+                },
+                "Could not archive workstream",
+                move |app, value| {
+                    if app.open_workstream_id.as_deref() == Some(workstream_id.as_str()) {
+                        app.open_workstream_id = None;
+                    }
+                    let mut msg = format!("Archived \"{}\".", workstream.title);
+                    if remove && let Ok(res) = serde_json::from_value::<WorkstreamArchiveResult>(value) {
+                        msg = format!(
+                            "Archived \"{}\", removed {} worktree(s).",
+                            workstream.title,
+                            res.removed_worktrees.len()
+                        );
+                        if !res.kept_worktrees.is_empty() {
+                            msg.push_str(&format!(" Kept: {}", res.kept_worktrees.join("; ")));
+                        }
+                    }
+                    app.status_banner = Some(msg);
+                },
+            );
+            return;
+        }
 
         for s in self.workstream_sessions(&workstream_id) {
             if s.status.is_running() {
@@ -4461,6 +4833,170 @@ mod tests {
         poll_until(&mut app, "failed create", |a| !a.new_workstream.creating);
         assert!(app.new_workstream.open);
         assert!(app.status_banner.as_deref().unwrap().contains("Could not create workstream"));
+    }
+
+    /// A workstream on the server with one unlaunched session, opened.
+    fn remote_workstream(app: &mut LoomApp, title: &str) -> (String, String) {
+        app.open_new_workstream(None);
+        app.set_new_workstream_host("server:box".into());
+        app.new_workstream.title = title.into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        poll_until(app, "create workstream", |a| !a.new_workstream.creating);
+        app.create_session_from_form();
+        poll_until(app, "create session", |a| !a.add_session.creating);
+        (app.open_workstream_id.clone().unwrap(), app.selected_session_id.clone().unwrap())
+    }
+
+    #[test]
+    fn workstream_actions_go_to_the_server_that_owns_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        let store = server.store();
+        store.upsert_ticket(&app.tickets[0].clone()).unwrap();
+        let (a, _) = remote_workstream(&mut app, "A");
+        let (b, _) = remote_workstream(&mut app, "B");
+        let on_server = |id: &str| store.get_workstream(id).unwrap();
+
+        app.open_edit_workstream(&a);
+        app.edit_workstream.title = "A2".into();
+        app.edit_workstream.details = "Notes".into();
+        app.save_edit_workstream();
+        poll_until(&mut app, "edit", |x| !x.edit_workstream.open);
+        let w = on_server(&a).unwrap();
+        assert_eq!((w.title.as_str(), w.details.as_str(), w.default_host_id.as_str()), ("A2", "Notes", "local"));
+
+        app.toggle_workstream_muted(&a);
+        poll_until(&mut app, "mute", |x| x.workstream(&a).unwrap().muted);
+        assert!(on_server(&a).unwrap().muted);
+
+        app.attach_form.open = true;
+        app.attach_form.workstream_id = a.clone();
+        app.attach_ticket(&a, "linear:1");
+        poll_until(&mut app, "attach", |x| !x.attach_form.open);
+        assert_eq!(on_server(&a).unwrap().ticket_id.as_deref(), Some("linear:1"));
+        app.detach_ticket(&a);
+        poll_until(&mut app, "detach", |x| x.workstream(&a).unwrap().ticket_id.is_none());
+
+        app.open_link_form(&a, Some(b.clone()));
+        app.link_form.kind = LinkChoice::BlockedBy;
+        app.save_link_form();
+        poll_until(&mut app, "link", |x| !x.link_form.open);
+        assert_eq!(app.blocked_by(&a).len(), 1);
+        assert_eq!(store.list_workstream_links().unwrap().len(), 1);
+        app.remove_link(&b, &a);
+        poll_until(&mut app, "unlink", |x| x.workstream_links.is_empty());
+
+        // Links can't span machines.
+        app.open_new_workstream(None);
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let local = app.open_workstream_id.clone().unwrap();
+        app.add_session.open = false;
+        app.open_link_form(&local, Some(a.clone()));
+        assert!(!app.link_form.open);
+        assert!(app.status_banner.take().unwrap().contains("different machines"));
+
+        app.open_workstream(&a, None);
+        app.open_archive(&a);
+        app.confirm_archive();
+        poll_until(&mut app, "archive", |x| x.status_banner.is_some());
+        assert_eq!(app.status_banner.take().as_deref(), Some("Archived \"A2\"."));
+        assert_eq!(app.open_workstream_id, None);
+        assert_eq!(on_server(&a).unwrap().status, WorkstreamStatus::Archived);
+        app.unarchive_workstream(&a);
+        poll_until(&mut app, "unarchive", |x| {
+            x.workstream(&a).unwrap().status == WorkstreamStatus::Active
+        });
+
+        app.open_workstream(&a, None);
+        app.delete_workstream(&a);
+        poll_until(&mut app, "delete", |x| x.status_banner.is_some());
+        assert_eq!(app.status_banner.take().as_deref(), Some("Deleted \"A2\"."));
+        assert!(app.workstream(&a).is_none());
+        assert_eq!(app.open_workstream_id, None);
+        assert!(on_server(&a).is_none());
+
+        // Failures are reported, not shown as success.
+        store.delete_workstream(&b).unwrap();
+        app.delete_workstream(&b);
+        poll_until(&mut app, "failed delete", |x| x.status_banner.is_some());
+        assert!(app.status_banner.as_deref().unwrap().starts_with("Could not delete workstream"));
+    }
+
+    #[test]
+    fn archiving_a_remote_workstream_cleans_up_worktrees_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"][..],
+        ] {
+            let st = std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap();
+            assert!(st.success());
+        }
+        let (mut app, server) = app_with_server(dir.path());
+        let (wid, _) = remote_workstream(&mut app, "A");
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            app.open_add_session(&wid);
+            app.add_session.cwd = repo.to_string_lossy().into_owned();
+            app.add_session.use_worktree = true;
+            app.create_session_from_form();
+            poll_until(&mut app, "create session", |a| !a.add_session.creating);
+            assert_eq!(app.status_banner, None);
+            let wt = app.open_session().unwrap().worktree_path.clone().unwrap();
+            paths.push(PathBuf::from(wt));
+        }
+        std::fs::write(paths[1].join("wip.txt"), "unsaved").unwrap();
+
+        app.open_archive(&wid);
+        assert!(app.archive_form.inspecting);
+        poll_until(&mut app, "inspect", |a| !a.archive_form.inspecting);
+        assert_eq!(app.archive_form.reports.len(), 2);
+        assert_eq!(app.archive_form.reports.iter().filter(|r| r.is_safe()).count(), 1);
+        app.confirm_archive();
+        poll_until(&mut app, "archive", |a| a.status_banner.is_some());
+        let msg = app.status_banner.clone().unwrap();
+        assert!(msg.contains("removed 1 worktree(s)") && msg.contains("uncommitted"), "{msg}");
+        assert!(!paths[0].exists());
+        assert!(paths[1].join("wip.txt").exists());
+        assert_eq!(server.store().get_workstream(&wid).unwrap().unwrap().status, WorkstreamStatus::Archived);
+    }
+
+    #[test]
+    fn session_actions_go_to_the_server_that_owns_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, server) = app_with_server(dir.path());
+        let (wid, first) = remote_workstream(&mut app, "A");
+        app.open_add_session(&wid);
+        app.create_session_from_form();
+        poll_until(&mut app, "create session", |a| !a.add_session.creating);
+        let second = app.selected_session_id.clone().unwrap();
+        assert_ne!(first, second);
+        let on_server = |id: &str| server.store().get_session(id).unwrap();
+
+        app.open_rename_session(&second);
+        app.rename_session.title = "Renamed".into();
+        app.save_rename_session();
+        poll_until(&mut app, "rename", |a| !a.rename_session.open);
+        assert_eq!(on_server(&second).unwrap().title, "Renamed");
+
+        app.archive_session(&second);
+        poll_until(&mut app, "archive", |a| a.selected_session_id.as_deref() == Some(first.as_str()));
+        assert!(on_server(&second).unwrap().is_archived());
+        assert!(app.session(&second).unwrap().is_archived());
+
+        app.restore_session(&second);
+        poll_until(&mut app, "restore", |a| a.selected_session_id.as_deref() == Some(second.as_str()));
+        assert!(!on_server(&second).unwrap().is_archived());
+
+        app.delete_session(&second);
+        poll_until(&mut app, "delete", |a| a.selected_session_id.as_deref() == Some(first.as_str()));
+        assert!(on_server(&second).is_none());
+        assert!(app.session(&second).is_none());
+        assert_eq!(app.status_banner, None);
     }
 
     /// A one-off workstream with one unlaunched session, opened.
