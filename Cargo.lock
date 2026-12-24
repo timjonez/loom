@@ -2298,6 +2298,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-client"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "hex",
+ "loom-core",
+ "loom-remote",
+ "loom-server",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "loom-core"
 version = "0.3.1"
 dependencies = [
@@ -2361,6 +2382,7 @@ name = "loom-server"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "loom-core",
  "loom-harness",
@@ -2368,6 +2390,7 @@ dependencies = [
  "loom-tracker",
  "loom-tracker-huly",
  "loom-tracker-linear",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

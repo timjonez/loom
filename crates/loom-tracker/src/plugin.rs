@@ -1,20 +1,21 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use loom_core::models::Ticket;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 /// Values for a plugin's [`ConfigField`]s, keyed by [`ConfigField::key`].
 pub type PluginConfig = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TicketComment {
     pub author: String,
     pub body: String,
     pub created_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TicketDetails {
     pub ticket_id: String,
     pub description: String,

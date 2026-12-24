@@ -1,10 +1,12 @@
 use crate::auth::{FailureLimiter, Pairing, hash_token, new_token};
 use crate::protocol::{
-    EVENT_QUESTION_CREATED, EVENT_SESSION_UPDATED, EVENT_STATE_CHANGED, EVENT_TERMINAL_CLOSED,
-    EVENT_TERMINAL_FRAME, EventMessage, HelloParams, PROTOCOL_VERSION, PairParams, QuestionEvent,
-    RESIZE_COLS, RESIZE_ROWS, ResizeParams, SessionEvent, TerminalClosed, TerminalParams, Welcome,
-    diff_frame,
+    EVENT_QUESTION_CREATED, EVENT_SESSION_UPDATED, EVENT_STATE_CHANGED, EVENT_TERMINAL_BYTES,
+    EVENT_TERMINAL_CLOSED, EVENT_TERMINAL_FRAME, EVENT_TERMINAL_STREAM_INIT, EventMessage,
+    HelloParams, PROTOCOL_VERSION, PairParams, QuestionEvent, RESIZE_COLS, RESIZE_ROWS,
+    ResizeParams, SessionEvent, TerminalBytes, TerminalClosed, TerminalParams, TerminalStreamInit,
+    Welcome, diff_frame,
 };
+use base64::Engine as _;
 use crate::tls::TlsIdentity;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -299,10 +301,16 @@ async fn authenticate(
     Ok(None)
 }
 
-fn welcome(shared: &Shared, device_id: &str, token: Option<String>) -> Welcome {
+fn welcome(shared: &Shared, device_id: &str, requested_protocol: u32, token: Option<String>) -> Welcome {
+    let protocol = if requested_protocol == 0 {
+        PROTOCOL_VERSION
+    } else {
+        requested_protocol.min(PROTOCOL_VERSION)
+    };
     Welcome {
-        protocol: PROTOCOL_VERSION,
+        protocol,
         device_id: device_id.to_string(),
+        server_id: shared.store().server_id().ok(),
         server_name: shared.server_name.clone(),
         loom_version: env!("CARGO_PKG_VERSION").to_string(),
         token,
@@ -322,7 +330,7 @@ fn sign_in(
         Ok(Some(device)) => {
             let now = chrono::Utc::now().timestamp();
             let _ = shared.store().touch_remote_device(&device.id, Some(&ip.to_string()), now);
-            let w = welcome(shared, &device.id, None);
+            let w = welcome(shared, &device.id, p.protocol, None);
             (ControlResponse::ok(id, serde_json::to_value(w).unwrap_or_default()), Some(device))
         }
         Ok(None) => {
@@ -369,7 +377,7 @@ fn pair(
     }
     tracing::info!("remote: paired {} ({})", device.name, device.id);
     shared.api.notify_change();
-    let w = welcome(shared, &device.id, Some(token));
+    let w = welcome(shared, &device.id, PROTOCOL_VERSION, Some(token));
     (ControlResponse::ok(id, serde_json::to_value(w).unwrap_or_default()), Some(device))
 }
 
@@ -508,6 +516,45 @@ async fn handle_request(shared: &Arc<Shared>, raw: &str, out_tx: &mpsc::Sender<M
                 });
             let _ = out_tx.send(reply(res)).await;
         }
+        "terminal.stream.subscribe" => {
+            let res = (|| -> Result<String> {
+                let p: TerminalParams = serde_json::from_value(req.params.clone())
+                    .context("invalid method params")?;
+                if shared.api.manager().terminal(&p.session_id).is_none() {
+                    bail!("session {} has no live terminal", p.session_id);
+                }
+                Ok(p.session_id)
+            })();
+            match res {
+                Ok(sid) => {
+                    if let Some(old) = conn.terminals.remove(&sid) {
+                        old.abort();
+                    }
+                    let _ = out_tx.send(reply(Ok(json!({"subscribed": true})))).await;
+                    let task = tokio::spawn(stream_terminal_bytes(
+                        shared.clone(),
+                        sid.clone(),
+                        out_tx.clone(),
+                    ));
+                    conn.terminals.insert(sid, task);
+                }
+                Err(e) => {
+                    let _ = out_tx.send(reply(Err(e))).await;
+                }
+            }
+        }
+        "terminal.stream.unsubscribe" => {
+            let res = serde_json::from_value::<TerminalParams>(req.params.clone())
+                .context("invalid method params")
+                .map(|p| {
+                    if let Some(t) = conn.terminals.remove(&p.session_id) {
+                        t.abort();
+                    }
+                    conn.release(shared, &p.session_id);
+                    json!({"unsubscribed": true})
+                });
+            let _ = out_tx.send(reply(res)).await;
+        }
         "terminal.resize" => {
             let res = serde_json::from_value::<ResizeParams>(req.params.clone())
                 .context("invalid method params")
@@ -572,6 +619,80 @@ async fn stream_terminal(shared: Arc<Shared>, sid: String, out_tx: mpsc::Sender<
             return;
         }
         prev = Some(snap);
+    }
+}
+
+async fn stream_terminal_bytes(shared: Arc<Shared>, sid: String, out_tx: mpsc::Sender<Message>) {
+    let Some(live) = shared.api.manager().terminal(&sid) else {
+        let _ = out_tx
+            .send(event(EVENT_TERMINAL_CLOSED, TerminalClosed { session_id: sid }))
+            .await;
+        return;
+    };
+    let send_init = |live: &Arc<loom_harness::manager::LiveTerminal>,
+                     snap: &loom_harness::manager::TerminalStreamSnapshot| {
+        let screen = live.backend.lock().expect("terminal backend").screen_snapshot();
+        event(
+            EVENT_TERMINAL_STREAM_INIT,
+            TerminalStreamInit {
+                session_id: sid.clone(),
+                cols: screen.cols,
+                rows: screen.rows,
+                remote_sized: screen.remote_sized,
+                seq: snap.seq,
+                truncated: snap.truncated,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(&snap.replay),
+            },
+        )
+    };
+
+    let (snap, mut rx) = live.subscribe_stream();
+    if out_tx.send(send_init(&live, &snap)).await.is_err() {
+        return;
+    }
+
+    let mut alive_check = tokio::time::interval(Duration::from_millis(250));
+    alive_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => match chunk {
+                Ok(c) => {
+                    let msg = event(
+                        EVENT_TERMINAL_BYTES,
+                        TerminalBytes {
+                            session_id: sid.clone(),
+                            seq: c.seq,
+                            reset: c.reset,
+                            data_b64: base64::engine::general_purpose::STANDARD.encode(&c.bytes),
+                        },
+                    );
+                    if out_tx.send(msg).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    let (resync, new_rx) = live.subscribe_stream();
+                    rx = new_rx;
+                    if out_tx.send(send_init(&live, &resync)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    let _ = out_tx
+                        .send(event(EVENT_TERMINAL_CLOSED, TerminalClosed { session_id: sid }))
+                        .await;
+                    return;
+                }
+            },
+            _ = alive_check.tick() => {
+                if shared.api.manager().terminal(&sid).is_none() || !live.is_attached() {
+                    let _ = out_tx
+                        .send(event(EVENT_TERMINAL_CLOSED, TerminalClosed { session_id: sid }))
+                        .await;
+                    return;
+                }
+            }
+        }
     }
 }
 

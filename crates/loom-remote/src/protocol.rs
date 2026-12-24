@@ -7,7 +7,7 @@ use loom_core::models::{Question, SessionStatus};
 use loom_term::snapshot::{ScreenCursor, ScreenLine, ScreenSnapshot};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloParams {
@@ -22,12 +22,14 @@ pub struct PairParams {
     pub device_name: String,
 }
 
-/// Returned by `hello` and `pair`. `token` is only set by `pair`; the phone
+/// Returned by `hello` and `pair`. `token` is only set by `pair`; the client
 /// keeps it and sends it in every later `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Welcome {
     pub protocol: u32,
     pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
     pub server_name: String,
     pub loom_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,8 @@ pub const EVENT_SESSION_UPDATED: &str = "session.updated";
 pub const EVENT_QUESTION_CREATED: &str = "question.created";
 pub const EVENT_STATE_CHANGED: &str = "state.changed";
 pub const EVENT_TERMINAL_FRAME: &str = "terminal.frame";
+pub const EVENT_TERMINAL_STREAM_INIT: &str = "terminal.stream.init";
+pub const EVENT_TERMINAL_BYTES: &str = "terminal.bytes";
 pub const EVENT_TERMINAL_CLOSED: &str = "terminal.closed";
 
 /// A session changed. `previous_status` is what this connection last saw.
@@ -108,6 +112,29 @@ pub struct TerminalFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalClosed {
     pub session_id: String,
+}
+
+/// Initial raw-byte replay sent right after `terminal.stream.subscribe` (and
+/// again on resync if a client lags behind the broadcast buffer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalStreamInit {
+    pub session_id: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub remote_sized: bool,
+    pub seq: u64,
+    pub truncated: bool,
+    pub data_b64: String,
+}
+
+/// Live raw terminal output chunk pushed after [`TerminalStreamInit`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalBytes {
+    pub session_id: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub reset: bool,
+    pub data_b64: String,
 }
 
 /// The frame that takes a client from `prev` to `next`, or `None` when

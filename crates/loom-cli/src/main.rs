@@ -430,6 +430,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                 &WorkstreamArchiveParams {
                     workstream_id,
                     keep_worktrees,
+                    force_worktrees: false,
                 },
             )?;
             if opts.json {

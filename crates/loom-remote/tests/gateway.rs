@@ -167,7 +167,7 @@ async fn pair(f: &Fixture) -> (Client, String, String) {
     let token = r["result"]["token"].as_str().unwrap().to_string();
     let device_id = r["result"]["device_id"].as_str().unwrap().to_string();
     assert_eq!(r["result"]["server_name"], "test-box");
-    assert_eq!(r["result"]["protocol"], 1);
+    assert_eq!(r["result"]["protocol"], 2);
     (ws, token, device_id)
 }
 

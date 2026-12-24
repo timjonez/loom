@@ -9,7 +9,9 @@ pub struct CreatedWorktree {
     pub branch: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeState {
     pub path: String,
     pub exists: bool,

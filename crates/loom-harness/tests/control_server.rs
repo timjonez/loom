@@ -316,7 +316,7 @@ async fn control_server_edits_links_archives_and_deletes_workstreams() {
         let res: WorkstreamArchiveResult = client
             .call(
                 "workstream.archive",
-                &WorkstreamArchiveParams { workstream_id: a.id.clone(), keep_worktrees: false },
+                &WorkstreamArchiveParams { workstream_id: a.id.clone(), keep_worktrees: false, force_worktrees: false },
             )
             .unwrap();
         assert_eq!(res.workstream.status, WorkstreamStatus::Archived);

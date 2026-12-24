@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 loom-core = { path = "../loom-core" }
 loom-harness = { path = "../loom-harness" }
@@ -17,6 +18,8 @@ loom-remote = { path = "../loom-remote" }
 loom-tracker = { path = "../loom-tracker" }
 loom-tracker-huly = { path = "../loom-tracker-huly" }
 loom-tracker-linear = { path = "../loom-tracker-linear" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

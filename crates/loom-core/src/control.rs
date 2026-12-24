@@ -94,6 +94,10 @@ pub struct SessionView {
     pub persistent: bool,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -174,6 +178,35 @@ pub struct WorkstreamArchiveParams {
     /// and ones with uncommitted or unpushed work are kept.
     #[serde(default)]
     pub keep_worktrees: bool,
+    /// Force-remove worktrees even if they have uncommitted or unpushed changes.
+    #[serde(default)]
+    pub force_worktrees: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeInspectItem {
+    pub session_id: String,
+    pub session_title: String,
+    pub repo_cwd: String,
+    pub worktree_path: String,
+    pub state: Result<crate::worktree::WorktreeState, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirListParams {
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketIdParams {
+    pub ticket_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketCommentParams {
+    pub ticket_id: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
