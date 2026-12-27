@@ -279,17 +279,26 @@ impl TerminalBackend {
         true
     }
 
-    /// Takes the size back from any remote viewer, as when someone types in
-    /// the local view.
-    pub fn reclaim_size(&mut self) {
+    /// Takes the size back from any remote viewer, as when someone opens,
+    /// types, or clicks in the local view. Returns true when an override was
+    /// active.
+    pub fn reclaim_size(&mut self) -> bool {
         let Some(o) = self.size_override.take() else {
-            return;
+            return false;
         };
         let (cols, rows) = o.restore;
         if cols > 0 && rows > 0 {
             self.io.resize(cols, rows, self.size.cell_width, self.size.cell_height);
             self.term.lock().resize(TermSize::new(cols as usize, rows as usize));
         }
+        true
+    }
+
+    /// Invalidates the cached layout size so the next [`BackendCommand::Resize`]
+    /// re-emits the current dimensions to [`TermIo`], even if the local layout
+    /// hasn't changed (e.g. when a remote `loomd` terminal was resized by a phone).
+    pub fn invalidate_size(&mut self) {
+        self.size.layout_size = Size::default();
     }
 
     pub fn has_size_override(&self) -> bool {
@@ -867,8 +876,28 @@ mod size_override_tests {
         let (mut b, mut feeder, _io) = backend();
         feeder.resize(120, 40);
         b.set_size_override(1, 50, 20);
-        b.reclaim_size();
+        assert!(b.reclaim_size());
+        assert!(!b.reclaim_size(), "second reclaim is a no-op");
         b.process_command(BackendCommand::Resize(Size::new(800.0, 640.0), Size::new(8.0, 16.0)));
         assert_eq!(grid(&b), (100, 40));
+    }
+
+    #[test]
+    fn invalidate_size_reemits_resize_for_unchanged_layout() {
+        let (mut b, _feeder, io) = backend();
+        let layout = Size::new(800.0, 640.0);
+        let font = Size::new(8.0, 16.0);
+
+        b.process_command(BackendCommand::Resize(layout, font));
+        assert_eq!(io.0.lock().unwrap().as_slice(), &[(100, 40)]);
+
+        // Same layout is normally a no-op.
+        b.process_command(BackendCommand::Resize(layout, font));
+        assert_eq!(io.0.lock().unwrap().len(), 1);
+
+        // After invalidating, the same layout re-emits the resize to TermIo.
+        b.invalidate_size();
+        b.process_command(BackendCommand::Resize(layout, font));
+        assert_eq!(io.0.lock().unwrap().as_slice(), &[(100, 40), (100, 40)]);
     }
 }

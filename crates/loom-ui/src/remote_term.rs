@@ -18,6 +18,7 @@ struct RemoteTermIo {
     runtime: tokio::runtime::Handle,
     server_key: String,
     session_id: String,
+    remote_sized: Arc<AtomicBool>,
 }
 
 impl TermIo for RemoteTermIo {
@@ -44,6 +45,7 @@ impl TermIo for RemoteTermIo {
         if cols == 0 || rows == 0 {
             return;
         }
+        self.remote_sized.store(false, Ordering::Relaxed);
         let pool = self.pool.clone();
         let server_key = self.server_key.clone();
         let session_id = self.session_id.clone();
@@ -68,7 +70,7 @@ pub struct RemoteTerminal {
     pub backend: Mutex<TerminalBackend>,
     feeder: Mutex<TermFeeder>,
     attached: AtomicBool,
-    remote_sized: AtomicBool,
+    remote_sized: Arc<AtomicBool>,
 }
 
 impl RemoteTerminal {
@@ -80,11 +82,13 @@ impl RemoteTerminal {
         on_repaint: RepaintCallback,
     ) -> Self {
         let id = NEXT_REMOTE_TERM_ID.fetch_add(1, Ordering::Relaxed);
+        let remote_sized = Arc::new(AtomicBool::new(false));
         let io = Arc::new(RemoteTermIo {
             pool,
             runtime,
             server_key,
             session_id,
+            remote_sized: remote_sized.clone(),
         });
         // Remote loomd's upstream Rex/PTY already answers terminal queries.
         let (backend, feeder) = TerminalBackend::new(id, on_repaint, io, false);
@@ -92,7 +96,7 @@ impl RemoteTerminal {
             backend: Mutex::new(backend),
             feeder: Mutex::new(feeder),
             attached: AtomicBool::new(true),
-            remote_sized: AtomicBool::new(false),
+            remote_sized,
         }
     }
 
@@ -129,5 +133,15 @@ impl RemoteTerminal {
 
     pub fn is_remote_sized(&self) -> bool {
         self.remote_sized.load(Ordering::Relaxed)
+    }
+
+    /// Clears the phone-sized indicator and invalidates the cached layout size
+    /// so the next rendered frame re-sends the desktop dimensions to `loomd`.
+    pub fn reclaim_size(&self) {
+        self.remote_sized.store(false, Ordering::Relaxed);
+        self.backend
+            .lock()
+            .expect("remote terminal backend")
+            .invalidate_size();
     }
 }
