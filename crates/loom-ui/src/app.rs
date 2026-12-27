@@ -1684,6 +1684,7 @@ impl LoomApp {
         self.selected_session_id = Some(sid.to_string());
         self.unseen_idle.remove(sid);
         self.focus_terminal = true;
+        self.manager.reclaim_remote_size(sid);
         if let Some(server_key) = self.session_server.get(sid).cloned() {
             self.ensure_remote_terminal_subscribed(&server_key, sid);
         }
@@ -1725,6 +1726,7 @@ impl LoomApp {
             if let Some(existing) = map.get(&key)
                 && existing.is_attached()
             {
+                existing.reclaim_size();
                 return;
             }
             let ctx = self.egui_ctx.clone();
@@ -2143,6 +2145,12 @@ impl LoomApp {
             return;
         }
         self.focus_terminal = true;
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.manager.reclaim_remote_size(&sid);
+            if let Some(SessionTerminal::Remote(t)) = self.session_terminal(&sid) {
+                t.reclaim_size();
+            }
+        }
     }
 
     /// Whether a secondary dialog modal (other than an in-session question modal) is open.
@@ -7044,5 +7052,49 @@ magenta = "#ea76cb"
         let small_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 300.0));
         let clamped = board::clamp_workstream_modal_size(egui::vec2(100.0, 100.0), small_screen);
         assert_eq!(clamped, egui::vec2(456.0, 280.0));
+    }
+
+    #[test]
+    fn pulling_up_a_session_reclaims_phone_size_override() {
+        let mut app = app_with_data();
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Mobile Reclaim".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().expect("workstream opened");
+
+        app.add_session.title = "shell".into();
+        app.create_session_from_form();
+        let sid = app.selected_session_id.clone().expect("session selected");
+        poll_until(&mut app, "live terminal", |a| a.manager.terminal(&sid).is_some());
+
+        // Give the terminal a desktop size, then close the modal and let a phone resize it.
+        {
+            let term = app.manager.terminal(&sid).unwrap();
+            let mut backend = term.backend.lock().unwrap();
+            backend.process_command(loom_term::BackendCommand::Resize(
+                egui::vec2(960.0, 640.0).into(),
+                egui::vec2(8.0, 16.0).into(),
+            ));
+            assert_eq!(backend.screen_snapshot().cols, 120);
+        }
+        app.close_workstream();
+
+        app.manager.set_remote_size(&sid, 42, 48, 24).unwrap();
+        assert!(app.session_terminal(&sid).unwrap().has_size_override());
+        assert_eq!(app.manager.screen_snapshot(&sid).unwrap().cols, 48);
+
+        // Pulling up the workstream/session on desktop immediately reclaims the desktop width.
+        app.open_workstream(&wid, None);
+        assert!(!app.session_terminal(&sid).unwrap().has_size_override());
+        assert_eq!(app.manager.screen_snapshot(&sid).unwrap().cols, 120);
+
+        // While already open, if a phone takes the size again, toggling fullscreen reclaims it too.
+        app.manager.set_remote_size(&sid, 42, 48, 24).unwrap();
+        assert!(app.session_terminal(&sid).unwrap().has_size_override());
+        app.toggle_session_fullscreen();
+        assert!(app.session_fullscreen);
+        assert!(!app.session_terminal(&sid).unwrap().has_size_override());
+        assert_eq!(app.manager.screen_snapshot(&sid).unwrap().cols, 120);
     }
 }

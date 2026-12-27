@@ -669,6 +669,21 @@ impl SessionManager {
         }
     }
 
+    /// Takes a session's terminal size back from any remote viewer.
+    pub fn reclaim_remote_size(&self, session_id: &str) -> bool {
+        if let Some(live) = self.terminal(session_id)
+            && live
+                .backend
+                .lock()
+                .expect("terminal backend")
+                .reclaim_size()
+        {
+            self.bus.request_repaint();
+            return true;
+        }
+        false
+    }
+
     fn emit(&self, sid: &str, ev: HarnessEvent) {
         self.bus.emit(sid, ev);
     }

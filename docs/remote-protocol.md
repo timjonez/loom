@@ -135,7 +135,7 @@ A session has one terminal, sized by the desktop. A phone can borrow it:
 - The size goes back to the desktop's when:
   - the phone calls `terminal.release {session_id}`
   - the phone unsubscribes or disconnects
-  - someone types or clicks in that terminal on the desktop, which always wins
+  - someone opens, types, or clicks in that terminal on the desktop, which always wins
 - When several phones resize the same terminal, the latest one wins. The size restored afterwards is always the desktop's.
 - Frames carry `remote_sized`: true while a phone holds the size. A phone that sized the terminal and then sees `remote_sized: false` knows the desktop took it back. Changing `remote_sized` always sends a full frame.
 
