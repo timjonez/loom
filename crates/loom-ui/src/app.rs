@@ -1774,6 +1774,48 @@ impl LoomApp {
                 .await;
             }
 
+            let sync_notify = Arc::new(tokio::sync::Notify::new());
+            {
+                let pool = pool.clone();
+                let ui_tx = ui_tx.clone();
+                let ctx = ctx.clone();
+                let sync_notify = sync_notify.clone();
+                tokio::spawn(async move {
+                    loop {
+                        sync_notify.notified().await;
+                        let snap = fetch_remote_snapshot(&pool).await;
+                        if ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await.is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+            }
+
+            let resync_terminals = |filter_server: Option<&str>| {
+                let keys: Vec<(String, String)> = terminals
+                    .lock()
+                    .expect("remote terminals lock")
+                    .iter()
+                    .filter(|((sk, _), t)| {
+                        t.is_attached() && filter_server.is_none_or(|f| f == sk)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for (sk, sid) in keys {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        let _: anyhow::Result<serde_json::Value> = pool
+                            .call(
+                                &sk,
+                                "terminal.stream.subscribe",
+                                &serde_json::json!({"session_id": sid}),
+                            )
+                            .await;
+                    });
+                }
+            };
+
             loop {
                 match events.recv().await {
                     Ok(ServerEvent::TerminalStreamInit { server_key, init }) => {
@@ -1798,7 +1840,8 @@ impl LoomApp {
                                 .get(&(server_key, chunk.session_id))
                                 .cloned()
                         {
-                            term.apply_bytes(chunk.reset, &bytes);
+                            let resize = chunk.cols.zip(chunk.rows);
+                            term.apply_bytes(chunk.reset, resize, &bytes);
                             ctx.request_repaint();
                         }
                     }
@@ -1816,21 +1859,21 @@ impl LoomApp {
                             ctx.request_repaint();
                         }
                     }
+                    Ok(ServerEvent::Connected { server_key, .. }) => {
+                        resync_terminals(Some(&server_key));
+                        sync_notify.notify_one();
+                    }
                     Ok(
-                        ServerEvent::Connected { .. }
-                        | ServerEvent::Disconnected { .. }
+                        ServerEvent::Disconnected { .. }
                         | ServerEvent::SessionUpdated { .. }
                         | ServerEvent::QuestionCreated { .. }
                         | ServerEvent::StateChanged { .. },
                     ) => {
-                        let snap = fetch_remote_snapshot(&pool).await;
-                        let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
-                        ctx.request_repaint();
+                        sync_notify.notify_one();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let snap = fetch_remote_snapshot(&pool).await;
-                        let _ = ui_tx.send(UiEvent::RemoteSynced(Box::new(snap))).await;
-                        ctx.request_repaint();
+                        resync_terminals(None);
+                        sync_notify.notify_one();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

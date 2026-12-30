@@ -162,6 +162,11 @@ pub struct TerminalBackend {
     io: Arc<dyn TermIo>,
     last_content: RenderableContent,
     size_override: Option<SizeOverride>,
+    /// When true (for remote byte-stream terminals), `BackendCommand::Resize`
+    /// forwards the desired size to `io.resize` without mutating the local
+    /// emulator immediately; the local emulator is resized in-band by the
+    /// remote stream so in-flight bytes at the old width stay aligned.
+    deferred_resize: bool,
     pending_clipboard: Arc<Mutex<Vec<(ClipboardType, String)>>>,
 }
 
@@ -246,6 +251,7 @@ impl TerminalBackend {
                 io,
                 last_content: initial_content,
                 size_override: None,
+                deferred_resize: false,
                 pending_clipboard,
             },
             feeder,
@@ -303,6 +309,24 @@ impl TerminalBackend {
 
     pub fn has_size_override(&self) -> bool {
         self.size_override.is_some()
+    }
+
+    /// Enables or disables deferred resize mode (used by remote byte-stream
+    /// terminals where the server drives emulator dimensions in-band).
+    pub fn set_deferred_resize(&mut self, deferred: bool) {
+        self.deferred_resize = deferred;
+    }
+
+    /// Current grid dimensions `(cols, rows)`.
+    pub fn dimensions(&self) -> (usize, usize) {
+        let term = self.term.lock();
+        (term.columns(), term.screen_lines())
+    }
+
+    /// Serializes the terminal's current grid, up to `max_scrollback` history
+    /// lines, cursor, and active modes into a VT escape sequence stream.
+    pub fn vt_snapshot(&self, max_scrollback: usize) -> Vec<u8> {
+        crate::snapshot::vt_snapshot(&self.term.lock(), max_scrollback)
     }
 
     /// Up to `max_lines` lines of the screen and scrollback, ending at the
@@ -410,6 +434,8 @@ impl TerminalBackend {
         };
 
         let cursor = terminal.grid_mut().cursor_cell().clone();
+        self.size.num_cols = terminal.columns() as u16;
+        self.size.num_lines = terminal.screen_lines() as u16;
         self.last_content.grid = terminal.grid().clone();
         self.last_content.selectable_range = selectable_range;
         self.last_content.cursor = cursor.clone();
@@ -621,13 +647,14 @@ impl TerminalBackend {
         if self.size_override.is_some() {
             return;
         }
-        // The feeder can resize the emulator to a remote terminal's size, so
-        // the grid is checked too, not just the layout.
+        // In deferred mode (remote byte-stream terminals), only re-emit when
+        // the layout or font changes — don't fight the server's in-band size.
         if layout_size == self.size.layout_size
             && font_size.width as u16 == self.size.cell_width
             && font_size.height as u16 == self.size.cell_height
-            && terminal.columns() == self.size.columns()
-            && terminal.screen_lines() == self.size.screen_lines()
+            && (self.deferred_resize
+                || (terminal.columns() == self.size.columns()
+                    && terminal.screen_lines() == self.size.screen_lines()))
         {
             return;
         }
@@ -639,20 +666,27 @@ impl TerminalBackend {
                 layout_size,
                 cell_height: font_size.height as u16,
                 cell_width: font_size.width as u16,
-                num_lines: lines,
-                num_cols: cols,
+                num_lines: if self.deferred_resize {
+                    terminal.screen_lines() as u16
+                } else {
+                    lines
+                },
+                num_cols: if self.deferred_resize {
+                    terminal.columns() as u16
+                } else {
+                    cols
+                },
             };
 
             self.io.resize(
-                self.size.num_cols,
-                self.size.num_lines,
+                cols,
+                lines,
                 self.size.cell_width,
                 self.size.cell_height,
             );
-            terminal.resize(TermSize::new(
-                self.size.num_cols as usize,
-                self.size.num_lines as usize,
-            ));
+            if !self.deferred_resize {
+                terminal.resize(TermSize::new(cols as usize, lines as usize));
+            }
         }
     }
 
@@ -899,5 +933,30 @@ mod size_override_tests {
         b.invalidate_size();
         b.process_command(BackendCommand::Resize(layout, font));
         assert_eq!(io.0.lock().unwrap().as_slice(), &[(100, 40), (100, 40)]);
+    }
+
+    #[test]
+    fn deferred_resize_forwards_to_io_without_mutating_local_grid() {
+        let (mut b, mut feeder, io) = backend();
+        b.set_deferred_resize(true);
+        feeder.resize(60, 20);
+
+        let layout = Size::new(800.0, 640.0);
+        let font = Size::new(8.0, 16.0);
+        b.process_command(BackendCommand::Resize(layout, font));
+
+        // Requested (100, 40) from server, but local grid stays at (60, 20)
+        // until the server's in-band resize arrives via feeder.
+        assert_eq!(io.0.lock().unwrap().as_slice(), &[(100, 40)]);
+        assert_eq!(grid(&b), (60, 20));
+
+        // Subsequent frames with the same layout do not re-emit duplicate
+        // resize RPCs even though local grid is still (60, 20).
+        b.process_command(BackendCommand::Resize(layout, font));
+        assert_eq!(io.0.lock().unwrap().len(), 1);
+
+        // Once the server sends the in-band resize, feeder updates the grid.
+        feeder.resize(100, 40);
+        assert_eq!(grid(&b), (100, 40));
     }
 }

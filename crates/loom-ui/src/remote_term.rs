@@ -19,6 +19,8 @@ struct RemoteTermIo {
     server_key: String,
     session_id: String,
     remote_sized: Arc<AtomicBool>,
+    feeder: Arc<Mutex<TermFeeder>>,
+    seen_inband_resize: Arc<AtomicBool>,
 }
 
 impl TermIo for RemoteTermIo {
@@ -49,8 +51,10 @@ impl TermIo for RemoteTermIo {
         let pool = self.pool.clone();
         let server_key = self.server_key.clone();
         let session_id = self.session_id.clone();
+        let feeder = self.feeder.clone();
+        let seen_inband_resize = self.seen_inband_resize.clone();
         self.runtime.spawn(async move {
-            let _: anyhow::Result<Value> = pool
+            let res: anyhow::Result<Value> = pool
                 .call(
                     &server_key,
                     "terminal.resize",
@@ -61,6 +65,11 @@ impl TermIo for RemoteTermIo {
                     }),
                 )
                 .await;
+            // Backwards-compatibility fallback for older loomd servers that
+            // don't emit in-band cols/rows on terminal.bytes.
+            if res.is_ok() && !seen_inband_resize.load(Ordering::Relaxed) {
+                feeder.lock().expect("remote feeder lock").resize(cols, rows);
+            }
         });
     }
 }
@@ -68,9 +77,10 @@ impl TermIo for RemoteTermIo {
 /// Local `loom-term` emulator fed by a remote `loomd` raw byte stream.
 pub struct RemoteTerminal {
     pub backend: Mutex<TerminalBackend>,
-    feeder: Mutex<TermFeeder>,
+    feeder: Arc<Mutex<TermFeeder>>,
     attached: AtomicBool,
     remote_sized: Arc<AtomicBool>,
+    seen_inband_resize: Arc<AtomicBool>,
 }
 
 impl RemoteTerminal {
@@ -83,20 +93,45 @@ impl RemoteTerminal {
     ) -> Self {
         let id = NEXT_REMOTE_TERM_ID.fetch_add(1, Ordering::Relaxed);
         let remote_sized = Arc::new(AtomicBool::new(false));
-        let io = Arc::new(RemoteTermIo {
+        let seen_inband_resize = Arc::new(AtomicBool::new(false));
+        struct DeferredIo {
+            inner: Mutex<Option<Arc<RemoteTermIo>>>,
+        }
+        impl TermIo for DeferredIo {
+            fn write(&self, data: Vec<u8>) {
+                if let Some(io) = self.inner.lock().expect("remote io").as_ref() {
+                    io.write(data);
+                }
+            }
+            fn resize(&self, cols: u16, rows: u16, cw: u16, ch: u16) {
+                if let Some(io) = self.inner.lock().expect("remote io").as_ref() {
+                    io.resize(cols, rows, cw, ch);
+                }
+            }
+        }
+        let deferred_io = Arc::new(DeferredIo {
+            inner: Mutex::new(None),
+        });
+        // Remote loomd's upstream Rex/PTY already answers terminal queries.
+        let (mut backend, feeder) =
+            TerminalBackend::new(id, on_repaint, deferred_io.clone(), false);
+        backend.set_deferred_resize(true);
+        let feeder = Arc::new(Mutex::new(feeder));
+        *deferred_io.inner.lock().expect("remote io") = Some(Arc::new(RemoteTermIo {
             pool,
             runtime,
             server_key,
             session_id,
             remote_sized: remote_sized.clone(),
-        });
-        // Remote loomd's upstream Rex/PTY already answers terminal queries.
-        let (backend, feeder) = TerminalBackend::new(id, on_repaint, io, false);
+            feeder: feeder.clone(),
+            seen_inband_resize: seen_inband_resize.clone(),
+        }));
         Self {
             backend: Mutex::new(backend),
-            feeder: Mutex::new(feeder),
+            feeder,
             attached: AtomicBool::new(true),
             remote_sized,
+            seen_inband_resize,
         }
     }
 
@@ -113,8 +148,19 @@ impl RemoteTerminal {
         }
     }
 
-    pub fn apply_bytes(&self, reset: bool, bytes: &[u8]) {
+    pub fn apply_bytes(
+        &self,
+        reset: bool,
+        resize: Option<(usize, usize)>,
+        bytes: &[u8],
+    ) {
         let mut feeder = self.feeder.lock().expect("remote feeder lock");
+        if let Some((cols, rows)) = resize {
+            self.seen_inband_resize.store(true, Ordering::Relaxed);
+            if cols > 0 && rows > 0 {
+                feeder.resize(cols as u16, rows as u16);
+            }
+        }
         if reset {
             feeder.feed(FULL_RESET);
         }

@@ -15,7 +15,7 @@ use loom_term::{
     BackendCommand, PtyChild, PtyCommand, RepaintCallback, TermFeeder, TermIo, TerminalBackend,
     noop_repaint, spawn_pty,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,11 +61,12 @@ struct RexLink {
     target: RexTarget,
 }
 
-/// Maximum bytes kept in a terminal's raw output replay buffer (512 KiB).
-pub const STREAM_REPLAY_LIMIT: usize = 512 * 1024;
+/// Maximum scrollback history lines serialized into an initial VT stream
+/// snapshot (`terminal.stream.init`).
+pub const STREAM_SCROLLBACK_LINES: usize = 1000;
 
-/// A live chunk of raw PTY/Rex output broadcast to remote/desktop terminal
-/// stream subscribers.
+/// A live chunk of raw PTY/Rex output (or an in-band resize) broadcast to
+/// remote/desktop terminal stream subscribers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalStreamChunk {
     /// Monotonic sequence number for this terminal's output stream.
@@ -73,90 +74,71 @@ pub struct TerminalStreamChunk {
     /// When true, subscribers should reset their local terminal emulator before
     /// feeding `bytes` (e.g. after a Rex full-screen repaint).
     pub reset: bool,
+    /// When present, the terminal was resized to `(cols, rows)` at this point
+    /// in the stream, before `bytes` were produced.
+    pub resize: Option<(u16, u16)>,
     pub bytes: Vec<u8>,
 }
 
-/// Replay buffer returned atomically when subscribing to a terminal's raw byte
-/// stream.
+/// Authoritative VT snapshot returned atomically when subscribing to a
+/// terminal's raw byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalStreamSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub remote_sized: bool,
     /// Sequence number corresponding to the end of `replay`.
     pub seq: u64,
-    /// True if earlier output was dropped because the replay buffer exceeded
-    /// [`STREAM_REPLAY_LIMIT`].
+    /// Always false for VT snapshots; kept for protocol compatibility.
     pub truncated: bool,
     pub replay: Vec<u8>,
 }
 
 struct OutputStream {
-    buf: VecDeque<u8>,
-    truncated: bool,
     seq: u64,
     tx: broadcast::Sender<TerminalStreamChunk>,
 }
 
 impl OutputStream {
     fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
-        Self {
-            buf: VecDeque::new(),
-            truncated: false,
-            seq: 0,
-            tx,
-        }
+        let (tx, _) = broadcast::channel(512);
+        Self { seq: 0, tx }
     }
 
-    fn push_capped(&mut self, bytes: &[u8]) {
-        if bytes.len() >= STREAM_REPLAY_LIMIT {
-            self.buf.clear();
-            let tail = &bytes[bytes.len() - STREAM_REPLAY_LIMIT..];
-            self.buf.extend(tail);
-            if bytes.len() > STREAM_REPLAY_LIMIT {
-                self.truncated = true;
-            }
-            return;
-        }
-        let overflow = (self.buf.len() + bytes.len()).saturating_sub(STREAM_REPLAY_LIMIT);
-        if overflow > 0 {
-            self.buf.drain(..overflow);
-            self.truncated = true;
-        }
-        self.buf.extend(bytes);
-    }
-
-    fn record_output(&mut self, bytes: &[u8]) {
+    fn broadcast_output(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.seq += 1;
-        self.push_capped(bytes);
         let _ = self.tx.send(TerminalStreamChunk {
             seq: self.seq,
             reset: false,
+            resize: None,
             bytes: bytes.to_vec(),
         });
     }
 
-    fn record_reset(&mut self, bytes: &[u8]) {
+    fn broadcast_reset(&mut self, resize: Option<(u16, u16)>, bytes: &[u8]) {
         self.seq += 1;
-        self.buf.clear();
-        self.truncated = false;
-        self.push_capped(bytes);
         let _ = self.tx.send(TerminalStreamChunk {
             seq: self.seq,
             reset: true,
+            resize,
             bytes: bytes.to_vec(),
         });
     }
 
-    fn subscribe(&self) -> (TerminalStreamSnapshot, broadcast::Receiver<TerminalStreamChunk>) {
-        let rx = self.tx.subscribe();
-        let snap = TerminalStreamSnapshot {
+    fn broadcast_resize(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.seq += 1;
+        let _ = self.tx.send(TerminalStreamChunk {
             seq: self.seq,
-            truncated: self.truncated,
-            replay: self.buf.iter().copied().collect(),
-        };
-        (snap, rx)
+            reset: false,
+            resize: Some((cols, rows)),
+            bytes: Vec::new(),
+        });
     }
 }
 
@@ -195,20 +177,50 @@ impl LiveTerminal {
         self.program.lock().expect("program lock").label()
     }
 
-    /// Atomically returns the buffered raw output replay and a live receiver
-    /// starting at the next sequence number.
+    /// Atomically captures a clean VT snapshot of the terminal's current
+    /// emulator state and returns a live receiver starting at `seq + 1`.
+    ///
+    /// Lock ordering: always `stream` -> `backend` -> `term`.
     pub fn subscribe_stream(
         &self,
     ) -> (TerminalStreamSnapshot, broadcast::Receiver<TerminalStreamChunk>) {
-        self.stream.lock().expect("stream lock").subscribe()
+        let stream = self.stream.lock().expect("stream lock");
+        let rx = stream.tx.subscribe();
+        let seq = stream.seq;
+        let backend = self.backend.lock().expect("terminal backend");
+        let (cols, rows) = backend.dimensions();
+        let remote_sized = backend.has_size_override();
+        let replay = backend.vt_snapshot(STREAM_SCROLLBACK_LINES);
+        (
+            TerminalStreamSnapshot {
+                cols,
+                rows,
+                remote_sized,
+                seq,
+                truncated: false,
+                replay,
+            },
+            rx,
+        )
     }
 
-    fn record_output(&self, bytes: &[u8]) {
-        self.stream.lock().expect("stream lock").record_output(bytes);
+    fn feed_output(&self, feeder: &mut TermFeeder, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut stream = self.stream.lock().expect("stream lock");
+        feeder.feed(bytes);
+        stream.broadcast_output(bytes);
     }
 
-    fn record_reset(&self, bytes: &[u8]) {
-        self.stream.lock().expect("stream lock").record_reset(bytes);
+    fn feed_reset(&self, feeder: &mut TermFeeder, size: Option<(u16, u16)>, bytes: &[u8]) {
+        let mut stream = self.stream.lock().expect("stream lock");
+        if let Some((cols, rows)) = size {
+            feeder.resize(cols, rows);
+        }
+        feeder.feed(FULL_RESET);
+        feeder.feed(bytes);
+        stream.broadcast_reset(size, bytes);
     }
 
     /// Applies `f` to the program state; true when the label changed.
@@ -648,38 +660,55 @@ impl SessionManager {
         let Some(live) = self.terminal(session_id) else {
             bail!("session {session_id} has no live terminal");
         };
-        live.backend
-            .lock()
-            .expect("terminal backend")
-            .set_size_override(owner, cols, rows);
+        let mut stream = live.stream.lock().expect("stream lock");
+        {
+            let mut backend = live.backend.lock().expect("terminal backend");
+            backend.set_size_override(owner, cols, rows);
+        }
+        stream.broadcast_resize(cols, rows);
+        drop(stream);
         self.bus.request_repaint();
         Ok(())
     }
 
     /// Gives `owner`'s hold on a session's terminal size back to Loom.
     pub fn release_remote_size(&self, session_id: &str, owner: u64) {
-        if let Some(live) = self.terminal(session_id)
-            && live
-                .backend
-                .lock()
-                .expect("terminal backend")
-                .release_size_override(owner)
-        {
-            self.bus.request_repaint();
+        if let Some(live) = self.terminal(session_id) {
+            let mut stream = live.stream.lock().expect("stream lock");
+            let restored = {
+                let mut backend = live.backend.lock().expect("terminal backend");
+                if backend.release_size_override(owner) {
+                    Some(backend.dimensions())
+                } else {
+                    None
+                }
+            };
+            if let Some((cols, rows)) = restored {
+                stream.broadcast_resize(cols as u16, rows as u16);
+                drop(stream);
+                self.bus.request_repaint();
+            }
         }
     }
 
     /// Takes a session's terminal size back from any remote viewer.
     pub fn reclaim_remote_size(&self, session_id: &str) -> bool {
-        if let Some(live) = self.terminal(session_id)
-            && live
-                .backend
-                .lock()
-                .expect("terminal backend")
-                .reclaim_size()
-        {
-            self.bus.request_repaint();
-            return true;
+        if let Some(live) = self.terminal(session_id) {
+            let mut stream = live.stream.lock().expect("stream lock");
+            let restored = {
+                let mut backend = live.backend.lock().expect("terminal backend");
+                if backend.reclaim_size() {
+                    Some(backend.dimensions())
+                } else {
+                    None
+                }
+            };
+            if let Some((cols, rows)) = restored {
+                stream.broadcast_resize(cols as u16, rows as u16);
+                drop(stream);
+                self.bus.request_repaint();
+                return true;
+            }
         }
         false
     }
@@ -857,17 +886,11 @@ impl SessionManager {
                 while let Some(ev) = rx.recv().await {
                     let out = match ev {
                         RexEvent::Repaint { content, size } => {
-                            if let Some((cols, rows)) = size {
-                                feeder.resize(cols, rows);
-                            }
-                            feeder.feed(FULL_RESET);
-                            feeder.feed(content.as_bytes());
-                            live.record_reset(content.as_bytes());
+                            live.feed_reset(&mut feeder, size, content.as_bytes());
                             continue;
                         }
                         RexEvent::Output(bytes) => {
-                            feeder.feed(&bytes);
-                            live.record_output(&bytes);
+                            live.feed_output(&mut feeder, &bytes);
                             continue;
                         }
                         RexEvent::App(app) => {
@@ -1070,8 +1093,7 @@ impl SessionManager {
                     }
                 }
             }
-            feeder.feed(bytes);
-            osc_live.record_output(bytes);
+            osc_live.feed_output(&mut feeder, bytes);
         };
         let bus = self.bus.clone();
         let exit_sid = sid.to_string();
@@ -1811,58 +1833,93 @@ mod tests {
     }
 
     #[test]
-    fn output_stream_replays_live_chunks_and_resets() {
+    fn output_stream_broadcasts_live_chunks_resizes_and_resets() {
         let mut stream = OutputStream::new();
-        stream.record_output(b"hello ");
-        stream.record_output(b"world");
+        let mut rx = stream.tx.subscribe();
 
-        let (snap, mut rx) = stream.subscribe();
-        assert_eq!(snap.seq, 2);
-        assert!(!snap.truncated);
-        assert_eq!(snap.replay, b"hello world");
+        stream.broadcast_output(b"hello ");
+        stream.broadcast_resize(135, 40);
+        stream.broadcast_reset(Some((120, 35)), b"fresh screen");
 
-        stream.record_output(b"!");
-        let chunk = rx.try_recv().expect("live chunk");
         assert_eq!(
-            chunk,
+            rx.try_recv().expect("output chunk"),
             TerminalStreamChunk {
-                seq: 3,
+                seq: 1,
                 reset: false,
-                bytes: b"!".to_vec(),
+                resize: None,
+                bytes: b"hello ".to_vec(),
             }
         );
-
-        stream.record_reset(b"fresh screen");
-        let reset_chunk = rx.try_recv().expect("reset chunk");
         assert_eq!(
-            reset_chunk,
+            rx.try_recv().expect("resize chunk"),
             TerminalStreamChunk {
-                seq: 4,
+                seq: 2,
+                reset: false,
+                resize: Some((135, 40)),
+                bytes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            rx.try_recv().expect("reset chunk"),
+            TerminalStreamChunk {
+                seq: 3,
                 reset: true,
+                resize: Some((120, 35)),
                 bytes: b"fresh screen".to_vec(),
             }
         );
-
-        let (snap2, _rx2) = stream.subscribe();
-        assert_eq!(snap2.seq, 4);
-        assert!(!snap2.truncated);
-        assert_eq!(snap2.replay, b"fresh screen");
     }
 
     #[test]
-    fn output_stream_caps_replay_buffer_and_marks_truncated() {
-        let mut stream = OutputStream::new();
-        let half = vec![b'a'; STREAM_REPLAY_LIMIT / 2 + 10];
-        stream.record_output(&half);
-        stream.record_output(&half);
+    fn live_terminal_subscribe_stream_emits_clean_vt_snapshot_after_resizes() {
+        struct NoopIo;
+        impl TermIo for NoopIo {
+            fn write(&self, _data: Vec<u8>) {}
+            fn resize(&self, _cols: u16, _rows: u16, _cw: u16, _ch: u16) {}
+        }
 
-        let (snap, _) = stream.subscribe();
-        assert_eq!(snap.replay.len(), STREAM_REPLAY_LIMIT);
-        assert!(snap.truncated);
+        let (backend, mut feeder) =
+            TerminalBackend::new(1, loom_term::noop_repaint(), Arc::new(NoopIo), false);
+        let live = LiveTerminal {
+            backend: Mutex::new(backend),
+            attached: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+            rex: None,
+            pty: Mutex::new(None),
+            program: Mutex::new(ProgramState::default()),
+            agent_seen: AtomicBool::new(false),
+            agent_probe_in_flight: AtomicBool::new(false),
+            agent_probe_last: Mutex::new(None),
+            stream: Mutex::new(OutputStream::new()),
+        };
 
-        stream.record_reset(b"clean");
-        let (snap_after_reset, _) = stream.subscribe();
-        assert!(!snap_after_reset.truncated);
-        assert_eq!(snap_after_reset.replay, b"clean");
+        // Feed output at width 50, resize to 100, feed more output.
+        feeder.resize(50, 10);
+        live.feed_output(&mut feeder, b"narrow line\r\n");
+        feeder.resize(100, 20);
+        live.feed_output(&mut feeder, b"\x1b[2;10Hwide text");
+
+        let (snap, mut rx) = live.subscribe_stream();
+        assert_eq!((snap.cols, snap.rows), (100, 20));
+        assert!(!snap.truncated);
+        assert_eq!(snap.seq, 2);
+
+        // Replaying the VT snapshot into a fresh terminal at (snap.cols, snap.rows)
+        // must match the live terminal's screen identically.
+        let (client_backend, mut client_feeder) =
+            TerminalBackend::new(2, loom_term::noop_repaint(), Arc::new(NoopIo), false);
+        client_feeder.resize(snap.cols as u16, snap.rows as u16);
+        client_feeder.feed(FULL_RESET);
+        client_feeder.feed(&snap.replay);
+        assert_eq!(
+            client_backend.screen_snapshot(),
+            live.backend.lock().unwrap().screen_snapshot()
+        );
+
+        // Subsequent live output arrives right after the snapshot's seq.
+        live.feed_output(&mut feeder, b"!");
+        let chunk = rx.try_recv().expect("live chunk");
+        assert_eq!(chunk.seq, 3);
+        assert_eq!(chunk.bytes, b"!");
     }
 }

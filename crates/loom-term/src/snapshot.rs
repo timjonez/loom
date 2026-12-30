@@ -156,3 +156,271 @@ pub(crate) fn snapshot<T>(term: &alacritty_terminal::Term<T>) -> ScreenSnapshot 
         remote_sized: false,
     }
 }
+
+const VT_SGR_MASK: Flags = Flags::BOLD
+    .union(Flags::DIM)
+    .union(Flags::ITALIC)
+    .union(Flags::UNDERLINE)
+    .union(Flags::DOUBLE_UNDERLINE)
+    .union(Flags::UNDERCURL)
+    .union(Flags::DOTTED_UNDERLINE)
+    .union(Flags::DASHED_UNDERLINE)
+    .union(Flags::INVERSE)
+    .union(Flags::HIDDEN)
+    .union(Flags::STRIKEOUT);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VtStyle {
+    fg: ansi::Color,
+    bg: ansi::Color,
+    flags: Flags,
+}
+
+impl Default for VtStyle {
+    fn default() -> Self {
+        Self {
+            fg: ansi::Color::Named(NamedColor::Foreground),
+            bg: ansi::Color::Named(NamedColor::Background),
+            flags: Flags::empty(),
+        }
+    }
+}
+
+fn push_sgr(out: &mut Vec<u8>, style: VtStyle) {
+    use std::io::Write;
+    if style == VtStyle::default() {
+        out.extend_from_slice(b"\x1b[0m");
+        return;
+    }
+    out.extend_from_slice(b"\x1b[0");
+    if style.flags.contains(Flags::BOLD) {
+        out.extend_from_slice(b";1");
+    }
+    if style.flags.contains(Flags::DIM) {
+        out.extend_from_slice(b";2");
+    }
+    if style.flags.contains(Flags::ITALIC) {
+        out.extend_from_slice(b";3");
+    }
+    if style.flags.contains(Flags::DOUBLE_UNDERLINE) {
+        out.extend_from_slice(b";4:2");
+    } else if style.flags.contains(Flags::UNDERCURL) {
+        out.extend_from_slice(b";4:3");
+    } else if style.flags.contains(Flags::DOTTED_UNDERLINE) {
+        out.extend_from_slice(b";4:4");
+    } else if style.flags.contains(Flags::DASHED_UNDERLINE) {
+        out.extend_from_slice(b";4:5");
+    } else if style.flags.contains(Flags::UNDERLINE) {
+        out.extend_from_slice(b";4");
+    }
+    if style.flags.contains(Flags::INVERSE) {
+        out.extend_from_slice(b";7");
+    }
+    if style.flags.contains(Flags::HIDDEN) {
+        out.extend_from_slice(b";8");
+    }
+    if style.flags.contains(Flags::STRIKEOUT) {
+        out.extend_from_slice(b";9");
+    }
+    match style.fg {
+        ansi::Color::Named(NamedColor::Foreground) => {}
+        ansi::Color::Named(n) => match n as u8 {
+            i @ 0..=7 => {
+                let _ = write!(out, ";{}", 30 + i);
+            }
+            i @ 8..=15 => {
+                let _ = write!(out, ";{}", 90 + (i - 8));
+            }
+            _ => {}
+        },
+        ansi::Color::Indexed(i) => {
+            let _ = write!(out, ";38;5;{i}");
+        }
+        ansi::Color::Spec(rgb) => {
+            let _ = write!(out, ";38;2;{};{};{}", rgb.r, rgb.g, rgb.b);
+        }
+    }
+    match style.bg {
+        ansi::Color::Named(NamedColor::Background) => {}
+        ansi::Color::Named(n) => match n as u8 {
+            i @ 0..=7 => {
+                let _ = write!(out, ";{}", 40 + i);
+            }
+            i @ 8..=15 => {
+                let _ = write!(out, ";{}", 100 + (i - 8));
+            }
+            _ => {}
+        },
+        ansi::Color::Indexed(i) => {
+            let _ = write!(out, ";48;5;{i}");
+        }
+        ansi::Color::Spec(rgb) => {
+            let _ = write!(out, ";48;2;{};{};{}", rgb.r, rgb.g, rgb.b);
+        }
+    }
+    out.push(b'm');
+}
+
+fn is_blank_cell(cell: &alacritty_terminal::term::cell::Cell) -> bool {
+    (cell.c == ' ' || cell.c == '\0' || cell.c == '\t')
+        && cell.zerowidth().is_none()
+        && cell.bg == ansi::Color::Named(NamedColor::Background)
+        && !cell
+            .flags
+            .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+}
+
+/// Serializes the terminal's current grid (plus up to `max_scrollback` history
+/// lines on the primary screen), cursor, and active modes into a clean VT
+/// escape stream that reproduces the exact state after a full reset (`RIS`) at
+/// the same `(cols, rows)`.
+pub(crate) fn vt_snapshot<T>(term: &alacritty_terminal::Term<T>, max_scrollback: usize) -> Vec<u8> {
+    use std::io::Write;
+
+    let grid = term.grid();
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    if cols == 0 || rows == 0 {
+        return Vec::new();
+    }
+
+    let mode = *term.mode();
+    let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+    let history = if alt_screen {
+        0
+    } else {
+        grid.history_size().min(max_scrollback)
+    };
+
+    let mut out = Vec::with_capacity((history + rows) * cols.min(128));
+    if alt_screen {
+        out.extend_from_slice(b"\x1b[?1049h");
+    }
+
+    let first_line = -(history as i32);
+    let last_line = rows as i32 - 1;
+    let default_style = VtStyle::default();
+    let mut cur_style = default_style;
+    let mut utf8_buf = [0u8; 4];
+
+    for line_idx in first_line..=last_line {
+        let row = &grid[Line(line_idx)];
+        let is_last = line_idx == last_line;
+        let wrapped = !is_last && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+
+        let end_col = if wrapped {
+            cols
+        } else {
+            let mut end = cols;
+            while end > 0 && is_blank_cell(&row[Column(end - 1)]) {
+                end -= 1;
+            }
+            end
+        };
+
+        for c in 0..end_col {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let style = VtStyle {
+                fg: cell.fg,
+                bg: cell.bg,
+                flags: cell.flags & VT_SGR_MASK,
+            };
+            if style != cur_style {
+                push_sgr(&mut out, style);
+                cur_style = style;
+            }
+            let ch = if cell.c == '\0' || cell.c == '\t' {
+                ' '
+            } else {
+                cell.c
+            };
+            out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+            if let Some(extra) = cell.zerowidth() {
+                for &zw in extra {
+                    out.extend_from_slice(zw.encode_utf8(&mut utf8_buf).as_bytes());
+                }
+            }
+        }
+
+        if !is_last && !wrapped {
+            // Reset SGR before newline so BCE doesn't paint the next row with
+            // the previous cell's background color.
+            if cur_style != default_style {
+                out.extend_from_slice(b"\x1b[0m");
+                cur_style = default_style;
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    if cur_style != default_style {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+
+    let cursor = grid.cursor.point;
+    let _ = write!(out, "\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1);
+
+    if !mode.contains(TermMode::SHOW_CURSOR) {
+        out.extend_from_slice(b"\x1b[?25l");
+    }
+    if !mode.contains(TermMode::LINE_WRAP) {
+        out.extend_from_slice(b"\x1b[?7l");
+    }
+    if !mode.contains(TermMode::ALTERNATE_SCROLL) {
+        out.extend_from_slice(b"\x1b[?1007l");
+    }
+    if mode.contains(TermMode::APP_CURSOR) {
+        out.extend_from_slice(b"\x1b[?1h");
+    }
+    if mode.contains(TermMode::APP_KEYPAD) {
+        out.extend_from_slice(b"\x1b=");
+    }
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
+    if mode.contains(TermMode::FOCUS_IN_OUT) {
+        out.extend_from_slice(b"\x1b[?1004h");
+    }
+    if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        out.extend_from_slice(b"\x1b[?1000h");
+    }
+    if mode.contains(TermMode::MOUSE_DRAG) {
+        out.extend_from_slice(b"\x1b[?1002h");
+    }
+    if mode.contains(TermMode::MOUSE_MOTION) {
+        out.extend_from_slice(b"\x1b[?1003h");
+    }
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        out.extend_from_slice(b"\x1b[?1005h");
+    }
+    if mode.contains(TermMode::SGR_MOUSE) {
+        out.extend_from_slice(b"\x1b[?1006h");
+    }
+
+    let mut kitty_flags: u8 = 0;
+    if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        kitty_flags |= 1;
+    }
+    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+        kitty_flags |= 2;
+    }
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        kitty_flags |= 4;
+    }
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        kitty_flags |= 8;
+    }
+    if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        kitty_flags |= 16;
+    }
+    if kitty_flags != 0 {
+        let _ = write!(out, "\x1b[>{kitty_flags}u");
+    }
+
+    out
+}

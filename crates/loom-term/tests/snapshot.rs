@@ -48,3 +48,60 @@ fn snapshot_serializes_compactly() {
     let json = serde_json::to_string(&backend.screen_snapshot()).unwrap();
     assert!(json.contains(r#"{"text":"hi"}"#), "{json}");
 }
+
+#[test]
+fn vt_snapshot_roundtrips_screen_scrollback_styles_and_modes() {
+    let (mut src, mut src_feeder) = backend();
+    src_feeder.resize(40, 6);
+
+    // Emit scrollback, styles, colors, wrapped lines, then resize and emit more.
+    for i in 0..10 {
+        src_feeder.feed(format!("history line {i}\r\n").as_bytes());
+    }
+    src_feeder.feed(
+        b"\x1b[1;38;2;255;128;0mbold orange\x1b[0m \x1b[48;5;24;37mbg256\x1b[0m\r\n",
+    );
+    // Long line that wraps across 40 cols.
+    src_feeder.feed(b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
+    src_feeder.feed(b"\x1b[7minverse\x1b[0m\x1b[?2004h\x1b[?1006h\x1b[?25l");
+
+    // Resize mid-session (simulating phone/fullscreen resize) and draw at new width.
+    src_feeder.resize(50, 8);
+    src_feeder.feed(b"\x1b[2;5Hafter resize");
+
+    let vt = src.vt_snapshot(500);
+    let (cols, rows) = src.dimensions();
+
+    let (mut dst, mut dst_feeder) = backend();
+    dst_feeder.resize(cols as u16, rows as u16);
+    dst_feeder.feed(b"\x1bc");
+    dst_feeder.feed(&vt);
+
+    assert_eq!(dst.screen_snapshot(), src.screen_snapshot());
+    assert_eq!(dst.text_tail(500), src.text_tail(500));
+    assert_eq!(
+        dst.sync().terminal_mode,
+        src.sync().terminal_mode,
+        "terminal modes should roundtrip"
+    );
+}
+
+#[test]
+fn vt_snapshot_roundtrips_alt_screen_tui() {
+    let (mut src, mut src_feeder) = backend();
+    src_feeder.resize(30, 5);
+    src_feeder.feed(b"primary line\r\n");
+    src_feeder.feed(b"\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[32mTUI Header\x1b[0m");
+    src_feeder.feed(b"\x1b[5;1HStatus bar\x1b[3;10H\x1b[?1002h\x1b[?1006h");
+
+    let vt = src.vt_snapshot(500);
+    let (cols, rows) = src.dimensions();
+
+    let (mut dst, mut dst_feeder) = backend();
+    dst_feeder.resize(cols as u16, rows as u16);
+    dst_feeder.feed(b"\x1bc");
+    dst_feeder.feed(&vt);
+
+    assert_eq!(dst.screen_snapshot(), src.screen_snapshot());
+    assert_eq!(dst.sync().terminal_mode, src.sync().terminal_mode);
+}
