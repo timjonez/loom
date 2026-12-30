@@ -1686,7 +1686,39 @@ impl LoomApp {
         self.focus_terminal = true;
         self.manager.reclaim_remote_size(sid);
         if let Some(server_key) = self.session_server.get(sid).cloned() {
+            self.unsubscribe_remote_terminals_except(Some((&server_key, sid)));
             self.ensure_remote_terminal_subscribed(&server_key, sid);
+        } else {
+            self.unsubscribe_remote_terminals_except(None);
+        }
+    }
+
+    fn unsubscribe_remote_terminals_except(&self, keep: Option<(&str, &str)>) {
+        let removed: Vec<(String, String)> = {
+            let mut map = self.remote_terminals.lock().expect("remote terminals lock");
+            let to_remove: Vec<(String, String)> = map
+                .keys()
+                .filter(|(sk, sid)| {
+                    keep.is_none_or(|(k_sk, k_sid)| sk.as_str() != k_sk || sid.as_str() != k_sid)
+                })
+                .cloned()
+                .collect();
+            for key in &to_remove {
+                map.remove(key);
+            }
+            to_remove
+        };
+        for (sk, sid) in removed {
+            let pool = self.pool.clone();
+            self.runtime.spawn(async move {
+                let _: anyhow::Result<serde_json::Value> = pool
+                    .call(
+                        &sk,
+                        "terminal.stream.unsubscribe",
+                        &serde_json::json!({"session_id": sid}),
+                    )
+                    .await;
+            });
         }
     }
 
@@ -1786,7 +1818,6 @@ impl LoomApp {
                                 .cloned()
                         {
                             term.apply_init(init.cols, init.rows, init.remote_sized, &bytes);
-                            ctx.request_repaint();
                         }
                     }
                     Ok(ServerEvent::TerminalBytes { server_key, chunk }) => {
@@ -1799,7 +1830,6 @@ impl LoomApp {
                                 .cloned()
                         {
                             term.apply_bytes(chunk.reset, &bytes);
-                            ctx.request_repaint();
                         }
                     }
                     Ok(ServerEvent::TerminalClosed {
@@ -1957,6 +1987,7 @@ impl LoomApp {
     pub fn close_workstream(&mut self) {
         self.open_workstream_id = None;
         self.session_fullscreen = false;
+        self.unsubscribe_remote_terminals_except(None);
     }
 
     /// Pending agent questions raised by one session, oldest first.

@@ -1,9 +1,10 @@
-use alacritty_terminal::index::Point as TerminalGridPoint;
+use alacritty_terminal::index::{Column, Line, Point as TerminalGridPoint};
 use alacritty_terminal::term::cell;
 use alacritty_terminal::term::{ClipboardType, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use egui::epaint::RectShape;
-use egui::{CornerRadius, Key};
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, CornerRadius, Key};
 use egui::Modifiers;
 use egui::MouseWheelUnit;
 use egui::Shape;
@@ -31,6 +32,16 @@ enum InputAction {
     Ignore,
 }
 
+#[derive(Clone, PartialEq)]
+struct RenderCacheKey {
+    generation: u64,
+    rect: Rect,
+    global_bg: Color32,
+    default_fg: Color32,
+    font_size_bits: u32,
+    hover_active: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct TerminalViewState {
     is_dragged: bool,
@@ -49,6 +60,9 @@ pub struct TerminalViewState {
     /// resulting `Event::Paste` unconditionally or falls back to
     /// `on_empty_paste` (image paste) if the clipboard held no text.
     pending_paste: Option<(u64, Modifiers)>,
+    /// Cached terminal shapes for unchanged frames (avoids rebuilding galleys
+    /// and iterating cells on idle/unrelated UI repaints).
+    cached_render: Option<(RenderCacheKey, Vec<Shape>)>,
 }
 
 /// Formats pasted text for the terminal, wrapping it in bracketed-paste escape
@@ -451,119 +465,302 @@ impl<'a> TerminalView<'a> {
         let cell_width = content.terminal_size.cell_width as f32;
         let global_bg =
             self.theme.get_color(Color::Named(NamedColor::Background));
+        let default_fg =
+            self.theme.get_color(Color::Named(NamedColor::Foreground));
+        let font_id = self.font.font_type();
+        let hover_active = content.hovered_hyperlink.as_ref().is_some_and(|r| {
+            r.contains(&state.current_mouse_position_on_grid)
+        });
+        let cache_key = RenderCacheKey {
+            generation: content.generation,
+            rect: layout.rect,
+            global_bg,
+            default_fg,
+            font_size_bits: font_id.size.to_bits(),
+            hover_active,
+        };
 
-        let mut shapes = vec![Shape::Rect(RectShape::filled(
+        if let Some((cached_key, cached_shapes)) = &state.cached_render
+            && *cached_key == cache_key
+        {
+            painter.extend(cached_shapes.clone());
+            return;
+        }
+
+        let rows = content.grid.rows;
+        let cols = content.grid.cols;
+        let display_offset = content.grid.display_offset as i32;
+        let cursor_point = content.grid.cursor_point;
+        let is_app_cursor_mode =
+            content.terminal_mode.contains(TermMode::APP_CURSOR);
+
+        let mut shapes = Vec::with_capacity(rows * 2 + 4);
+        let mut fg_shapes = Vec::with_capacity(rows * 2);
+        shapes.push(Shape::Rect(RectShape::filled(
             Rect::from_min_max(layout_min, layout_max),
             CornerRadius::ZERO,
             global_bg,
-        ))];
+        )));
 
-        for indexed in content.grid.display_iter() {
-            let flags = indexed.cell.flags;
-            let is_wide_char_spacer =
-                flags.contains(cell::Flags::WIDE_CHAR_SPACER);
-            if is_wide_char_spacer {
-                continue;
-            }
+        painter.fonts_mut(|fonts| {
+            let glyph_width = fonts.glyph_width(&font_id, 'm');
+            let extra_letter_spacing = cell_width - glyph_width;
+            let mut ascii_buf = String::with_capacity(cols);
 
-            let is_app_cursor_mode =
-                content.terminal_mode.contains(TermMode::APP_CURSOR);
-            let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
-            let is_inverse = flags.contains(cell::Flags::INVERSE);
-            let is_dim =
-                flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD);
-            let is_selected = content
-                .selectable_range
-                .is_some_and(|r| r.contains(indexed.point));
-            let is_hovered_hyperling =
-                content.hovered_hyperlink.as_ref().is_some_and(|r| {
-                    r.contains(&indexed.point)
-                        && r.contains(&state.current_mouse_position_on_grid)
-                });
+            for r in 0..rows {
+                let grid_line = Line(r as i32 - display_offset);
+                let y = layout_min.y + (cell_height * r as f32);
 
-            let x = layout_min.x + (cell_width * indexed.point.column.0 as f32);
-            let line_num =
-                indexed.point.line.0 + content.grid.display_offset() as i32;
-            let y = layout_min.y + (cell_height * line_num as f32);
+                // Coalesced background run on this row.
+                let mut bg_run: Option<(f32, f32, Color32)> = None;
+                // Coalesced hovered-hyperlink underline run on this row.
+                let mut link_run: Option<(f32, f32, Color32)> = None;
+                // Contiguous ASCII text run on this row with uniform fg.
+                let mut text_run_start_x = 0.0_f32;
+                let mut text_run_fg = Color32::TRANSPARENT;
+                ascii_buf.clear();
 
-            let mut fg = self.theme.get_color(indexed.fg);
-            let mut bg = self.theme.get_color(indexed.bg);
-            let cell_width = if is_wide_char {
-                cell_width * 2.0
-            } else {
-                cell_width
-            };
+                let flush_text = |fonts: &mut egui::epaint::FontsView<'_>,
+                                  buf: &mut String,
+                                  start_x: f32,
+                                  fg: Color32,
+                                  out: &mut Vec<Shape>| {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        buf,
+                        0.0,
+                        TextFormat {
+                            font_id: font_id.clone(),
+                            color: fg,
+                            extra_letter_spacing,
+                            ..Default::default()
+                        },
+                    );
+                    let galley = fonts.layout_job(job);
+                    out.push(Shape::galley(
+                        Pos2::new(start_x, y),
+                        galley,
+                        Color32::TRANSPARENT,
+                    ));
+                    buf.clear();
+                };
 
-            if is_dim {
-                fg = fg.linear_multiply(0.7);
-            }
+                for c in 0..cols {
+                    let cell = content.grid.cell(r, c);
+                    let flags = cell.flags;
+                    if flags.contains(cell::Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
 
-            if is_inverse || is_selected {
-                std::mem::swap(&mut fg, &mut bg);
-            }
+                    let point = TerminalGridPoint::new(grid_line, Column(c));
+                    let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
+                    let is_inverse = flags.contains(cell::Flags::INVERSE);
+                    let is_dim = flags
+                        .intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD);
+                    let is_selected = content
+                        .selectable_range
+                        .is_some_and(|range| range.contains(point));
+                    let is_hovered_hyperlink = hover_active
+                        && content
+                            .hovered_hyperlink
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&point));
 
-            if global_bg != bg {
-                shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        // + 1.0 is to fill grid border
-                        Vec2::new(cell_width + 1., cell_height + 1.),
-                    ),
-                    CornerRadius::ZERO,
-                    bg,
-                )));
-            }
+                    let x = layout_min.x + (cell_width * c as f32);
+                    let cw = if is_wide_char {
+                        cell_width * 2.0
+                    } else {
+                        cell_width
+                    };
 
-            // Handle hovered hyperlink underline
-            if is_hovered_hyperling {
-                let underline_height = y + cell_height;
-                shapes.push(Shape::LineSegment {
-                    points: [
-                        Pos2::new(x, underline_height),
-                        Pos2::new(x + cell_width, underline_height),
-                    ],
-                    stroke: Stroke::new(cell_height * 0.15, fg),
-                });
-            }
+                    let mut fg = self.theme.get_color(cell.fg);
+                    let mut bg = self.theme.get_color(cell.bg);
 
-            // Handle cursor rendering
-            if content.grid.cursor.point == indexed.point {
-                let cursor_color = self.theme.get_color(content.cursor.fg);
-                shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        Vec2::new(cell_width, cell_height),
-                    ),
-                    CornerRadius::default(),
-                    cursor_color,
-                )));
-            }
+                    if is_dim {
+                        fg = fg.linear_multiply(0.7);
+                    }
+                    if is_inverse || is_selected {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
 
-            // Draw text content
-            if indexed.c != ' ' && indexed.c != '\t' {
-                if content.grid.cursor.point == indexed.point
-                    && is_app_cursor_mode
-                {
-                    std::mem::swap(&mut fg, &mut bg);
+                    // Background run coalescing (always painted behind text).
+                    if bg != global_bg {
+                        match &mut bg_run {
+                            Some((rx, rw, rbg))
+                                if *rbg == bg
+                                    && (*rx + *rw - x).abs() < 0.5 =>
+                            {
+                                *rw += cw;
+                            }
+                            other => {
+                                if let Some((rx, rw, rbg)) = other.take() {
+                                    shapes.push(Shape::Rect(
+                                        RectShape::filled(
+                                            Rect::from_min_size(
+                                                Pos2::new(rx, y),
+                                                Vec2::new(
+                                                    rw + 1.0,
+                                                    cell_height + 1.0,
+                                                ),
+                                            ),
+                                            CornerRadius::ZERO,
+                                            rbg,
+                                        ),
+                                    ));
+                                }
+                                *other = Some((x, cw, bg));
+                            }
+                        }
+                    } else if let Some((rx, rw, rbg)) = bg_run.take() {
+                        shapes.push(Shape::Rect(RectShape::filled(
+                            Rect::from_min_size(
+                                Pos2::new(rx, y),
+                                Vec2::new(rw + 1.0, cell_height + 1.0),
+                            ),
+                            CornerRadius::ZERO,
+                            rbg,
+                        )));
+                    }
+
+                    // Hovered hyperlink underline coalescing.
+                    if is_hovered_hyperlink {
+                        match &mut link_run {
+                            Some((lx, lw, lfg))
+                                if *lfg == fg
+                                    && (*lx + *lw - x).abs() < 0.5 =>
+                            {
+                                *lw += cw;
+                            }
+                            other => {
+                                if let Some((lx, lw, lfg)) = other.take() {
+                                    let uy = y + cell_height;
+                                    fg_shapes.push(Shape::LineSegment {
+                                        points: [
+                                            Pos2::new(lx, uy),
+                                            Pos2::new(lx + lw, uy),
+                                        ],
+                                        stroke: Stroke::new(
+                                            cell_height * 0.15,
+                                            lfg,
+                                        ),
+                                    });
+                                }
+                                *other = Some((x, cw, fg));
+                            }
+                        }
+                    } else if let Some((lx, lw, lfg)) = link_run.take() {
+                        let uy = y + cell_height;
+                        fg_shapes.push(Shape::LineSegment {
+                            points: [Pos2::new(lx, uy), Pos2::new(lx + lw, uy)],
+                            stroke: Stroke::new(cell_height * 0.15, lfg),
+                        });
+                    }
+
+                    // Cursor rectangle (painted behind cursor text).
+                    let is_cursor = cursor_point == point;
+                    if is_cursor {
+                        let cursor_color =
+                            self.theme.get_color(content.cursor.fg);
+                        shapes.push(Shape::Rect(RectShape::filled(
+                            Rect::from_min_size(
+                                Pos2::new(x, y),
+                                Vec2::new(cw, cell_height),
+                            ),
+                            CornerRadius::default(),
+                            cursor_color,
+                        )));
+                    }
+
+                    // Text rendering: batch contiguous printable ASCII runs
+                    // with uniform fg into a single galley; draw non-ASCII /
+                    // wide / cursor-inverted cells individually.
+                    let ch = cell.c;
+                    if ch == ' ' || ch == '\t' || ch == '\0' {
+                        flush_text(
+                            fonts,
+                            &mut ascii_buf,
+                            text_run_start_x,
+                            text_run_fg,
+                            &mut fg_shapes,
+                        );
+                        continue;
+                    }
+
+                    if is_cursor && is_app_cursor_mode {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+
+                    if !is_wide_char && ch.is_ascii_graphic() {
+                        if ascii_buf.is_empty() {
+                            text_run_start_x = x;
+                            text_run_fg = fg;
+                        } else if text_run_fg != fg {
+                            flush_text(
+                                fonts,
+                                &mut ascii_buf,
+                                text_run_start_x,
+                                text_run_fg,
+                                &mut fg_shapes,
+                            );
+                            text_run_start_x = x;
+                            text_run_fg = fg;
+                        }
+                        ascii_buf.push(ch);
+                    } else {
+                        flush_text(
+                            fonts,
+                            &mut ascii_buf,
+                            text_run_start_x,
+                            text_run_fg,
+                            &mut fg_shapes,
+                        );
+                        fg_shapes.push(Shape::text(
+                            fonts,
+                            Pos2 {
+                                x: x + (cw / 2.0),
+                                y,
+                            },
+                            Align2::CENTER_TOP,
+                            ch,
+                            font_id.clone(),
+                            fg,
+                        ));
+                    }
                 }
 
-                painter.fonts_mut(|fonts| {
-                    shapes.push(Shape::text(
-                        fonts,
-                        Pos2 {
-                            x: x + (cell_width / 2.0),
-                            y,
-                        },
-                        Align2::CENTER_TOP,
-                        indexed.c,
-                        self.font.font_type(),
-                        fg,
-                    ));
-                });
+                flush_text(
+                    fonts,
+                    &mut ascii_buf,
+                    text_run_start_x,
+                    text_run_fg,
+                    &mut fg_shapes,
+                );
+                if let Some((rx, rw, rbg)) = bg_run.take() {
+                    shapes.push(Shape::Rect(RectShape::filled(
+                        Rect::from_min_size(
+                            Pos2::new(rx, y),
+                            Vec2::new(rw + 1.0, cell_height + 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        rbg,
+                    )));
+                }
+                if let Some((lx, lw, lfg)) = link_run.take() {
+                    let uy = y + cell_height;
+                    fg_shapes.push(Shape::LineSegment {
+                        points: [Pos2::new(lx, uy), Pos2::new(lx + lw, uy)],
+                        stroke: Stroke::new(cell_height * 0.15, lfg),
+                    });
+                }
             }
-        }
+        });
 
-        painter.extend(shapes);
+        shapes.extend(fg_shapes);
+        painter.extend(shapes.clone());
+        state.cached_render = Some((cache_key, shapes));
     }
 }
 
