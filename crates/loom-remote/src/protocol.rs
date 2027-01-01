@@ -49,6 +49,32 @@ pub struct ResizeParams {
     pub rows: u16,
 }
 
+fn default_scrollback_limit() -> usize {
+    200
+}
+
+/// `terminal.scrollback`: request a page of scrollback history lines above the
+/// visible screen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollbackParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_scrollback_limit")]
+    pub limit: usize,
+}
+
+/// Maximum number of scrollback lines returned per `terminal.scrollback` call.
+pub const MAX_SCROLLBACK_LIMIT: usize = 500;
+
+/// `terminal.scroll`: forward a vertical scroll gesture (positive = up,
+/// negative = down) to a program using mouse reporting or alternate scroll.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollParams {
+    pub session_id: String,
+    pub lines: i32,
+}
+
 /// The sizes a phone may ask for; anything outside is clamped.
 pub const RESIZE_COLS: std::ops::RangeInclusive<u16> = 20..=500;
 pub const RESIZE_ROWS: std::ops::RangeInclusive<u16> = 5..=300;
@@ -107,6 +133,12 @@ pub struct TerminalFrame {
     /// A phone holds the terminal's size (see `terminal.resize`). It goes
     /// back to false when that's released or the desktop takes it back.
     pub remote_sized: bool,
+    /// Scrollback history lines available above the visible screen.
+    #[serde(default)]
+    pub history_lines: usize,
+    /// True when the program running in the terminal handles scroll events itself.
+    #[serde(default)]
+    pub mouse_scroll: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,7 +197,14 @@ pub fn diff_frame(
         .filter(|(i, line)| full || prev.and_then(|p| p.lines.get(*i)) != Some(*line))
         .map(|(row, line)| FrameLine { row, line: line.clone() })
         .collect();
-    if !full && lines.is_empty() && prev.is_some_and(|p| p.cursor == next.cursor) {
+    if !full
+        && lines.is_empty()
+        && prev.is_some_and(|p| {
+            p.cursor == next.cursor
+                && p.history_lines == next.history_lines
+                && p.mouse_scroll == next.mouse_scroll
+        })
+    {
         return None;
     }
     Some(TerminalFrame {
@@ -178,6 +217,8 @@ pub fn diff_frame(
         cursor: next.cursor,
         lines,
         remote_sized: next.remote_sized,
+        history_lines: next.history_lines,
+        mouse_scroll: next.mouse_scroll,
     })
 }
 
@@ -200,6 +241,8 @@ mod tests {
                 })
                 .collect(),
             remote_sized: false,
+            history_lines: 0,
+            mouse_scroll: false,
         }
     }
 
@@ -250,5 +293,22 @@ mod tests {
         let f = diff_frame("s", None, &snap(&["hi"], 0)).unwrap();
         let json = serde_json::to_value(&f.lines[0]).unwrap();
         assert_eq!(json, serde_json::json!({"row": 0, "spans": [{"text": "hi"}]}));
+    }
+
+    #[test]
+    fn history_or_mouse_scroll_change_emits_delta_frame() {
+        let a = snap(&["a"], 0);
+        let mut b = a.clone();
+        b.history_lines = 12;
+        let f = diff_frame("s", Some(&a), &b).unwrap();
+        assert!(!f.full);
+        assert!(f.lines.is_empty());
+        assert_eq!(f.history_lines, 12);
+
+        let mut c = b.clone();
+        c.mouse_scroll = true;
+        let f2 = diff_frame("s", Some(&b), &c).unwrap();
+        assert!(!f2.full);
+        assert!(f2.mouse_scroll);
     }
 }

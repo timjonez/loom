@@ -121,6 +121,11 @@ Call `terminal.stream.unsubscribe {session_id}` to stop the stream. The same met
 
 This fails with `session <id> has no live terminal` when the session isn't running. Start it with `session.launch`, then subscribe again. While subscribed, the server sends `terminal.frame` at most every 80 ms, and only when the screen changed. `terminal.unsubscribe {session_id}` stops the stream. A client can subscribe to several sessions at once.
 
+### Scrolling and scrollback
+
+- `terminal.scrollback {session_id, offset?, limit?}` returns up to `limit` (default 200, max 500) styled scrollback lines starting `offset` lines above the visible screen (`offset: 0` ends at the line immediately above row 0), ordered oldest first: `{"total": 412, "offset": 0, "lines": [{"spans": [...]}]}`. Returns an empty list in alternate screen mode.
+- `terminal.scroll {session_id, lines}` forwards a vertical scroll gesture (`lines > 0` scrolls up, `lines < 0` scrolls down, clamped to ±50) to a program that accepts mouse wheel or alternate-scroll input (indicated by `mouse_scroll: true` on `terminal.frame`). It does not disturb the desktop's normal-screen scroll position.
+
 ### Sizing the terminal for a phone
 
 A session has one terminal, sized by the desktop. A phone can borrow it:
@@ -181,12 +186,15 @@ Only for subscribed sessions.
   "session_id": "0193…", "full": true, "cols": 120, "rows": 40,
   "fg": 14211288, "bg": 1579032,
   "cursor": {"row": 39, "col": 2, "visible": true}, "remote_sized": false,
+  "history_lines": 128, "mouse_scroll": false,
   "lines": [{"row": 0, "spans": [{"text": "$ ", "fg": 5294200}, {"text": "cargo test", "style": 1}]}]
 }
 ```
 
 - The first frame after each subscribe, and every frame after a resize, has `full: true` and carries every row. Later frames carry only the rows that changed, and those replace the whole row.
 - `remote_sized` is true while a phone holds the terminal's size (see above).
+- `history_lines` is the number of scrollback lines available above row 0 (0 in alternate screen).
+- `mouse_scroll` is true when the running program handles scroll gestures itself (mouse reporting or alternate-scroll in alternate screen).
 - Colours are `0xRRGGBB` integers. A span without `fg` or `bg` uses the frame's default.
 - `style` is a bit set: 1 bold, 2 italic, 4 underline, 8 inverse, 16 dim, 32 strikethrough. A span with no style omits it.
 

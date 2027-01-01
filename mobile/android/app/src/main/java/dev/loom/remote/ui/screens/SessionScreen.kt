@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +75,7 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
     val sessions by container.repository.sessions.collectAsStateWithLifecycle()
     val session = sessions.firstOrNull { it.id == sessionId }
     val screen by vm.screen.collectAsStateWithLifecycle()
+    val scrollback by vm.scrollback.collectAsStateWithLifecycle()
     val availability by vm.availability.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val fitToPhone by vm.fitToPhone.collectAsStateWithLifecycle()
@@ -86,6 +88,7 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
+    var scrollToBottomSignal by remember { mutableLongStateOf(0L) }
 
     DisposableEffect(sessionId) {
         container.viewingSessionId.value = sessionId
@@ -173,11 +176,23 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
                         action = { Button(onClick = { vm.start() }, enabled = !busy) { Text("Start session") } },
                     )
                 }
-                TerminalAvailability.Live -> TerminalView(screen, vm::viewport, Modifier.weight(1f).fillMaxWidth())
+                TerminalAvailability.Live -> TerminalView(
+                    screen = screen,
+                    scrollback = scrollback,
+                    onViewport = vm::viewport,
+                    onLoadMoreScrollback = vm::loadMoreScrollback,
+                    onScrollPositionChanged = vm::onScrollPositionChanged,
+                    onRemoteScroll = vm::remoteScroll,
+                    scrollToBottomSignal = scrollToBottomSignal,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
             }
             HorizontalDivider()
             val live = availability == TerminalAvailability.Live
-            KeyBar(enabled = live && !locked, onKey = vm::key)
+            KeyBar(enabled = live && !locked, onKey = {
+                scrollToBottomSignal += 1
+                vm.key(it)
+            })
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -196,6 +211,7 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = {
                         if (canSend) {
+                            scrollToBottomSignal += 1
                             vm.send(draft)
                             draft = ""
                         }
@@ -203,6 +219,7 @@ fun SessionScreen(sessionId: String, onBack: () -> Unit) {
                 )
                 IconButton(
                     onClick = {
+                        scrollToBottomSignal += 1
                         vm.send(draft)
                         draft = ""
                     },

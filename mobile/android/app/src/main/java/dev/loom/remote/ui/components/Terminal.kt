@@ -6,22 +6,39 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.Icon
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -39,8 +56,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.loom.remote.data.ScreenSpan
+import dev.loom.remote.data.ScrollbackState
 import dev.loom.remote.data.SpanStyle
 import dev.loom.remote.data.TerminalScreen
+import kotlin.math.abs
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 private fun rgb(c: Int): Color = Color(0xFF000000.toInt() or c)
 
@@ -89,6 +110,7 @@ const val READABLE_SP = 12.5f
 private const val MAX_SP = 24f
 private const val MIN_SP = 3f
 private const val LINE_HEIGHT = 1.18f
+private const val LOAD_MORE_THRESHOLD = 30
 
 /**
  * The columns and rows that fit [widthPx] x [heightPx] at [fontPx], where one
@@ -102,16 +124,26 @@ fun cellsThatFit(widthPx: Float, heightPx: Float, fontPx: Float, cellPerFontPx: 
 }
 
 /**
- * Draws a session's screen fit to the width, and reports through [onViewport]
- * how many cells would fit at a readable size so the terminal can be sized for
- * the phone. Pinch or double-tap to zoom in; the view then scrolls both ways
- * and follows the cursor.
+ * Draws a session's screen and scrollback history fit to the width, and reports
+ * through [onViewport] how many cells would fit at a readable size so the
+ * terminal can be sized for the phone. Scroll up to read scrollback (or to send
+ * wheel events to mouse/alt-screen programs); pinch or double-tap to zoom in.
  */
 @Composable
-fun TerminalView(screen: TerminalScreen, onViewport: (cols: Int, rows: Int) -> Unit, modifier: Modifier = Modifier) {
+fun TerminalView(
+    screen: TerminalScreen,
+    scrollback: ScrollbackState,
+    onViewport: (cols: Int, rows: Int) -> Unit,
+    onLoadMoreScrollback: () -> Unit,
+    onScrollPositionChanged: (atBottom: Boolean) -> Unit,
+    onRemoteScroll: (lines: Int) -> Unit,
+    scrollToBottomSignal: Long = 0L,
+    modifier: Modifier = Modifier,
+) {
     val bg = rgb(screen.bg)
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     // Width of one monospace cell, as a fraction of the font size.
     val cellPerFontPx = remember(measurer, density) {
         val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 100.sp)
@@ -119,6 +151,9 @@ fun TerminalView(screen: TerminalScreen, onViewport: (cols: Int, rows: Int) -> U
         with(density) { (w / 10f) / 100.sp.toPx() }
     }
     val report by rememberUpdatedState(onViewport)
+    val loadMore by rememberUpdatedState(onLoadMoreScrollback)
+    val reportScrollPosition by rememberUpdatedState(onScrollPositionChanged)
+    val sendRemoteScroll by rememberUpdatedState(onRemoteScroll)
 
     BoxWithConstraints(modifier.background(bg)) {
         val padding = 4.dp
@@ -145,27 +180,122 @@ fun TerminalView(screen: TerminalScreen, onViewport: (cols: Int, rows: Int) -> U
             color = rgb(screen.fg),
         )
 
-        val vertical = rememberScrollState()
+        val listState = rememberLazyListState()
         val horizontal = rememberScrollState()
         val cellPx = fontSp * spPx * cellPerFontPx
         val linePx = fontSp * LINE_HEIGHT * spPx
-        LaunchedEffect(screen.version, fontSp) {
-            val c = screen.cursor
-            if (!c.visible) return@LaunchedEffect
-            // Keep the cursor in view, as a terminal follows its output.
-            val y = c.row * linePx
-            if (y < vertical.value || y + linePx > vertical.value + heightPx) {
-                vertical.scrollTo((y + linePx - heightPx / 2).toInt().coerceAtLeast(0))
-            }
-            val x = c.col * cellPx
+        val contentWidthDp = maxOf(
+            maxWidth,
+            with(density) { (screen.cols * cellPx).toDp() + padding * 2 },
+        )
+
+        val historyCount = scrollback.lines.size
+        val totalLines = historyCount + screen.lines.size
+        var followingBottom by remember { mutableStateOf(true) }
+        val latestMouseScroll by rememberUpdatedState(screen.mouseScroll)
+        val latestLinePx by rememberUpdatedState(linePx)
+
+        // Notify the ViewModel when the user leaves or returns to the live bottom.
+        LaunchedEffect(followingBottom) { reportScrollPosition(followingBottom) }
+
+        // Keep the live bottom in view while following, without fighting manual scrolls.
+        LaunchedEffect(screen.version, historyCount, fontSp, followingBottom) {
+            if (!followingBottom || totalLines == 0) return@LaunchedEffect
+            listState.scrollToItem(totalLines - 1)
+        }
+
+        // Only follow horizontal cursor motion when following and the cursor column changes.
+        LaunchedEffect(screen.cursor.col, screen.cursor.visible, fontSp) {
+            if (!followingBottom || !screen.cursor.visible) return@LaunchedEffect
+            val x = screen.cursor.col * cellPx
             if (x < horizontal.value || x + cellPx > horizontal.value + widthPx) {
                 horizontal.scrollTo((x - widthPx / 2).toInt().coerceAtLeast(0))
             }
         }
 
+        // Jump back to bottom when the user sends input or presses a key.
+        LaunchedEffect(scrollToBottomSignal) {
+            if (scrollToBottomSignal > 0L && totalLines > 0) {
+                followingBottom = true
+                listState.scrollToItem(totalLines - 1)
+            }
+        }
+
+        // Preserve exact visual position when older scrollback lines are prepended.
+        LaunchedEffect(scrollback.prependedGeneration) {
+            if (scrollback.prependedGeneration > 0L && scrollback.lastPrependedCount > 0) {
+                listState.scrollToItem(
+                    listState.firstVisibleItemIndex + scrollback.lastPrependedCount,
+                    listState.firstVisibleItemScrollOffset,
+                )
+            }
+        }
+
+        // Re-engage auto-follow once a user fling settles at the bottom.
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+                .distinctUntilChanged()
+                .collect { (inProgress, canForward) ->
+                    if (!inProgress && !canForward) {
+                        followingBottom = true
+                    }
+                }
+        }
+
+        // Load older scrollback pages as the user approaches the top of loaded history.
+        LaunchedEffect(listState, scrollback.hasMore, scrollback.loading) {
+            snapshotFlow { listState.firstVisibleItemIndex }
+                .distinctUntilChanged()
+                .collect { firstVisible ->
+                    if (!followingBottom && firstVisible < LOAD_MORE_THRESHOLD && scrollback.hasMore && !scrollback.loading) {
+                        loadMore()
+                    }
+                }
+        }
+
+        val nestedScrollConnection = remember(listState) {
+            var remoteScrollAccum = 0f
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (source == NestedScrollSource.UserInput) {
+                        if (available.y > 0f && listState.canScrollBackward) {
+                            // User is dragging down to scroll up into older lines.
+                            followingBottom = false
+                        } else if (available.y < 0f && !listState.canScrollForward) {
+                            followingBottom = true
+                        }
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source == NestedScrollSource.UserInput && latestMouseScroll && available.y != 0f) {
+                        remoteScrollAccum += available.y
+                        val step = (latestLinePx * 1.25f).coerceAtLeast(16f)
+                        if (abs(remoteScrollAccum) >= step) {
+                            val lines = (remoteScrollAccum / step).toInt()
+                            remoteScrollAccum -= lines * step
+                            sendRemoteScroll(lines)
+                        }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+            }
+        }
+
+        val showJumpToBottom by remember {
+            derivedStateOf { !followingBottom && listState.canScrollForward }
+        }
+
         val zoomRange by rememberUpdatedState(1f..maxZoom)
         val doubleTapZoom = (READABLE_SP / fitSp).coerceAtLeast(1.8f).coerceAtMost(maxZoom)
-        Column(
+
+        Box(
             Modifier
                 .fillMaxSize()
                 // Pinches are taken before the scroll containers see them.
@@ -187,17 +317,54 @@ fun TerminalView(screen: TerminalScreen, onViewport: (cols: Int, rows: Int) -> U
                 .pointerInput(doubleTapZoom) {
                     detectTapGestures(onDoubleTap = { zoom = if (zoom > 1.05f) 1f else doubleTapZoom })
                 }
-                .verticalScroll(vertical)
-                .horizontalScroll(horizontal)
-                .padding(padding)
-                .semantics { contentDescription = "Terminal screen. Pinch or double-tap to zoom." },
+                .nestedScroll(nestedScrollConnection)
+                .semantics { contentDescription = "Terminal screen. Scroll up for history, pinch or double-tap to zoom." },
         ) {
-            screen.lines.forEachIndexed { row, spans ->
-                val cursorCol = screen.cursor.col.takeIf { screen.cursor.visible && screen.cursor.row == row }
-                val text = remember(spans, cursorCol, screen.fg, screen.bg) {
-                    rowText(spans, screen.fg, screen.bg, cursorCol)
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(horizontal),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .width(contentWidthDp)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(padding),
+                ) {
+                    items(count = totalLines) { index ->
+                        val spans: List<ScreenSpan>
+                        val cursorCol: Int?
+                        if (index < historyCount) {
+                            spans = scrollback.lines[index]
+                            cursorCol = null
+                        } else {
+                            val row = index - historyCount
+                            spans = screen.lines[row]
+                            cursorCol = screen.cursor.col.takeIf { screen.cursor.visible && screen.cursor.row == row }
+                        }
+                        val text = remember(spans, cursorCol, screen.fg, screen.bg) {
+                            rowText(spans, screen.fg, screen.bg, cursorCol)
+                        }
+                        BasicText(text, style = textStyle, softWrap = false, maxLines = 1)
+                    }
                 }
-                BasicText(text, style = textStyle, softWrap = false, maxLines = 1)
+            }
+
+            if (showJumpToBottom) {
+                SmallFloatingActionButton(
+                    onClick = {
+                        followingBottom = true
+                        if (totalLines > 0) {
+                            scope.launch { listState.scrollToItem(totalLines - 1) }
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp),
+                ) {
+                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Jump to bottom")
+                }
             }
         }
     }

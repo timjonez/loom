@@ -97,7 +97,7 @@ pub fn render_graph(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let origin = avail_rect.min + app.graph_pan;
     let to_screen = |pt: [f32; 2]| Pos2::new(origin.x + pt[0] * zoom, origin.y + pt[1] * zoom);
 
-    paint_dot_grid(&painter, avail_rect, app.graph_pan, zoom, p);
+    paint_dot_grid(ui.ctx(), &painter, avail_rect, app.graph_pan, zoom, p);
 
     let hub_world_centers: HashMap<&str, [f32; 2]> = g
         .hubs
@@ -447,20 +447,77 @@ fn session_menu(ui: &mut egui::Ui, sess: &Session, a: &mut Actions) {
     }
 }
 
-fn paint_dot_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32, p: &Palette) {
+#[derive(Clone)]
+struct DotGridTile {
+    step_px: usize,
+    texture: egui::TextureHandle,
+}
+
+fn paint_dot_grid(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+    pan: Vec2,
+    zoom: f32,
+    p: &Palette,
+) {
     let step = 24.0 * zoom;
     if step < 8.0 {
         return;
     }
-    let mut y = rect.top() + pan.y.rem_euclid(step);
-    while y < rect.bottom() {
-        let mut x = rect.left() + pan.x.rem_euclid(step);
-        while x < rect.right() {
-            painter.circle_filled(Pos2::new(x, y), 1.0, p.dot_grid);
-            x += step;
+    let step_px = (step.round() as usize).clamp(8, 64);
+    let cache_id = egui::Id::NULL.with("loom_graph_dot_grid_tile");
+
+    let cached = ctx.memory(|m| {
+        m.data
+            .get_temp::<DotGridTile>(cache_id)
+            .filter(|tile| tile.step_px == step_px)
+            .map(|tile| tile.texture)
+    });
+    let texture = match cached {
+        Some(tex) => tex,
+        None => {
+            let mut pixels = vec![Color32::TRANSPARENT; step_px * step_px];
+            // A 2x2 dot (or 1x1 when zoomed far out) centered at the tile origin.
+            let dot_size = if step_px >= 16 { 2 } else { 1 };
+            for dy in 0..dot_size {
+                for dx in 0..dot_size {
+                    pixels[dy * step_px + dx] = Color32::WHITE;
+                }
+            }
+            let image = egui::ColorImage::new([step_px, step_px], pixels);
+            let options = egui::TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            };
+            let texture = ctx.load_texture(format!("loom_dot_grid_{step_px}"), image, options);
+            ctx.memory_mut(|m| {
+                m.data.insert_temp(
+                    cache_id,
+                    DotGridTile {
+                        step_px,
+                        texture: texture.clone(),
+                    },
+                );
+            });
+            texture
         }
-        y += step;
-    }
+    };
+
+    let u0 = -pan.x / step;
+    let v0 = -pan.y / step;
+    let u1 = (rect.width() - pan.x) / step;
+    let v1 = (rect.height() - pan.y) / step;
+
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    mesh.add_rect_with_uv(
+        rect,
+        Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
+        p.dot_grid,
+    );
+    painter.add(Shape::mesh(mesh));
 }
 
 /// Point where the ray from `center` toward `toward` exits a box of `half` size.

@@ -12,11 +12,11 @@ use alacritty_terminal::term::{
     self, cell::Cell, test::TermSize, viewport_to_point, ClipboardType, Term,
     TermMode,
 };
-use alacritty_terminal::Grid;
 #[cfg(feature = "ui")]
 use egui::Modifiers;
 use std::cmp::min;
 use std::ops::{Index, RangeInclusive};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Callback invoked whenever new terminal output is fed into the emulator.
@@ -50,14 +50,12 @@ pub enum BackendCommand {
     MouseReport(MouseButton, Modifiers, Point, bool),
 }
 
-#[cfg(feature = "ui")]
 #[derive(Debug, Clone)]
 pub enum MouseMode {
     Sgr,
     Normal(bool),
 }
 
-#[cfg(feature = "ui")]
 impl From<TermMode> for MouseMode {
     fn from(term_mode: TermMode) -> Self {
         if term_mode.contains(TermMode::SGR_MOUSE) {
@@ -70,7 +68,7 @@ impl From<TermMode> for MouseMode {
     }
 }
 
-#[cfg(feature = "ui")]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum MouseButton {
     LeftButton = 0,
@@ -161,6 +159,8 @@ pub struct TerminalBackend {
     size: TerminalSize,
     io: Arc<dyn TermIo>,
     last_content: RenderableContent,
+    dirty: Arc<AtomicU64>,
+    synced_gen: u64,
     size_override: Option<SizeOverride>,
     /// When true (for remote byte-stream terminals), `BackendCommand::Resize`
     /// forwards the desired size to `io.resize` without mutating the local
@@ -180,6 +180,7 @@ struct SizeOverride {
 /// Feeds a terminal's output into its emulator from any thread.
 pub struct TermFeeder {
     term: Arc<FairMutex<Term<EventProxy>>>,
+    dirty: Arc<AtomicU64>,
     parser: ansi::Processor,
     on_repaint: RepaintCallback,
 }
@@ -192,6 +193,7 @@ impl TermFeeder {
             self.term
                 .lock()
                 .resize(TermSize::new(cols as usize, rows as usize));
+            self.dirty.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -202,6 +204,7 @@ impl TermFeeder {
         let mut term = self.term.lock();
         self.parser.advance(&mut *term, bytes);
         drop(term);
+        self.dirty.fetch_add(1, Ordering::Release);
         (self.on_repaint)();
     }
 }
@@ -227,18 +230,23 @@ impl TerminalBackend {
             pending_clipboard: pending_clipboard.clone(),
         };
         let mut term = Term::new(config, &terminal_size, event_proxy);
+        let mut initial_grid = ViewportGrid::default();
+        initial_grid.copy_from(term.grid());
         let initial_content = RenderableContent {
-            grid: term.grid().clone(),
+            grid: initial_grid,
             selectable_range: None,
             terminal_mode: *term.mode(),
             terminal_size,
             cursor: term.grid_mut().cursor_cell().clone(),
             hovered_hyperlink: None,
+            generation: 1,
         };
         let term = Arc::new(FairMutex::new(term));
+        let dirty = Arc::new(AtomicU64::new(1));
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         let feeder = TermFeeder {
             term: term.clone(),
+            dirty: dirty.clone(),
             parser: ansi::Processor::new(),
             on_repaint,
         };
@@ -250,12 +258,18 @@ impl TerminalBackend {
                 size: terminal_size,
                 io,
                 last_content: initial_content,
+                dirty,
+                synced_gen: 1,
                 size_override: None,
                 deferred_resize: false,
                 pending_clipboard,
             },
             feeder,
         )
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.fetch_add(1, Ordering::Release);
     }
 
     /// Resizes the terminal for a remote viewer identified by `owner`, and
@@ -273,6 +287,7 @@ impl TerminalBackend {
         self.size_override = Some(SizeOverride { owner, restore });
         self.io.resize(cols, rows, self.size.cell_width, self.size.cell_height);
         term.resize(TermSize::new(cols as usize, rows as usize));
+        self.mark_dirty();
     }
 
     /// Drops `owner`'s override and restores the size from before it.
@@ -296,6 +311,7 @@ impl TerminalBackend {
         if cols > 0 && rows > 0 {
             self.io.resize(cols, rows, self.size.cell_width, self.size.cell_height);
             self.term.lock().resize(TermSize::new(cols as usize, rows as usize));
+            self.mark_dirty();
         }
         true
     }
@@ -305,6 +321,7 @@ impl TerminalBackend {
     /// hasn't changed (e.g. when a remote `loomd` terminal was resized by a phone).
     pub fn invalidate_size(&mut self) {
         self.size.layout_size = Size::default();
+        self.mark_dirty();
     }
 
     pub fn has_size_override(&self) -> bool {
@@ -360,32 +377,104 @@ impl TerminalBackend {
         snap
     }
 
+    /// A slice of scrollback history above the visible screen, for remote viewers.
+    pub fn scrollback_snapshot(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> crate::snapshot::ScrollbackSlice {
+        crate::snapshot::scrollback(&self.term.lock(), offset, limit)
+    }
+
+    /// Forwards a remote scroll gesture (positive = up, negative = down) to
+    /// the running program when it accepts mouse-wheel or alternate-scroll
+    /// input. Normal-screen scrollback is read via [`Self::scrollback_snapshot`]
+    /// so remote scrolling never disturbs the desktop's scroll position.
+    pub fn remote_scroll(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let delta = delta.clamp(-50, 50);
+        let term = self.term.lock();
+        let mode = *term.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            let button = if delta > 0 {
+                MouseButton::ScrollUp
+            } else {
+                MouseButton::ScrollDown
+            };
+            let grid = term.grid();
+            let point = Point::new(
+                Line((grid.screen_lines() / 2) as i32),
+                Column(grid.columns() / 2),
+            );
+            for _ in 0..delta.unsigned_abs() {
+                self.mouse_report(mode, button.clone(), 0, point, true);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let line_cmd = if delta > 0 { b'A' } else { b'B' };
+            let mut content = Vec::with_capacity(delta.unsigned_abs() as usize * 3);
+            for _ in 0..delta.unsigned_abs() {
+                content.push(0x1b);
+                content.push(b'O');
+                content.push(line_cmd);
+            }
+            self.io.write(content);
+        }
+    }
+
     pub fn process_command(&mut self, cmd: BackendCommand) {
+        // Fast-path Resize before locking `self.term` on idle frames.
+        if let BackendCommand::Resize(layout_size, font_size) = cmd {
+            if self.size_override.is_some() {
+                return;
+            }
+            if layout_size == self.size.layout_size
+                && font_size.width as u16 == self.size.cell_width
+                && font_size.height as u16 == self.size.cell_height
+                && self.dirty.load(Ordering::Acquire) == self.synced_gen
+                && self.last_content.grid.columns() == self.size.columns()
+                && self.last_content.grid.screen_lines() == self.size.screen_lines()
+            {
+                return;
+            }
+            let term = self.term.clone();
+            let mut term = term.lock();
+            self.resize(&mut term, layout_size, font_size);
+            return;
+        }
         let term = self.term.clone();
         let mut term = term.lock();
         match cmd {
             BackendCommand::Write(input) => {
                 self.write(input);
-                term.scroll_display(Scroll::Bottom);
+                if term.grid().display_offset() != 0 {
+                    term.scroll_display(Scroll::Bottom);
+                    self.mark_dirty();
+                }
             },
             BackendCommand::Scroll(delta) => {
                 self.scroll(&mut term, delta);
+                self.mark_dirty();
             },
             #[cfg(feature = "ui")]
             BackendCommand::MouseWheel(delta, modifiers, point) => {
                 self.mouse_wheel(&mut term, delta, modifiers, point);
+                self.mark_dirty();
             },
-            BackendCommand::Resize(layout_size, font_size) => {
-                self.resize(&mut term, layout_size, font_size);
-            },
+            BackendCommand::Resize(..) => unreachable!(),
             BackendCommand::SelectStart(selection_type, x, y) => {
                 self.start_selection(&mut term, selection_type, x, y);
+                self.mark_dirty();
             },
             BackendCommand::SelectUpdate(x, y) => {
                 self.update_selection(&mut term, x, y);
+                self.mark_dirty();
             },
             BackendCommand::SelectClear => {
-                term.selection = None;
+                if term.selection.take().is_some() {
+                    self.mark_dirty();
+                }
             },
             BackendCommand::ProcessLink(link_action, point) => {
                 self.process_link_action(&term, link_action, point);
@@ -426,6 +515,10 @@ impl TerminalBackend {
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
+        let current_gen = self.dirty.load(Ordering::Acquire);
+        if current_gen == self.synced_gen {
+            return &self.last_content;
+        }
         let term = self.term.clone();
         let mut terminal = term.lock();
         let selectable_range = match &terminal.selection {
@@ -436,11 +529,13 @@ impl TerminalBackend {
         let cursor = terminal.grid_mut().cursor_cell().clone();
         self.size.num_cols = terminal.columns() as u16;
         self.size.num_lines = terminal.screen_lines() as u16;
-        self.last_content.grid = terminal.grid().clone();
+        self.last_content.grid.copy_from(terminal.grid());
         self.last_content.selectable_range = selectable_range;
-        self.last_content.cursor = cursor.clone();
+        self.last_content.cursor = cursor;
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
+        self.last_content.generation = current_gen;
+        self.synced_gen = current_gen;
         self.last_content()
     }
 
@@ -456,28 +551,35 @@ impl TerminalBackend {
     ) {
         match link_action {
             LinkAction::Hover => {
-                self.last_content.hovered_hyperlink = self.regex_match_at(
+                let next = self.regex_match_at(
                     terminal,
                     point,
                     &mut self.url_regex.clone(),
                 );
+                if self.last_content.hovered_hyperlink != next {
+                    self.last_content.hovered_hyperlink = next;
+                    self.mark_dirty();
+                }
             },
             LinkAction::Clear => {
-                self.last_content.hovered_hyperlink = None;
+                if self.last_content.hovered_hyperlink.take().is_some() {
+                    self.mark_dirty();
+                }
             },
             LinkAction::Open => {
-                self.open_link();
+                self.open_link(terminal);
             },
         };
     }
 
-    fn open_link(&self) {
+    fn open_link(&self, terminal: &Term<EventProxy>) {
         if let Some(range) = &self.last_content.hovered_hyperlink {
             let start = range.start();
             let end = range.end();
+            let grid = terminal.grid();
 
-            let mut url = String::from(self.last_content.grid.index(*start).c);
-            for indexed in self.last_content.grid.iter_from(*start) {
+            let mut url = String::from(grid.index(*start).c);
+            for indexed in grid.iter_from(*start) {
                 url.push(indexed.c);
                 if indexed.point == *end {
                     break;
@@ -518,7 +620,6 @@ impl TerminalBackend {
         );
     }
 
-    #[cfg(feature = "ui")]
     fn mouse_report(
         &self,
         mode: TermMode,
@@ -545,7 +646,6 @@ impl TerminalBackend {
         }
     }
 
-    #[cfg(feature = "ui")]
     fn sgr_mouse_report(&self, point: Point, button: u8, pressed: bool) {
         let c = if pressed { 'M' } else { 'm' };
 
@@ -560,7 +660,6 @@ impl TerminalBackend {
         self.io.write(msg.as_bytes().to_vec());
     }
 
-    #[cfg(feature = "ui")]
     fn normal_mouse_report(&self, point: Point, button: u8, is_utf8: bool) {
         let Point { line, column } = point;
         let max_point = if is_utf8 { 2015 } else { 223 };
@@ -686,6 +785,7 @@ impl TerminalBackend {
             );
             if !self.deferred_resize {
                 terminal.resize(TermSize::new(cols as usize, lines as usize));
+                self.mark_dirty();
             }
         }
     }
@@ -791,24 +891,76 @@ fn visible_regex_match_iter<'a>(
         .take_while(move |rm| rm.start().line <= viewport_end)
 }
 
+/// Snapshot of only the visible viewport rows of the terminal grid (no
+/// 10,000-line scrollback clone per frame).
+#[derive(Default)]
+pub struct ViewportGrid {
+    pub cols: usize,
+    pub rows: usize,
+    pub display_offset: usize,
+    pub cursor_point: Point,
+    /// Row-major visible cells (`rows * cols`), where visual row `r`
+    /// corresponds to grid `Line(r as i32 - display_offset as i32)`.
+    pub cells: Vec<Cell>,
+}
+
+impl ViewportGrid {
+    pub fn columns(&self) -> usize {
+        self.cols
+    }
+
+    pub fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    pub fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> &Cell {
+        &self.cells[row * self.cols + col]
+    }
+
+    fn copy_from(&mut self, grid: &alacritty_terminal::Grid<Cell>) {
+        self.cols = grid.columns();
+        self.rows = grid.screen_lines();
+        self.display_offset = grid.display_offset();
+        self.cursor_point = grid.cursor.point;
+        let total = self.rows * self.cols;
+        self.cells.clear();
+        if self.cells.capacity() < total {
+            self.cells.reserve(total - self.cells.capacity());
+        }
+        let offset = self.display_offset as i32;
+        for r in 0..self.rows {
+            let row = &grid[Line(r as i32 - offset)];
+            for c in 0..self.cols {
+                self.cells.push(row[Column(c)].clone());
+            }
+        }
+    }
+}
+
 pub struct RenderableContent {
-    pub grid: Grid<Cell>,
+    pub grid: ViewportGrid,
     pub hovered_hyperlink: Option<RangeInclusive<Point>>,
     pub selectable_range: Option<SelectionRange>,
     pub cursor: Cell,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
+    pub generation: u64,
 }
 
 impl Default for RenderableContent {
     fn default() -> Self {
         Self {
-            grid: Grid::new(0, 0, 0),
+            grid: ViewportGrid::default(),
             hovered_hyperlink: None,
             selectable_range: None,
             cursor: Cell::default(),
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),
+            generation: 0,
         }
     }
 }

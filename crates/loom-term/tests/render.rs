@@ -1,4 +1,3 @@
-use alacritty_terminal::grid::Dimensions;
 use loom_term::{
     RepaintCallback, TermIo, TerminalBackend, TerminalMode, TerminalView, format_paste_bytes,
     noop_repaint,

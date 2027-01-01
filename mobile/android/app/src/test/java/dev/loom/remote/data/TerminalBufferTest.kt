@@ -67,4 +67,36 @@ class TerminalBufferTest {
         buf.reset()
         assertEquals(0, buf.screen().rows)
     }
+
+    @Test
+    fun preservesHistoryLinesAndMouseScroll() {
+        val buf = TerminalBuffer()
+        buf.apply(
+            frame(true, 10, 2, 0 to "a").copy(historyLines = 42, mouseScroll = true),
+        )
+        val s = buf.screen()
+        assertEquals(42, s.historyLines)
+        assertTrue(s.mouseScroll)
+        buf.reset()
+        assertEquals(0, buf.screen().historyLines)
+        assertFalse(buf.screen().mouseScroll)
+    }
+
+    @Test
+    fun scrollbackStateReplacesAndPrependsPages() {
+        val line = { t: String -> ScreenLine(listOf(ScreenSpan(t))) }
+        val s0 = ScrollbackState()
+        assertFalse(s0.hasMore)
+
+        val s1 = s0.replacedRecent(ScrollbackSlice(total = 5, offset = 0, lines = listOf(line("3"), line("4"))))
+        assertEquals(listOf("3", "4"), s1.lines.map { it.first().text })
+        assertTrue(s1.hasMore)
+        assertEquals(0L, s1.prependedGeneration)
+
+        val s2 = s1.prepended(ScrollbackSlice(total = 5, offset = 2, lines = listOf(line("0"), line("1"), line("2"))))
+        assertEquals(listOf("0", "1", "2", "3", "4"), s2.lines.map { it.first().text })
+        assertFalse(s2.hasMore)
+        assertEquals(1L, s2.prependedGeneration)
+        assertEquals(3, s2.lastPrependedCount)
+    }
 }
