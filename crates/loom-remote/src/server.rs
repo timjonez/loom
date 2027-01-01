@@ -652,16 +652,14 @@ async fn stream_terminal_bytes(shared: Arc<Shared>, sid: String, out_tx: mpsc::S
             .await;
         return;
     };
-    let send_init = |live: &Arc<loom_harness::manager::LiveTerminal>,
-                     snap: &loom_harness::manager::TerminalStreamSnapshot| {
-        let screen = live.backend.lock().expect("terminal backend").screen_snapshot();
+    let send_init = |snap: &loom_harness::manager::TerminalStreamSnapshot| {
         event(
             EVENT_TERMINAL_STREAM_INIT,
             TerminalStreamInit {
                 session_id: sid.clone(),
-                cols: screen.cols,
-                rows: screen.rows,
-                remote_sized: screen.remote_sized,
+                cols: snap.cols,
+                rows: snap.rows,
+                remote_sized: snap.remote_sized,
                 seq: snap.seq,
                 truncated: snap.truncated,
                 data_b64: base64::engine::general_purpose::STANDARD.encode(&snap.replay),
@@ -670,7 +668,7 @@ async fn stream_terminal_bytes(shared: Arc<Shared>, sid: String, out_tx: mpsc::S
     };
 
     let (snap, mut rx) = live.subscribe_stream();
-    if out_tx.send(send_init(&live, &snap)).await.is_err() {
+    if out_tx.send(send_init(&snap)).await.is_err() {
         return;
     }
 
@@ -686,6 +684,8 @@ async fn stream_terminal_bytes(shared: Arc<Shared>, sid: String, out_tx: mpsc::S
                             session_id: sid.clone(),
                             seq: c.seq,
                             reset: c.reset,
+                            cols: c.resize.map(|(cols, _)| cols as usize),
+                            rows: c.resize.map(|(_, rows)| rows as usize),
                             data_b64: base64::engine::general_purpose::STANDARD.encode(&c.bytes),
                         },
                     );
@@ -696,7 +696,7 @@ async fn stream_terminal_bytes(shared: Arc<Shared>, sid: String, out_tx: mpsc::S
                 Err(RecvError::Lagged(_)) => {
                     let (resync, new_rx) = live.subscribe_stream();
                     rx = new_rx;
-                    if out_tx.send(send_init(&live, &resync)).await.is_err() {
+                    if out_tx.send(send_init(&resync)).await.is_err() {
                         return;
                     }
                 }

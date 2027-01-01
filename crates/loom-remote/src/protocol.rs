@@ -166,6 +166,13 @@ pub struct TerminalBytes {
     pub seq: u64,
     #[serde(default)]
     pub reset: bool,
+    /// When present, the server resized the terminal to `(cols, rows)` right
+    /// before emitting `data_b64`. Clients should resize their local emulator
+    /// in-band before feeding `data_b64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
     pub data_b64: String,
 }
 

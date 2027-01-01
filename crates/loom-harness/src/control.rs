@@ -492,16 +492,14 @@ async fn stream_unix_terminal_bytes(
             .await;
         return;
     };
-    let make_init = |live: &Arc<crate::manager::LiveTerminal>,
-                     snap: &crate::manager::TerminalStreamSnapshot| {
-        let screen = live.backend.lock().expect("terminal backend").screen_snapshot();
+    let make_init = |snap: &crate::manager::TerminalStreamSnapshot| {
         event_line(
             "terminal.stream.init",
             json!({
                 "session_id": sid,
-                "cols": screen.cols,
-                "rows": screen.rows,
-                "remote_sized": screen.remote_sized,
+                "cols": snap.cols,
+                "rows": snap.rows,
+                "remote_sized": snap.remote_sized,
                 "seq": snap.seq,
                 "truncated": snap.truncated,
                 "data_b64": base64::engine::general_purpose::STANDARD.encode(&snap.replay),
@@ -510,7 +508,7 @@ async fn stream_unix_terminal_bytes(
     };
 
     let (snap, mut rx) = live.subscribe_stream();
-    if out_tx.send(make_init(&live, &snap)).await.is_err() {
+    if out_tx.send(make_init(&snap)).await.is_err() {
         return;
     }
 
@@ -520,15 +518,17 @@ async fn stream_unix_terminal_bytes(
         tokio::select! {
             chunk = rx.recv() => match chunk {
                 Ok(c) => {
-                    let msg = event_line(
-                        "terminal.bytes",
-                        json!({
-                            "session_id": sid,
-                            "seq": c.seq,
-                            "reset": c.reset,
-                            "data_b64": base64::engine::general_purpose::STANDARD.encode(&c.bytes),
-                        }),
-                    );
+                    let mut payload = json!({
+                        "session_id": sid,
+                        "seq": c.seq,
+                        "reset": c.reset,
+                        "data_b64": base64::engine::general_purpose::STANDARD.encode(&c.bytes),
+                    });
+                    if let Some((cols, rows)) = c.resize {
+                        payload["cols"] = json!(cols);
+                        payload["rows"] = json!(rows);
+                    }
+                    let msg = event_line("terminal.bytes", payload);
                     if out_tx.send(msg).await.is_err() {
                         return;
                     }
@@ -536,7 +536,7 @@ async fn stream_unix_terminal_bytes(
                 Err(RecvError::Lagged(_)) => {
                     let (resync, new_rx) = live.subscribe_stream();
                     rx = new_rx;
-                    if out_tx.send(make_init(&live, &resync)).await.is_err() {
+                    if out_tx.send(make_init(&resync)).await.is_err() {
                         return;
                     }
                 }
