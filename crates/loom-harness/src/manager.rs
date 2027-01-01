@@ -641,6 +641,28 @@ impl SessionManager {
         Some(backend.screen_snapshot())
     }
 
+    /// A slice of scrollback history above the visible screen of a live session.
+    pub fn scrollback_snapshot(
+        &self,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Option<loom_term::snapshot::ScrollbackSlice> {
+        let live = self.terminal(session_id)?;
+        let backend = live.backend.lock().expect("terminal backend");
+        Some(backend.scrollback_snapshot(offset, limit))
+    }
+
+    /// Forwards a remote scroll gesture (positive = up, negative = down) to a
+    /// live session's terminal when the running program handles scroll events.
+    pub fn remote_scroll(&self, session_id: &str, lines: i32) -> Result<()> {
+        let Some(live) = self.terminal(session_id) else {
+            bail!("session {session_id} has no live terminal");
+        };
+        live.backend.lock().expect("terminal backend").remote_scroll(lines);
+        Ok(())
+    }
+
     /// Resizes a live session's terminal for a remote viewer, holding that
     /// size until [`Self::release_remote_size`] or someone types in Loom's own
     /// view of it.
