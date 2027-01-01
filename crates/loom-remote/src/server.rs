@@ -2,9 +2,9 @@ use crate::auth::{FailureLimiter, Pairing, hash_token, new_token};
 use crate::protocol::{
     EVENT_QUESTION_CREATED, EVENT_SESSION_UPDATED, EVENT_STATE_CHANGED, EVENT_TERMINAL_BYTES,
     EVENT_TERMINAL_CLOSED, EVENT_TERMINAL_FRAME, EVENT_TERMINAL_STREAM_INIT, EventMessage,
-    HelloParams, PROTOCOL_VERSION, PairParams, QuestionEvent, RESIZE_COLS, RESIZE_ROWS,
-    ResizeParams, SessionEvent, TerminalBytes, TerminalClosed, TerminalParams, TerminalStreamInit,
-    Welcome, diff_frame,
+    HelloParams, MAX_SCROLLBACK_LIMIT, PROTOCOL_VERSION, PairParams, QuestionEvent, RESIZE_COLS,
+    RESIZE_ROWS, ResizeParams, ScrollParams, ScrollbackParams, SessionEvent, TerminalBytes,
+    TerminalClosed, TerminalParams, TerminalStreamInit, Welcome, diff_frame,
 };
 use base64::Engine as _;
 use crate::tls::TlsIdentity;
@@ -573,6 +573,29 @@ async fn handle_request(shared: &Arc<Shared>, raw: &str, out_tx: &mpsc::Sender<M
                 .map(|p| {
                     conn.release(shared, &p.session_id);
                     json!({"released": true})
+                });
+            let _ = out_tx.send(reply(res)).await;
+        }
+        "terminal.scrollback" => {
+            let res = serde_json::from_value::<ScrollbackParams>(req.params.clone())
+                .context("invalid method params")
+                .and_then(|p| {
+                    let limit = p.limit.clamp(1, MAX_SCROLLBACK_LIMIT);
+                    let Some(slice) =
+                        shared.api.manager().scrollback_snapshot(&p.session_id, p.offset, limit)
+                    else {
+                        bail!("session {} has no live terminal", p.session_id);
+                    };
+                    serde_json::to_value(slice).context("serialize scrollback")
+                });
+            let _ = out_tx.send(reply(res)).await;
+        }
+        "terminal.scroll" => {
+            let res = serde_json::from_value::<ScrollParams>(req.params.clone())
+                .context("invalid method params")
+                .and_then(|p| {
+                    shared.api.manager().remote_scroll(&p.session_id, p.lines)?;
+                    Ok(json!({"scrolled": true}))
                 });
             let _ = out_tx.send(reply(res)).await;
         }

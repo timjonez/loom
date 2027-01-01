@@ -6,6 +6,7 @@ import dev.loom.remote.data.LoomRepository
 import dev.loom.remote.data.PhoneSizing
 import dev.loom.remote.data.PrefsStore
 import dev.loom.remote.data.RemoteException
+import dev.loom.remote.data.ScrollbackState
 import dev.loom.remote.data.TerminalBuffer
 import dev.loom.remote.data.TerminalScreen
 import dev.loom.remote.data.TerminalUpdate
@@ -27,6 +28,8 @@ sealed interface TerminalAvailability {
 
 /** Waits this long for the viewport to settle (keyboard animations) before resizing. */
 private const val RESIZE_SETTLE_MS = 250L
+private const val SCROLLBACK_PAGE = 200
+private const val SCROLLBACK_REFRESH_DEBOUNCE_MS = 350L
 
 /** Follows one session's live screen, sizes it for the phone, and sends what the user types. */
 class SessionViewModel(
@@ -37,6 +40,9 @@ class SessionViewModel(
     private val buffer = TerminalBuffer()
     private val _screen = MutableStateFlow(buffer.screen())
     val screen: StateFlow<TerminalScreen> = _screen.asStateFlow()
+
+    private val _scrollback = MutableStateFlow(ScrollbackState())
+    val scrollback: StateFlow<ScrollbackState> = _scrollback.asStateFlow()
 
     private val _availability = MutableStateFlow<TerminalAvailability>(TerminalAvailability.Loading)
     val availability: StateFlow<TerminalAvailability> = _availability.asStateFlow()
@@ -54,6 +60,11 @@ class SessionViewModel(
 
     private var following: Job? = null
     private var resizing: Job? = null
+    private var scrollbackRefresh: Job? = null
+    private var scrollbackMore: Job? = null
+    private var lastFetchedHistoryLines = 0
+    private var scrollbackSupported = true
+    private var atBottom = true
 
     init {
         follow()
@@ -62,9 +73,15 @@ class SessionViewModel(
     /** (Re)subscribes to the screen, such as after the session is started. */
     fun follow() {
         following?.cancel()
+        scrollbackRefresh?.cancel()
+        scrollbackMore?.cancel()
         sizing.onUnsubscribed()
         buffer.reset()
         _screen.value = buffer.screen()
+        _scrollback.value = ScrollbackState()
+        lastFetchedHistoryLines = 0
+        scrollbackSupported = true
+        atBottom = true
         _availability.value = TerminalAvailability.Loading
         following = viewModelScope.launch {
             repo.terminalFrames(sessionId).collect { update ->
@@ -81,6 +98,7 @@ class SessionViewModel(
                             _fitToPhone.value = false
                             _messages.tryEmit("Loom on your computer took this terminal back. Tap the phone button to size it for the phone again.")
                         }
+                        onHistoryUpdate(update.frame.historyLines, update.frame.full)
                     }
                     TerminalUpdate.Closed -> {
                         sizing.onUnsubscribed()
@@ -94,6 +112,78 @@ class SessionViewModel(
                     }
                 }
             }
+        }
+    }
+
+    private fun onHistoryUpdate(historyLines: Int, full: Boolean) {
+        if (historyLines <= 0) {
+            if (_scrollback.value.lines.isNotEmpty() || _scrollback.value.total > 0) {
+                scrollbackRefresh?.cancel()
+                scrollbackMore?.cancel()
+                _scrollback.value = ScrollbackState()
+                lastFetchedHistoryLines = 0
+            }
+            return
+        }
+        if (!scrollbackSupported) return
+        if (_scrollback.value.lines.isEmpty()) {
+            refreshRecentScrollback(debounce = false)
+        } else if (atBottom && (historyLines != lastFetchedHistoryLines || full)) {
+            refreshRecentScrollback(debounce = true)
+        }
+    }
+
+    private fun refreshRecentScrollback(debounce: Boolean) {
+        scrollbackRefresh?.cancel()
+        scrollbackRefresh = viewModelScope.launch {
+            if (debounce) delay(SCROLLBACK_REFRESH_DEBOUNCE_MS)
+            try {
+                val slice = repo.scrollback(sessionId, offset = 0, limit = SCROLLBACK_PAGE)
+                lastFetchedHistoryLines = slice.total
+                _scrollback.value = _scrollback.value.replacedRecent(slice)
+            } catch (e: RemoteException) {
+                if (e.message?.contains("unknown method", ignoreCase = true) == true) {
+                    scrollbackSupported = false
+                }
+            }
+        }
+    }
+
+    /** Called by the view when the user leaves or returns to the live bottom. */
+    fun onScrollPositionChanged(atBottom: Boolean) {
+        this.atBottom = atBottom
+        if (!atBottom && scrollbackSupported && _scrollback.value.lines.size <= SCROLLBACK_PAGE) {
+            val history = _screen.value.historyLines
+            if (history > 0 && history != lastFetchedHistoryLines) {
+                refreshRecentScrollback(debounce = false)
+            }
+        }
+    }
+
+    /** Fetches the next older page of scrollback lines and prepends them. */
+    fun loadMoreScrollback() {
+        val current = _scrollback.value
+        if (!scrollbackSupported || current.loading || !current.hasMore) return
+        _scrollback.value = current.copy(loading = true)
+        scrollbackMore?.cancel()
+        scrollbackMore = viewModelScope.launch {
+            try {
+                val slice = repo.scrollback(sessionId, offset = current.lines.size, limit = SCROLLBACK_PAGE)
+                _scrollback.value = _scrollback.value.prepended(slice)
+            } catch (e: RemoteException) {
+                _scrollback.value = _scrollback.value.copy(loading = false)
+                if (e.message?.contains("unknown method", ignoreCase = true) == true) {
+                    scrollbackSupported = false
+                }
+            }
+        }
+    }
+
+    /** Forwards a scroll gesture (positive = up, negative = down) to mouse/alt-scroll apps. */
+    fun remoteScroll(lines: Int) {
+        if (lines == 0) return
+        viewModelScope.launch {
+            runCatching { repo.scrollTerminal(sessionId, lines) }
         }
     }
 

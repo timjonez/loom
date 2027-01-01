@@ -50,14 +50,12 @@ pub enum BackendCommand {
     MouseReport(MouseButton, Modifiers, Point, bool),
 }
 
-#[cfg(feature = "ui")]
 #[derive(Debug, Clone)]
 pub enum MouseMode {
     Sgr,
     Normal(bool),
 }
 
-#[cfg(feature = "ui")]
 impl From<TermMode> for MouseMode {
     fn from(term_mode: TermMode) -> Self {
         if term_mode.contains(TermMode::SGR_MOUSE) {
@@ -70,7 +68,7 @@ impl From<TermMode> for MouseMode {
     }
 }
 
-#[cfg(feature = "ui")]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum MouseButton {
     LeftButton = 0,
@@ -336,6 +334,52 @@ impl TerminalBackend {
         snap
     }
 
+    /// A slice of scrollback history above the visible screen, for remote viewers.
+    pub fn scrollback_snapshot(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> crate::snapshot::ScrollbackSlice {
+        crate::snapshot::scrollback(&self.term.lock(), offset, limit)
+    }
+
+    /// Forwards a remote scroll gesture (positive = up, negative = down) to
+    /// the running program when it accepts mouse-wheel or alternate-scroll
+    /// input. Normal-screen scrollback is read via [`Self::scrollback_snapshot`]
+    /// so remote scrolling never disturbs the desktop's scroll position.
+    pub fn remote_scroll(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let delta = delta.clamp(-50, 50);
+        let term = self.term.lock();
+        let mode = *term.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            let button = if delta > 0 {
+                MouseButton::ScrollUp
+            } else {
+                MouseButton::ScrollDown
+            };
+            let grid = term.grid();
+            let point = Point::new(
+                Line((grid.screen_lines() / 2) as i32),
+                Column(grid.columns() / 2),
+            );
+            for _ in 0..delta.unsigned_abs() {
+                self.mouse_report(mode, button.clone(), 0, point, true);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let line_cmd = if delta > 0 { b'A' } else { b'B' };
+            let mut content = Vec::with_capacity(delta.unsigned_abs() as usize * 3);
+            for _ in 0..delta.unsigned_abs() {
+                content.push(0x1b);
+                content.push(b'O');
+                content.push(line_cmd);
+            }
+            self.io.write(content);
+        }
+    }
+
     pub fn process_command(&mut self, cmd: BackendCommand) {
         let term = self.term.clone();
         let mut term = term.lock();
@@ -492,7 +536,6 @@ impl TerminalBackend {
         );
     }
 
-    #[cfg(feature = "ui")]
     fn mouse_report(
         &self,
         mode: TermMode,
@@ -519,7 +562,6 @@ impl TerminalBackend {
         }
     }
 
-    #[cfg(feature = "ui")]
     fn sgr_mouse_report(&self, point: Point, button: u8, pressed: bool) {
         let c = if pressed { 'M' } else { 'm' };
 
@@ -534,7 +576,6 @@ impl TerminalBackend {
         self.io.write(msg.as_bytes().to_vec());
     }
 
-    #[cfg(feature = "ui")]
     fn normal_mouse_report(&self, point: Point, button: u8, is_utf8: bool) {
         let Point { line, column } = point;
         let max_point = if is_utf8 { 2015 } else { 223 };

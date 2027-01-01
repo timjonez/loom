@@ -224,6 +224,23 @@ class LoomRepository(
         client.callRaw("terminal.release", sessionParams(id))
     }
 
+    /** Fetches a page of scrollback history lines above the visible screen (oldest first). */
+    suspend fun scrollback(id: String, offset: Int = 0, limit: Int = 200): ScrollbackSlice =
+        client.call("terminal.scrollback", buildJsonObject {
+            put("session_id", id)
+            put("offset", offset)
+            put("limit", limit)
+        })
+
+    /** Forwards a scroll gesture (positive = up, negative = down) to a mouse/alt-scroll program. */
+    suspend fun scrollTerminal(id: String, lines: Int) {
+        if (lines == 0) return
+        client.callRaw("terminal.scroll", buildJsonObject {
+            put("session_id", id)
+            put("lines", lines)
+        })
+    }
+
     /**
      * The session's screen as frames. Subscribes while collected, and again
      * after every reconnect; the first frame after each subscribe is full.

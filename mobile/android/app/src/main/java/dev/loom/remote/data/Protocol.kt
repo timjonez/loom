@@ -155,6 +155,9 @@ data class ScreenSpan(
 data class ScreenCursor(val row: Int, val col: Int, val visible: Boolean = true)
 
 @Serializable
+data class ScreenLine(val spans: List<ScreenSpan> = emptyList())
+
+@Serializable
 data class FrameLine(val row: Int, val spans: List<ScreenSpan> = emptyList())
 
 @Serializable
@@ -169,6 +172,17 @@ data class TerminalFrame(
     val lines: List<FrameLine> = emptyList(),
     /** A phone holds the terminal's size; false once the desktop takes it back. */
     @SerialName("remote_sized") val remoteSized: Boolean = false,
+    /** Scrollback history lines available above the visible screen (0 in alt screen). */
+    @SerialName("history_lines") val historyLines: Int = 0,
+    /** True when the running program handles scroll events itself (mouse or alternate scroll). */
+    @SerialName("mouse_scroll") val mouseScroll: Boolean = false,
+)
+
+@Serializable
+data class ScrollbackSlice(
+    val total: Int = 0,
+    val offset: Int = 0,
+    val lines: List<ScreenLine> = emptyList(),
 )
 
 @Serializable
