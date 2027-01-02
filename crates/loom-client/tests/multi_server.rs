@@ -114,6 +114,7 @@ async fn multi_server_pool_merges_unix_and_wss_and_streams_raw_terminal_bytes() 
                 host_id: None,
                 cwd: "/tmp".into(),
                 details: None,
+                profile_id: None,
             },
         )
         .await
@@ -127,6 +128,7 @@ async fn multi_server_pool_merges_unix_and_wss_and_streams_raw_terminal_bytes() 
                 host_id: None,
                 cwd: "/tmp".into(),
                 details: None,
+                profile_id: None,
             },
         )
         .await

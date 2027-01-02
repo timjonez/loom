@@ -35,6 +35,7 @@ async fn loomd_serves_control_socket_server_info_workstreams_and_remote_extensio
                     host_id: None,
                     cwd: "/tmp".into(),
                     details: None,
+                    profile_id: None,
                 },
             )
             .unwrap();
@@ -43,6 +44,7 @@ async fn loomd_serves_control_socket_server_info_workstreams_and_remote_extensio
                 "workstream.list",
                 &WorkstreamListParams {
                     include_archived: false,
+                    profile_id: None,
                 },
             )
             .unwrap();

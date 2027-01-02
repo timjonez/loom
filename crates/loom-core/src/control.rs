@@ -7,6 +7,7 @@
 
 use crate::models::{
     Question, QuestionStatus, SessionStatus, WorkstreamLinkKind, WorkstreamStatus,
+    default_profile_id,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -103,6 +104,22 @@ pub struct SessionView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileCreateParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileUpdateParams {
+    pub profile_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileDeleteParams {
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkstreamView {
     pub id: String,
     pub title: String,
@@ -114,6 +131,8 @@ pub struct WorkstreamView {
     pub muted: bool,
     #[serde(default)]
     pub details: String,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
     pub session_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
@@ -129,6 +148,8 @@ pub struct WorkstreamDetail {
 pub struct WorkstreamListParams {
     #[serde(default)]
     pub include_archived: bool,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +165,8 @@ pub struct WorkstreamCreateParams {
     pub cwd: String,
     #[serde(default)]
     pub details: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 /// Changes only the fields that are set.
@@ -161,6 +184,8 @@ pub struct WorkstreamUpdateParams {
     /// An empty string clears the details.
     #[serde(default)]
     pub details: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 /// Attaches a ticket (by id or key, e.g. `ENG-12`), or detaches when `None`.

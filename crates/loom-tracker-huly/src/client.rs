@@ -536,6 +536,7 @@ impl HulyClient {
                     labels,
                     url: Some(url),
                     updated_at,
+                    profile_id: loom_core::models::DEFAULT_PROFILE_ID.into(),
                 }
             })
             .collect())

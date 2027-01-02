@@ -290,6 +290,7 @@ async fn changes_and_new_questions_are_pushed() {
             status: WorkstreamStatus::Active,
             muted: false,
             details: String::new(),
+            profile_id: loom_core::models::DEFAULT_PROFILE_ID.into(),
             created_at: now,
             updated_at: now,
         })

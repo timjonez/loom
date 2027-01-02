@@ -64,6 +64,7 @@ async fn control_server_workstream_session_crud_and_whoami() {
                     host_id: None,
                     cwd: "/tmp".into(),
                     details: Some("  Coordinate the agents.\n".into()),
+                    profile_id: None,
                 },
             )
             .unwrap();
@@ -73,7 +74,7 @@ async fn control_server_workstream_session_crud_and_whoami() {
         assert_eq!(workstream.session_count, 0);
 
         let workstreams: Vec<WorkstreamView> = client
-            .call("workstream.list", &WorkstreamListParams { include_archived: false })
+            .call("workstream.list", &WorkstreamListParams { include_archived: false, profile_id: None })
             .unwrap();
         assert_eq!(workstreams.len(), 1);
         assert_eq!(workstreams[0].id, workstream.id);
@@ -213,6 +214,7 @@ async fn control_server_edits_links_archives_and_deletes_workstreams() {
             labels: Vec::new(),
             url: None,
             updated_at: 1,
+            profile_id: loom_core::models::DEFAULT_PROFILE_ID.into(),
         })
         .unwrap();
     let repo = std::env::temp_dir().join(format!("loom-ctl-repo-{}", uuid::Uuid::new_v4()));
@@ -231,7 +233,7 @@ async fn control_server_edits_links_archives_and_deletes_workstreams() {
             client
                 .call(
                     "workstream.create",
-                    &WorkstreamCreateParams { title: title.into(), host_id: None, cwd: repo_s.clone(), details: None },
+                    &WorkstreamCreateParams { title: title.into(), host_id: None, cwd: repo_s.clone(), details: None, profile_id: None },
                 )
                 .unwrap()
         };
@@ -375,6 +377,7 @@ async fn control_server_wait_wakes_on_status_transition_and_handles_timeout() {
                     host_id: None,
                     cwd: "/tmp".into(),
                     details: None,
+                    profile_id: None,
                 },
             )
             .unwrap();
@@ -485,6 +488,7 @@ async fn control_server_send_and_read_on_live_session() {
                     host_id: None,
                     cwd: "/tmp".into(),
                     details: None,
+                    profile_id: None,
                 },
             )
             .unwrap();
@@ -576,6 +580,7 @@ async fn control_server_question_ask_blocks_until_answered_or_dismissed() {
                     host_id: None,
                     cwd: "/tmp".into(),
                     details: None,
+                    profile_id: None,
                 },
             )
             .unwrap();

@@ -10,21 +10,23 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use chrono::Utc;
 use loom_core::control::{
-    ControlRequest, ControlResponse, DirListParams, FileUploadParams, QuestionAnswerParams, QuestionAskParams,
+    ControlRequest, ControlResponse, DirListParams, FileUploadParams, ProfileCreateParams,
+    ProfileDeleteParams, ProfileUpdateParams, QuestionAnswerParams, QuestionAskParams,
     QuestionAskResult, QuestionIdParams, QuestionListParams, ServerInfo, SessionCreateParams,
     SessionIdParams, SessionInputParams, SessionLaunchParams, SessionListParams, SessionReadParams,
-    SessionReadResult, SessionRestoreParams, SessionSendParams, SessionUpdateParams, SessionView, SessionWaitEntry,
-    SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams, WorkstreamArchiveResult,
-    WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams, WorkstreamLinkParams,
-    WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams, WorkstreamUpdateParams,
-    WorkstreamView, WorktreeInspectItem, WhoamiParams, WhoamiResult, default_wait_statuses,
+    SessionReadResult, SessionRestoreParams, SessionSendParams, SessionUpdateParams, SessionView,
+    SessionWaitEntry, SessionWaitParams, SessionWaitResult, WorkstreamArchiveParams,
+    WorkstreamArchiveResult, WorkstreamCreateParams, WorkstreamDetail, WorkstreamGetParams,
+    WorkstreamLinkParams, WorkstreamListParams, WorkstreamTicketParams, WorkstreamUnlinkParams,
+    WorkstreamUpdateParams, WorkstreamView, WorktreeInspectItem, WhoamiParams, WhoamiResult,
+    default_wait_statuses,
 };
 use loom_core::dirs::list_dirs;
 use loom_core::history::list_history;
 use loom_core::hosts::local_host;
 use loom_core::models::{
-    Host, Question, QuestionOption, QuestionStatus, Session, SessionStatus, Workstream,
-    WorkstreamLink, WorkstreamStatus,
+    DEFAULT_PROFILE_ID, Host, Profile, Question, QuestionOption, QuestionStatus, Session,
+    SessionStatus, Workstream, WorkstreamLink, WorkstreamStatus,
 };
 use loom_core::worktree::{create_session_worktree, inspect_session_worktree, remove_session_worktree};
 use serde::de::DeserializeOwned;
@@ -584,6 +586,25 @@ async fn dispatch(state: &ControlApi, method: &str, params: Value) -> Result<Val
             let hosts = state.manager.store().list_hosts()?;
             Ok(serde_json::to_value(hosts)?)
         }
+        "profile.list" => {
+            let profiles = state.manager.store().list_profiles()?;
+            Ok(serde_json::to_value(profiles)?)
+        }
+        "profile.create" => {
+            let p: ProfileCreateParams = parse_params(params)?;
+            let res = handle_profile_create(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "profile.update" => {
+            let p: ProfileUpdateParams = parse_params(params)?;
+            let res = handle_profile_update(state, p)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "profile.delete" => {
+            let p: ProfileDeleteParams = parse_params(params)?;
+            handle_profile_delete(state, p)?;
+            Ok(json!({"deleted": true}))
+        }
         "workstream.list" => {
             let p: WorkstreamListParams = parse_params(params)?;
             let res = handle_workstream_list(state, p)?;
@@ -835,6 +856,7 @@ fn workstream_view(state: &ControlApi, u: &Workstream) -> Result<WorkstreamView>
         status: u.status,
         muted: u.muted,
         details: u.details.clone(),
+        profile_id: u.profile_id.clone(),
         session_count: count,
         created_at: u.created_at,
         updated_at: u.updated_at,
@@ -890,9 +912,85 @@ fn handle_whoami(state: &ControlApi, p: WhoamiParams) -> Result<WhoamiResult> {
     })
 }
 
+fn resolve_profile_id(state: &ControlApi, id_or_name: &str) -> Result<String> {
+    let wanted = id_or_name.trim();
+    let profiles = state.manager.store().list_profiles()?;
+    profiles
+        .into_iter()
+        .find(|p| p.id == wanted || p.name.eq_ignore_ascii_case(wanted))
+        .map(|p| p.id)
+        .with_context(|| format!("profile not found: {wanted}"))
+}
+
+fn handle_profile_create(state: &ControlApi, p: ProfileCreateParams) -> Result<Profile> {
+    let name = p.name.trim().to_string();
+    if name.is_empty() {
+        bail!("profile name cannot be empty");
+    }
+    let existing = state.manager.store().list_profiles()?;
+    if existing.iter().any(|pr| pr.name.eq_ignore_ascii_case(&name)) {
+        bail!("a profile named \"{name}\" already exists");
+    }
+    let now = Utc::now().timestamp();
+    let profile = Profile {
+        id: format!("p-{}", uuid::Uuid::new_v4()),
+        name,
+        created_at: now,
+        updated_at: now,
+    };
+    state.manager.store().upsert_profile(&profile)?;
+    state.notify_change();
+    Ok(profile)
+}
+
+fn handle_profile_update(state: &ControlApi, p: ProfileUpdateParams) -> Result<Profile> {
+    let id = resolve_profile_id(state, &p.profile_id)?;
+    let name = p.name.trim().to_string();
+    if name.is_empty() {
+        bail!("profile name cannot be empty");
+    }
+    let existing = state.manager.store().list_profiles()?;
+    if existing
+        .iter()
+        .any(|pr| pr.id != id && pr.name.eq_ignore_ascii_case(&name))
+    {
+        bail!("a profile named \"{name}\" already exists");
+    }
+    let now = Utc::now().timestamp();
+    state.manager.store().rename_profile(&id, &name, now)?;
+    state.notify_change();
+    state
+        .manager
+        .store()
+        .get_profile(&id)?
+        .with_context(|| format!("profile not found: {id}"))
+}
+
+fn handle_profile_delete(state: &ControlApi, p: ProfileDeleteParams) -> Result<()> {
+    let id = resolve_profile_id(state, &p.profile_id)?;
+    state.manager.store().delete_profile(&id)?;
+    state.notify_change();
+    Ok(())
+}
+
 fn handle_workstream_list(state: &ControlApi, p: WorkstreamListParams) -> Result<Vec<WorkstreamView>> {
+    let filter_profile = p
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_profile_id(state, s))
+        .transpose()?;
     let workstreams = state.manager.store().list_workstreams(p.include_archived)?;
-    workstreams.iter().map(|u| workstream_view(state, u)).collect()
+    workstreams
+        .iter()
+        .filter(|u| {
+            filter_profile
+                .as_deref()
+                .is_none_or(|pid| u.profile_id == pid)
+        })
+        .map(|u| workstream_view(state, u))
+        .collect()
 }
 
 fn handle_workstream_get(state: &ControlApi, p: WorkstreamGetParams) -> Result<WorkstreamDetail> {
@@ -921,6 +1019,10 @@ fn handle_workstream_create(state: &ControlApi, p: WorkstreamCreateParams) -> Re
     }
     let host_id = p.host_id.unwrap_or_else(|| "local".into());
     let _host = resolve_host(state, &host_id)?;
+    let profile_id = match p.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => resolve_profile_id(state, raw)?,
+        None => DEFAULT_PROFILE_ID.to_string(),
+    };
 
     let now = Utc::now().timestamp();
     let workstream = Workstream {
@@ -932,6 +1034,7 @@ fn handle_workstream_create(state: &ControlApi, p: WorkstreamCreateParams) -> Re
         status: WorkstreamStatus::Active,
         muted: false,
         details: p.details.as_deref().map(str::trim).unwrap_or_default().to_string(),
+        profile_id,
         created_at: now,
         updated_at: now,
     };
@@ -962,6 +1065,9 @@ fn handle_workstream_update(state: &ControlApi, p: WorkstreamUpdateParams) -> Re
     }
     if let Some(details) = p.details {
         w.details = details.trim().to_string();
+    }
+    if let Some(profile_raw) = p.profile_id {
+        w.profile_id = resolve_profile_id(state, &profile_raw)?;
     }
     w.updated_at = Utc::now().timestamp();
     store.upsert_workstream(&w)?;

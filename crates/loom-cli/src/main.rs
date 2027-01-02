@@ -6,7 +6,8 @@ mod mcp;
 use anyhow::{Context, Result, bail};
 use loom_core::control::client::ControlClient;
 use loom_core::control::{
-    ENV_SESSION_ID, ENV_WORKSTREAM_ID, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
+    ENV_SESSION_ID, ENV_WORKSTREAM_ID, ProfileCreateParams, ProfileDeleteParams,
+    ProfileUpdateParams, QuestionAnswerParams, QuestionAskParams, QuestionAskResult,
     QuestionIdParams, QuestionListParams, QuestionOptionInput, SessionCreateParams,
     SessionIdParams, SessionLaunchParams, SessionListParams, SessionReadParams, SessionReadResult,
     SessionSendParams, SessionUpdateParams, SessionView, SessionWaitParams, SessionWaitResult,
@@ -15,7 +16,7 @@ use loom_core::control::{
     WorkstreamUnlinkParams, WorkstreamUpdateParams, WorkstreamView, WhoamiParams, WhoamiResult,
     resolve_socket_path,
 };
-use loom_core::models::{Host, Question, QuestionStatus, SessionStatus, WorkstreamLinkKind};
+use loom_core::models::{Host, Profile, Question, QuestionStatus, SessionStatus, WorkstreamLinkKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -32,12 +33,17 @@ COMMANDS:
   whoami                                      Show current session ($LOOM_SESSION_ID) and workstream
   host list                                   List configured hosts
 
-  workstream list [--all]                     List workstreams (active by default)
+  profile list                                List workspace profiles
+  profile create <name>                       Create a new profile (e.g. Work, Personal)
+  profile rename <id-or-name> <new-name>      Rename a profile
+  profile delete <id-or-name>                 Delete a profile (moves its items to default)
+
+  workstream list [--all] [--profile <p>]     List workstreams (active by default)
   workstream get <workstream-id>              Show workstream details and its sessions
-  workstream create <title> [--cwd <dir>] [--host <id>] [--details <text>]
+  workstream create <title> [--cwd <dir>] [--host <id>] [--profile <p>] [--details <text>]
                                               Create a new workstream
-  workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>] [--details <text>]
-                                              Rename or change default host/directory/details
+  workstream update <workstream-id> [--title <t>] [--cwd <dir>] [--host <id>] [--profile <p>] [--details <text>]
+                                              Rename or change default host/directory/profile/details
   workstream ticket <workstream-id> <ticket-id-or-key> | --detach
                                               Attach a synced ticket (e.g. ENG-12) or detach it
   workstream link <workstream-id> <other-id> [--blocks | --blocked-by | --related]
@@ -166,6 +172,7 @@ fn run(raw_args: Vec<String>) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "host" => run_host(&mut client, &opts, &args[1..]),
+        "profile" => run_profile(&mut client, &opts, &args[1..]),
         "workstream" | "ws" => run_workstream(&mut client, &opts, &args[1..]),
         "session" => run_session(&mut client, &opts, &args[1..]),
         "ask" => run_ask(&mut client, &opts, &args[1..]),
@@ -196,6 +203,73 @@ fn run_host(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> R
     }
 }
 
+fn run_profile(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        bail!("usage: loom profile <list|create|rename|delete>");
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            let profiles: Vec<Profile> = client.call("profile.list", &json!({}))?;
+            if opts.json {
+                print_json(&profiles)?;
+            } else if profiles.is_empty() {
+                println!("(no profiles)");
+            } else {
+                for p in profiles {
+                    println!("{}\t{}", p.id, p.name);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "create" => {
+            let name = rest
+                .first()
+                .context("usage: loom profile create <name>")?
+                .clone();
+            let profile: Profile = client.call("profile.create", &ProfileCreateParams { name })?;
+            if opts.json {
+                print_json(&profile)?;
+            } else {
+                println!("{}\t{}", profile.id, profile.name);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "rename" | "update" => {
+            let (Some(profile_id), Some(name)) = (rest.first(), rest.get(1)) else {
+                bail!("usage: loom profile rename <id-or-name> <new-name>");
+            };
+            let profile: Profile = client.call(
+                "profile.update",
+                &ProfileUpdateParams {
+                    profile_id: profile_id.clone(),
+                    name: name.clone(),
+                },
+            )?;
+            if opts.json {
+                print_json(&profile)?;
+            } else {
+                println!("{}\t{}", profile.id, profile.name);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "delete" | "rm" => {
+            let profile_id = rest
+                .first()
+                .context("usage: loom profile delete <id-or-name>")?
+                .clone();
+            let res: Value = client.call("profile.delete", &ProfileDeleteParams { profile_id })?;
+            if opts.json {
+                print_json(&res)?;
+            } else {
+                println!("deleted");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        other => bail!("unknown profile subcommand '{other}' (expected list|create|rename|delete)"),
+    }
+}
+
 fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]) -> Result<ExitCode> {
     let Some(sub) = args.first().map(String::as_str) else {
         bail!("usage: loom workstream <list|get|create|update|ticket|link|unlink|mute|unmute|archive|unarchive|delete>");
@@ -204,14 +278,23 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
     match sub {
         "list" | "ls" => {
             let mut include_archived = false;
-            for a in rest {
-                match a.as_str() {
+            let mut profile_id: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
                     "--all" | "-a" => include_archived = true,
+                    "--profile" | "-p" => profile_id = Some(next_arg(rest, &mut i, "--profile")?),
                     other => bail!("unknown flag for `workstream list`: {other}"),
                 }
+                i += 1;
             }
-            let workstreams: Vec<WorkstreamView> =
-                client.call("workstream.list", &WorkstreamListParams { include_archived })?;
+            let workstreams: Vec<WorkstreamView> = client.call(
+                "workstream.list",
+                &WorkstreamListParams {
+                    include_archived,
+                    profile_id,
+                },
+            )?;
             if opts.json {
                 print_json(&workstreams)?;
             } else if workstreams.is_empty() {
@@ -264,6 +347,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
             let mut cwd: Option<String> = None;
             let mut host_id: Option<String> = None;
             let mut details: Option<String> = None;
+            let mut profile_id: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -275,6 +359,9 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     }
                     "--details" | "-d" => {
                         details = Some(next_arg(rest, &mut i, "--details")?);
+                    }
+                    "--profile" | "-p" => {
+                        profile_id = Some(next_arg(rest, &mut i, "--profile")?);
                     }
                     flag if flag.starts_with('-') => {
                         bail!("unknown flag for `workstream create`: {flag}");
@@ -289,7 +376,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                 }
                 i += 1;
             }
-            let title = title.context("usage: loom workstream create <title> [--cwd <dir>] [--host <id>] [--details <text>]")?;
+            let title = title.context("usage: loom workstream create <title> [--cwd <dir>] [--host <id>] [--profile <p>] [--details <text>]")?;
             let cwd = match cwd {
                 Some(c) => c,
                 None => std::env::current_dir()
@@ -304,6 +391,7 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     host_id,
                     cwd,
                     details,
+                    profile_id,
                 },
             )?;
             if opts.json {
@@ -329,12 +417,18 @@ fn run_workstream(client: &mut ControlClient, opts: &GlobalOpts, args: &[String]
                     "--cwd" => params.cwd = Some(next_arg(rest, &mut i, "--cwd")?),
                     "--host" => params.host_id = Some(next_arg(rest, &mut i, "--host")?),
                     "--details" | "-d" => params.details = Some(next_arg(rest, &mut i, "--details")?),
+                    "--profile" | "-p" => params.profile_id = Some(next_arg(rest, &mut i, "--profile")?),
                     other => bail!("unknown argument for `workstream update`: {other}"),
                 }
                 i += 1;
             }
-            if params.title.is_none() && params.cwd.is_none() && params.host_id.is_none() && params.details.is_none() {
-                bail!("nothing to change: pass --title, --cwd, --host or --details");
+            if params.title.is_none()
+                && params.cwd.is_none()
+                && params.host_id.is_none()
+                && params.details.is_none()
+                && params.profile_id.is_none()
+            {
+                bail!("nothing to change: pass --title, --cwd, --host, --profile or --details");
             }
             let w: WorkstreamView = client.call("workstream.update", &params)?;
             print_workstream_line(opts, &w)

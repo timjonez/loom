@@ -22,6 +22,9 @@ pub struct RemoteServerEntry {
     pub token: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Profile id this remote server belongs to (defaults to `"default"`).
+    #[serde(default = "loom_core::models::default_profile_id")]
+    pub profile_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,8 +33,8 @@ use loom_core::history::{
 use loom_core::hosts::local_host;
 use loom_core::layout::GraphPositions;
 use loom_core::models::{
-    Host, HostKind, Question, QuestionStatus, Session, SessionStatus, Ticket, Workstream,
-    WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus,
+    DEFAULT_PROFILE_ID, Host, HostKind, Profile, Question, QuestionStatus, Session, SessionStatus,
+    Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus, default_profile_id,
 };
 use loom_core::store::SqliteStore;
 use loom_core::worktree::{
@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Persisted UI layout preferences, saved to `~/.config/loom/ui.json`.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiSettings {
     /// Preferred `[width, height]` of the workstream/session modal window.
     #[serde(default)]
@@ -65,6 +65,19 @@ pub struct UiSettings {
     /// Preferred width of the sessions sidebar rail inside the workstream modal.
     #[serde(default)]
     pub session_rail_width: Option<f32>,
+    /// Currently selected workspace profile id.
+    #[serde(default = "default_profile_id")]
+    pub active_profile_id: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            session_window_size: None,
+            session_rail_width: None,
+            active_profile_id: DEFAULT_PROFILE_ID.to_string(),
+        }
+    }
 }
 
 impl UiSettings {
@@ -151,6 +164,7 @@ pub struct RemoteSnapshot {
     pub workstream_server: HashMap<String, String>,
     pub session_server: HashMap<String, String>,
     pub question_server: HashMap<String, String>,
+    pub ticket_server: HashMap<String, String>,
     pub session_program: HashMap<String, String>,
 }
 
@@ -415,6 +429,7 @@ pub struct EditWorkstreamForm {
     pub host_id: String,
     pub cwd: String,
     pub details: String,
+    pub profile_id: String,
     pub muted: bool,
 }
 
@@ -543,6 +558,15 @@ pub struct LoomApp {
     pub ui_tx: mpsc::Sender<UiEvent>,
     pub ui_rx: mpsc::Receiver<UiEvent>,
     pub hosts: Vec<Host>,
+    pub profiles: Vec<Profile>,
+    pub active_profile_id: String,
+    /// Active workstream counts keyed by profile id (across local + paired servers).
+    pub profile_workstream_counts: HashMap<String, usize>,
+    pub new_profile_name: String,
+    pub profile_error: Option<String>,
+    pub editing_profile_id: Option<String>,
+    pub editing_profile_name: String,
+    pub pending_delete_profile_id: Option<String>,
     pub rex_status: Arc<Mutex<HashMap<String, bool>>>,
     pub tickets: Vec<Ticket>,
     pub workstreams: Vec<Workstream>,
@@ -654,6 +678,7 @@ pub struct LoomApp {
     workstream_server: HashMap<String, String>,
     session_server: HashMap<String, String>,
     question_server: HashMap<String, String>,
+    ticket_server: HashMap<String, String>,
     remote_session_program: HashMap<String, String>,
     remote_terminals: Arc<Mutex<HashMap<(String, String), Arc<RemoteTerminal>>>>,
     egui_ctx: egui::Context,
@@ -768,11 +793,13 @@ impl LoomApp {
 
         let _ = store.upsert_host(&local_host());
         let hosts = store.list_hosts().unwrap_or_else(|_| vec![local_host()]);
+        let profiles = store.list_profiles().unwrap_or_default();
 
         let cfg_path = std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".config/loom/trackers.json"))
             .unwrap_or_else(|| PathBuf::from("/tmp/loom-trackers.json"));
         let tracker_cfg = TrackerSettings::load(&cfg_path, trackers::registry());
+        let default_tracker_cfg = tracker_cfg.for_profile(DEFAULT_PROFILE_ID);
 
         let mut app = Self {
             tab: Tab::Board,
@@ -783,6 +810,14 @@ impl LoomApp {
             ui_tx,
             ui_rx,
             hosts,
+            profiles,
+            active_profile_id: DEFAULT_PROFILE_ID.to_string(),
+            profile_workstream_counts: HashMap::new(),
+            new_profile_name: String::new(),
+            profile_error: None,
+            editing_profile_id: None,
+            editing_profile_name: String::new(),
+            pending_delete_profile_id: None,
             rex_status: Arc::new(Mutex::new(HashMap::new())),
             tickets: Vec::new(),
             workstreams: Vec::new(),
@@ -819,11 +854,11 @@ impl LoomApp {
             archive_form: ArchiveForm::default(),
             add_host: AddHostForm::default(),
             pending_remove_host_id: None,
-            active_tracker: tracker_cfg
+            active_tracker: default_tracker_cfg
                 .resolved_provider(trackers::registry())
                 .map(|p| p.id().to_string()),
-            tracker_inputs: tracker_cfg.plugins.clone(),
-            sync_interval_input: tracker_cfg
+            tracker_inputs: default_tracker_cfg.plugins.clone(),
+            sync_interval_input: default_tracker_cfg
                 .sync_interval_minutes
                 .map(|m| m.to_string())
                 .unwrap_or_default(),
@@ -883,6 +918,7 @@ impl LoomApp {
             workstream_server: HashMap::new(),
             session_server: HashMap::new(),
             question_server: HashMap::new(),
+            ticket_server: HashMap::new(),
             remote_session_program: HashMap::new(),
             remote_terminals: Arc::new(Mutex::new(HashMap::new())),
             egui_ctx: ctx,
@@ -1024,6 +1060,199 @@ impl LoomApp {
         if let Some(path) = &self.ui_cfg_path {
             self.ui_settings = UiSettings::load(path);
         }
+        let saved_profile = self.ui_settings.active_profile_id.clone();
+        if !saved_profile.is_empty() && self.profiles.iter().any(|p| p.id == saved_profile) {
+            self.active_profile_id = saved_profile;
+        } else {
+            self.active_profile_id = DEFAULT_PROFILE_ID.to_string();
+        }
+        self.load_tracker_inputs_for_active_profile();
+    }
+
+    // ---- profiles ----
+
+    pub fn active_profile(&self) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == self.active_profile_id)
+    }
+
+    pub fn active_profile_name(&self) -> &str {
+        self.active_profile()
+            .map(|p| p.name.as_str())
+            .unwrap_or("Default")
+    }
+
+    pub fn profile_name(&self, id: &str) -> String {
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Default".to_string())
+    }
+
+    pub fn load_tracker_inputs_for_active_profile(&mut self) {
+        let all_cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
+        let cfg = all_cfg.for_profile(&self.active_profile_id);
+        self.active_tracker = cfg
+            .resolved_provider(trackers::registry())
+            .map(|p| p.id().to_string());
+        self.tracker_inputs = cfg.plugins;
+        self.sync_interval_input = cfg
+            .sync_interval_minutes
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+    }
+
+    pub fn select_profile(&mut self, profile_id: &str) {
+        if self.active_profile_id == profile_id {
+            return;
+        }
+        if !self.profiles.iter().any(|p| p.id == profile_id) {
+            return;
+        }
+        self.active_profile_id = profile_id.to_string();
+        self.ui_settings.active_profile_id = self.active_profile_id.clone();
+        self.save_ui_settings();
+        self.open_workstream_id = None;
+        self.selected_session_id = None;
+        self.selected_ticket_id = None;
+        self.session_fullscreen = false;
+        self.graph_selection = GraphSelection::None;
+        self.graph_fitted = false;
+        self.tracker_project_filter = None;
+        self.tracker_status_filter = None;
+        self.tracker_priority_filter = None;
+        self.tracker_assignee_filter = None;
+        self.tracker_label_filter = None;
+        self.board_host_filter = None;
+        self.load_tracker_inputs_for_active_profile();
+        self.reload_inner(false);
+    }
+
+    pub fn create_profile(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.profile_error = Some("Profile name cannot be empty.".into());
+            return false;
+        }
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            self.profile_error = Some(format!("A profile named \"{name}\" already exists."));
+            return false;
+        }
+        let now = Utc::now().timestamp();
+        let profile = Profile {
+            id: format!("p-{}", uuid::Uuid::new_v4()),
+            name: name.to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        match self.store.upsert_profile(&profile) {
+            Ok(()) => {
+                self.profile_error = None;
+                self.new_profile_name.clear();
+                self.reload_inner(false);
+                self.select_profile(&profile.id);
+                self.status_banner = Some(format!("Created profile \"{}\".", profile.name));
+                true
+            }
+            Err(e) => {
+                self.profile_error = Some(format!("Failed to create profile: {e:#}"));
+                false
+            }
+        }
+    }
+
+    pub fn rename_profile(&mut self, profile_id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.profile_error = Some("Profile name cannot be empty.".into());
+            return false;
+        }
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.id != profile_id && p.name.eq_ignore_ascii_case(name))
+        {
+            self.profile_error = Some(format!("A profile named \"{name}\" already exists."));
+            return false;
+        }
+        let now = Utc::now().timestamp();
+        match self.store.rename_profile(profile_id, name, now) {
+            Ok(()) => {
+                self.profile_error = None;
+                self.editing_profile_id = None;
+                self.editing_profile_name.clear();
+                self.reload_inner(false);
+                self.status_banner = Some(format!("Renamed profile to \"{name}\"."));
+                true
+            }
+            Err(e) => {
+                self.profile_error = Some(format!("Failed to rename profile: {e:#}"));
+                false
+            }
+        }
+    }
+
+    pub fn delete_profile(&mut self, profile_id: &str) {
+        if profile_id == DEFAULT_PROFILE_ID {
+            self.profile_error = Some("The default profile cannot be deleted.".into());
+            return;
+        }
+        let old_name = self.profile_name(profile_id);
+        match self.store.delete_profile(profile_id) {
+            Ok(()) => {
+                // Remove per-profile tracker settings.
+                let mut tracker_cfg =
+                    TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
+                tracker_cfg.remove_profile(profile_id);
+                let _ = tracker_cfg.save(&self.tracker_cfg_path);
+
+                // Reassign any remote servers assigned to this profile back to default.
+                let mut servers_changed = false;
+                for entry in &mut self.servers_cfg.remote {
+                    if entry.profile_id == profile_id {
+                        entry.profile_id = DEFAULT_PROFILE_ID.to_string();
+                        servers_changed = true;
+                    }
+                }
+                if servers_changed && let Some(path) = &self.servers_cfg_path {
+                    let _ = self.servers_cfg.save(path);
+                }
+
+                self.pending_delete_profile_id = None;
+                self.profile_error = None;
+                if self.active_profile_id == profile_id {
+                    self.active_profile_id = DEFAULT_PROFILE_ID.to_string();
+                    self.ui_settings.active_profile_id = self.active_profile_id.clone();
+                    self.save_ui_settings();
+                    self.load_tracker_inputs_for_active_profile();
+                }
+                self.reload_inner(false);
+                self.status_banner = Some(format!(
+                    "Deleted profile \"{old_name}\". Its workstreams were moved to {}.",
+                    self.profile_name(DEFAULT_PROFILE_ID)
+                ));
+            }
+            Err(e) => {
+                self.profile_error = Some(format!("Failed to delete profile: {e:#}"));
+            }
+        }
+    }
+
+    pub fn set_remote_server_profile(&mut self, server_id: &str, profile_id: &str) {
+        if let Some(entry) = self.servers_cfg.remote.iter_mut().find(|e| e.id == server_id) {
+            if entry.profile_id == profile_id {
+                return;
+            }
+            entry.profile_id = profile_id.to_string();
+            if let Some(path) = &self.servers_cfg_path {
+                let _ = self.servers_cfg.save(path);
+            }
+            self.reload_inner(false);
+        }
     }
 
     pub fn save_ui_settings(&mut self) {
@@ -1082,10 +1311,19 @@ impl LoomApp {
 
     /// Opens the session a clicked notification was about.
     pub fn open_notified_session(&mut self, sid: &str) {
-        let Some(wid) = self.session(sid).map(|s| s.workstream_id.clone()) else {
+        if let Some(wid) = self.session(sid).map(|s| s.workstream_id.clone()) {
+            self.open_workstream(&wid, Some(sid));
             return;
-        };
-        self.open_workstream(&wid, Some(sid));
+        }
+        // If the session belongs to another profile, switch to that profile first.
+        if let Ok(Some(sess)) = self.store.get_session(sid)
+            && let Ok(Some(ws)) = self.store.get_workstream(&sess.workstream_id)
+        {
+            if ws.profile_id != self.active_profile_id {
+                self.select_profile(&ws.profile_id);
+            }
+            self.open_workstream(&ws.id, Some(sid));
+        }
     }
 
     // ---- lookups ----
@@ -1552,36 +1790,129 @@ impl LoomApp {
         self.workstream_server = snap.workstream_server;
         self.session_server = snap.session_server;
         self.question_server = snap.question_server;
+        self.ticket_server = snap.ticket_server;
         self.remote_session_program = snap.session_program;
     }
 
     pub fn reload(&mut self) {
+        self.reload_inner(true);
+    }
+
+    fn reload_inner(&mut self, track_unseen: bool) {
+        self.profiles = self.store.list_profiles().unwrap_or_default();
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            self.active_profile_id = self
+                .profiles
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string());
+        }
+        let active_profile = self.active_profile_id.clone();
+
+        let server_profiles: HashMap<&str, &str> = self
+            .servers_cfg
+            .remote
+            .iter()
+            .map(|s| (s.id.as_str(), s.profile_id.as_str()))
+            .collect();
+        let server_profile_for = |sk: &str| -> &str {
+            server_profiles
+                .get(sk)
+                .copied()
+                .unwrap_or(DEFAULT_PROFILE_ID)
+        };
+
         self.hosts = self.store.list_hosts().unwrap_or_default();
         for h in &self.remote_hosts {
-            if !self.hosts.iter().any(|x| x.id == h.id) {
+            let belongs = host_server_key(&h.id)
+                .is_none_or(|sk| server_profile_for(sk) == active_profile.as_str());
+            if belongs && !self.hosts.iter().any(|x| x.id == h.id) {
                 self.hosts.push(h.clone());
             }
         }
-        self.tickets = self.store.list_tickets().unwrap_or_default();
+
+        let all_local_tickets = self.store.list_tickets().unwrap_or_default();
+        self.tickets = all_local_tickets
+            .into_iter()
+            .filter(|t| t.profile_id == active_profile)
+            .collect();
         for t in &self.remote_tickets {
-            if !self.tickets.iter().any(|x| x.id == t.id) {
+            let belongs = self
+                .ticket_server
+                .get(&t.id)
+                .is_some_and(|sk| server_profile_for(sk) == active_profile.as_str());
+            if belongs && !self.tickets.iter().any(|x| x.id == t.id) {
                 self.tickets.push(t.clone());
             }
         }
-        self.workstreams = self.store.list_workstreams(true).unwrap_or_default();
-        self.workstreams.extend(self.remote_workstreams.iter().cloned());
+
+        let all_local_workstreams = self.store.list_workstreams(true).unwrap_or_default();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for w in &all_local_workstreams {
+            if w.status == WorkstreamStatus::Active {
+                *counts.entry(w.profile_id.clone()).or_insert(0) += 1;
+            }
+        }
+        for w in &self.remote_workstreams {
+            if w.status == WorkstreamStatus::Active
+                && let Some(sk) = self.workstream_server.get(&w.id)
+            {
+                let pid = server_profile_for(sk);
+                *counts.entry(pid.to_string()).or_insert(0) += 1;
+            }
+        }
+        self.profile_workstream_counts = counts;
+
+        self.workstreams = all_local_workstreams
+            .into_iter()
+            .filter(|w| w.profile_id == active_profile)
+            .collect();
+        for w in &self.remote_workstreams {
+            if self
+                .workstream_server
+                .get(&w.id)
+                .is_some_and(|sk| server_profile_for(sk) == active_profile.as_str())
+            {
+                self.workstreams.push(w.clone());
+            }
+        }
         self.workstreams.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        self.workstream_links = self.store.list_workstream_links().unwrap_or_default();
-        self.workstream_links.extend(self.remote_links.iter().cloned());
-        let mut next_sessions = self.store.list_sessions(None).unwrap_or_default();
-        next_sessions.extend(self.remote_sessions.iter().cloned());
+
+        let visible_ws: HashSet<&str> = self.workstreams.iter().map(|w| w.id.as_str()).collect();
+
+        self.workstream_links = self
+            .store
+            .list_workstream_links()
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.remote_links.iter().cloned())
+            .filter(|l| {
+                visible_ws.contains(l.from_workstream_id.as_str())
+                    && visible_ws.contains(l.to_workstream_id.as_str())
+            })
+            .collect();
+
+        let next_sessions: Vec<Session> = self
+            .store
+            .list_sessions(None)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.remote_sessions.iter().cloned())
+            .filter(|s| visible_ws.contains(s.workstream_id.as_str()))
+            .collect();
         let before = std::mem::replace(&mut self.sessions, next_sessions);
-        update_unseen_idle(&mut self.unseen_idle, &before, &self.sessions);
+        if track_unseen {
+            update_unseen_idle(&mut self.unseen_idle, &before, &self.sessions);
+        }
+
         self.pending_questions = self
             .store
             .list_questions(Some(QuestionStatus::Pending), None)
-            .unwrap_or_default();
-        self.pending_questions.extend(self.remote_questions.iter().cloned());
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.remote_questions.iter().cloned())
+            .filter(|q| visible_ws.contains(q.workstream_id.as_str()))
+            .collect();
         let live_qids: HashSet<&str> = self
             .pending_questions
             .iter()
@@ -1600,9 +1931,10 @@ impl LoomApp {
             self.selected_session_id = None;
         }
         if let Some(uid) = &self.open_workstream_id
-            && !self.workstreams.iter().any(|u| &u.id == uid) {
-                self.open_workstream_id = None;
-            }
+            && !self.workstreams.iter().any(|u| &u.id == uid)
+        {
+            self.open_workstream_id = None;
+        }
         self.mark_open_session_seen(self.egui_ctx.input(|i| i.focused));
         self.reload_remote_devices();
     }
@@ -1889,6 +2221,7 @@ impl LoomApp {
             .map(|s| format!("loom-desktop ({})", s.trim()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "loom-desktop".into());
+        let active_profile_id = self.active_profile_id.clone();
         self.runtime.spawn(async move {
             let res = pair_remote(
                 &parsed.address,
@@ -1912,6 +2245,7 @@ impl LoomApp {
                     fingerprint: parsed.fingerprint,
                     token,
                     enabled: true,
+                    profile_id: active_profile_id,
                 })
             })
             .map_err(|e| format!("{e:#}"));
@@ -2444,6 +2778,7 @@ impl LoomApp {
                     status: WorkstreamStatus::Active,
                     muted: false,
                     details: String::new(),
+                    profile_id: self.active_profile_id.clone(),
                     created_at: now,
                     updated_at: now,
                 };
@@ -2508,6 +2843,7 @@ impl LoomApp {
             host_id: None,
             cwd: ws_cwd,
             details: None,
+            profile_id: None,
         };
         let command = entry.resume_argv();
         #[cfg(test)]
@@ -2655,6 +2991,7 @@ impl LoomApp {
                 host_id: None,
                 cwd,
                 details: Some(form.details.trim().to_string()),
+                profile_id: None,
             };
             let ticket_id = form.ticket_id.clone();
             self.create_remote_workstream(server_key, params, ticket_id);
@@ -2670,6 +3007,7 @@ impl LoomApp {
             status: WorkstreamStatus::Active,
             muted: false,
             details: form.details.trim().to_string(),
+            profile_id: self.active_profile_id.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -2825,6 +3163,7 @@ impl LoomApp {
             host_id: w.default_host_id,
             cwd: w.default_cwd,
             details: w.details,
+            profile_id: w.profile_id,
             muted: w.muted,
         };
     }
@@ -2862,6 +3201,7 @@ impl LoomApp {
                 cwd: Some(cwd),
                 muted: Some(form.muted),
                 details: Some(form.details.trim().to_string()),
+                profile_id: None,
             };
             self.remote_action(
                 server_key,
@@ -2881,6 +3221,9 @@ impl LoomApp {
         w.default_host_id = form.host_id.clone();
         w.default_cwd = cwd;
         w.details = form.details.trim().to_string();
+        if !form.profile_id.is_empty() {
+            w.profile_id = form.profile_id.clone();
+        }
         w.updated_at = Utc::now().timestamp();
         let muted = form.muted;
         let saved = self
@@ -3776,7 +4119,12 @@ impl LoomApp {
         let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
+            let svc = TrackerSyncService::for_profile(
+                store,
+                trackers::registry(),
+                &cfg,
+                &ticket.profile_id,
+            );
             let msg = match svc.post_comment(&ticket, &body).await {
                 Ok(()) => format!("Posted summary to {}.", ticket.external_key),
                 Err(e) => format!("Failed to post comment: {e:#}"),
@@ -3805,7 +4153,12 @@ impl LoomApp {
         let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
+            let svc = TrackerSyncService::for_profile(
+                store,
+                trackers::registry(),
+                &cfg,
+                &ticket.profile_id,
+            );
             let result = svc
                 .fetch_ticket_details(&ticket)
                 .await
@@ -3819,16 +4172,18 @@ impl LoomApp {
     pub fn trigger_tracker_sync(&mut self) {
         let store = self.store.clone();
         let cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
+        let profile_id = self.active_profile_id.clone();
+        let eff = cfg.for_profile(&profile_id);
         let tx = self.ui_tx.clone();
-        let provider_label = cfg
+        let provider_label = eff
             .resolved_provider(trackers::registry())
             .map(|p| p.name())
             .unwrap_or("tracker");
         self.status_banner = Some(format!("Syncing {provider_label}…"));
         self.runtime.spawn(async move {
-            let svc = TrackerSyncService::from_settings(store, trackers::registry(), &cfg);
+            let svc = TrackerSyncService::for_profile(store, trackers::registry(), &cfg, profile_id);
             let msg = if !svc.is_configured() {
-                "No tracker configured. Choose a platform and add credentials in Settings."
+                "No tracker configured for this profile. Choose a platform and add credentials in Settings."
                     .to_string()
             } else {
                 let name = svc.provider().map(|p| p.name()).unwrap_or("tracker");
@@ -3850,16 +4205,32 @@ impl LoomApp {
         self.runtime.spawn(async move {
             loop {
                 let cfg = TrackerSettings::load(&path, trackers::registry());
-                let interval = cfg.sync_interval();
-                let svc = TrackerSyncService::from_settings(store.clone(), trackers::registry(), &cfg);
-                if interval.is_some() && svc.is_configured() {
-                    let ev = match svc.sync_all().await {
-                        Ok(_) => UiEvent::Reload,
-                        Err(e) => UiEvent::Banner(format!("Background tracker sync failed: {e:#}")),
-                    };
-                    let _ = tx.send(ev).await;
+                let profiles = store.list_profiles().unwrap_or_default();
+                let mut min_interval: Option<Duration> = None;
+                for profile in &profiles {
+                    let eff = cfg.for_profile(&profile.id);
+                    let interval = eff.sync_interval();
+                    if let Some(d) = interval {
+                        min_interval = Some(min_interval.map_or(d, |cur| cur.min(d)));
+                    }
+                    let svc = TrackerSyncService::for_profile(
+                        store.clone(),
+                        trackers::registry(),
+                        &cfg,
+                        &profile.id,
+                    );
+                    if interval.is_some() && svc.is_configured() {
+                        let ev = match svc.sync_all().await {
+                            Ok(_) => UiEvent::Reload,
+                            Err(e) => UiEvent::Banner(format!(
+                                "Background tracker sync failed ({}): {e:#}",
+                                profile.name
+                            )),
+                        };
+                        let _ = tx.send(ev).await;
+                    }
                 }
-                tokio::time::sleep(interval.unwrap_or(Duration::from_secs(60))).await;
+                tokio::time::sleep(min_interval.unwrap_or(Duration::from_secs(60))).await;
             }
         });
     }
@@ -3888,7 +4259,7 @@ impl LoomApp {
             })
             .filter(|(_, config)| !config.is_empty())
             .collect();
-        let cfg = TrackerSettings {
+        let profile_cfg = TrackerSettings {
             active_provider: Some(
                 self.active_tracker
                     .clone()
@@ -3896,8 +4267,11 @@ impl LoomApp {
             ),
             plugins,
             sync_interval_minutes: interval,
+            profiles: BTreeMap::new(),
         };
-        match cfg.save(&self.tracker_cfg_path) {
+        let mut all_cfg = TrackerSettings::load(&self.tracker_cfg_path, trackers::registry());
+        all_cfg.set_for_profile(&self.active_profile_id, profile_cfg);
+        match all_cfg.save(&self.tracker_cfg_path) {
             Ok(()) => {
                 self.selected_ticket_id = None;
                 self.tracker_project_filter = None;
@@ -3905,7 +4279,8 @@ impl LoomApp {
                 self.tracker_priority_filter = None;
                 self.tracker_assignee_filter = None;
                 self.tracker_label_filter = None;
-                self.status_banner = Some("Saved tracker settings.".into());
+                let pname = self.active_profile_name().to_string();
+                self.status_banner = Some(format!("Saved tracker settings for {pname}."));
             }
             Err(e) => self.status_banner = Some(format!("Failed to save settings: {e:#}")),
         }
@@ -4495,6 +4870,7 @@ async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
             status: ws.item.status,
             muted: ws.item.muted,
             details: ws.item.details,
+            profile_id: ws.item.profile_id,
             created_at: ws.item.created_at,
             updated_at: ws.item.updated_at,
         });
@@ -4536,6 +4912,8 @@ async fn fetch_remote_snapshot(pool: &MultiServerPool) -> RemoteSnapshot {
     }
 
     for t in pool.list_tickets().await {
+        snap.ticket_server
+            .insert(t.item.id.clone(), t.server_key.clone());
         snap.tickets.push(t.item);
     }
 
@@ -4600,6 +4978,7 @@ mod tests {
                 labels: Vec::new(),
                 url: None,
                 updated_at: 1,
+                profile_id: DEFAULT_PROFILE_ID.into(),
             })
             .unwrap();
         LoomApp::with_store(store, egui::Context::default())
@@ -5704,6 +6083,7 @@ mod tests {
                     labels: Vec::new(),
                     url: None,
                     updated_at: i as i64,
+                    profile_id: DEFAULT_PROFILE_ID.into(),
                 })
                 .unwrap();
         }
@@ -7127,5 +7507,65 @@ magenta = "#ea76cb"
         assert!(app.session_fullscreen);
         assert!(!app.session_terminal(&sid).unwrap().has_size_override());
         assert_eq!(app.manager.screen_snapshot(&sid).unwrap().cols, 120);
+    }
+
+    #[test]
+    fn profiles_isolate_workstreams_tickets_and_servers() {
+        let mut app = app_with_data();
+        app.skip_launch = true;
+
+        // Default profile starts with the seeded ticket "linear:1".
+        assert_eq!(app.active_profile_id, DEFAULT_PROFILE_ID);
+        assert_eq!(app.tickets.len(), 1);
+
+        // Create a workstream in the default profile.
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Personal Task".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        assert_eq!(app.workstreams.len(), 1);
+        let personal_ws_id = app.workstreams[0].id.clone();
+
+        // Create a "Work" profile — switches to it automatically and hides Personal items.
+        assert!(app.create_profile("Work"));
+        let work_profile_id = app.active_profile_id.clone();
+        assert_ne!(work_profile_id, DEFAULT_PROFILE_ID);
+        assert!(app.workstreams.is_empty());
+        assert!(app.tickets.is_empty());
+        assert_eq!(
+            app.profile_workstream_counts.get(DEFAULT_PROFILE_ID).copied(),
+            Some(1)
+        );
+
+        // Create a workstream in "Work".
+        app.open_new_workstream(None);
+        app.new_workstream.title = "Work Feature".into();
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        assert_eq!(app.workstreams.len(), 1);
+        assert_eq!(app.workstreams[0].title, "Work Feature");
+        let work_ws_id = app.workstreams[0].id.clone();
+
+        // Switch back to Default: only Personal Task and linear:1 are visible.
+        app.select_profile(DEFAULT_PROFILE_ID);
+        assert_eq!(app.workstreams.len(), 1);
+        assert_eq!(app.workstreams[0].id, personal_ws_id);
+        assert_eq!(app.tickets.len(), 1);
+
+        // Move Personal Task to Work via Edit Workstream form.
+        app.open_edit_workstream(&personal_ws_id);
+        app.edit_workstream.profile_id = work_profile_id.clone();
+        app.save_edit_workstream();
+        assert!(app.workstreams.is_empty());
+
+        app.select_profile(&work_profile_id);
+        assert_eq!(app.workstreams.len(), 2);
+        assert!(app.workstreams.iter().any(|w| w.id == work_ws_id));
+        assert!(app.workstreams.iter().any(|w| w.id == personal_ws_id));
+
+        // Deleting Work moves its workstreams back to Default and switches to Default.
+        app.delete_profile(&work_profile_id);
+        assert_eq!(app.active_profile_id, DEFAULT_PROFILE_ID);
+        assert_eq!(app.workstreams.len(), 2);
     }
 }

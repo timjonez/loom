@@ -10,7 +10,7 @@ use loom_core::control::{
     SessionIdParams, TicketCommentParams, TicketIdParams, resolve_socket_path,
 };
 use loom_core::hosts::local_host;
-use loom_core::models::{Host, Session};
+use loom_core::models::{DEFAULT_PROFILE_ID, Host, Session};
 use loom_core::store::SqliteStore;
 use loom_harness::control::{ControlApi, ControlExtension, ControlServerHandle, serve_control_socket};
 use loom_harness::manager::SessionManager;
@@ -220,15 +220,30 @@ fn spawn_tracker_sync(store: SqliteStore, cfg_path: PathBuf) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let cfg = TrackerSettings::load(&cfg_path, tracker_registry());
-            let interval = cfg.sync_interval();
-            let svc =
-                TrackerSyncService::from_settings(store.clone(), tracker_registry(), &cfg);
-            if interval.is_some() && svc.is_configured() {
-                if let Err(e) = svc.sync_all().await {
-                    tracing::warn!("background tracker sync failed: {e:#}");
+            let profiles = store.list_profiles().unwrap_or_default();
+            let mut min_interval: Option<Duration> = None;
+            for profile in &profiles {
+                let eff = cfg.for_profile(&profile.id);
+                let interval = eff.sync_interval();
+                if let Some(d) = interval {
+                    min_interval = Some(min_interval.map_or(d, |cur| cur.min(d)));
+                }
+                let svc = TrackerSyncService::for_profile(
+                    store.clone(),
+                    tracker_registry(),
+                    &cfg,
+                    &profile.id,
+                );
+                if interval.is_some() && svc.is_configured() {
+                    if let Err(e) = svc.sync_all().await {
+                        tracing::warn!(
+                            "background tracker sync failed for profile {}: {e:#}",
+                            profile.id
+                        );
+                    }
                 }
             }
-            tokio::time::sleep(interval.unwrap_or(Duration::from_secs(60))).await;
+            tokio::time::sleep(min_interval.unwrap_or(Duration::from_secs(60))).await;
         }
     })
 }
@@ -259,9 +274,9 @@ struct ServerControlMethods {
 }
 
 impl ServerControlMethods {
-    fn sync_service(&self) -> TrackerSyncService {
+    fn sync_service_for(&self, profile_id: &str) -> TrackerSyncService {
         let cfg = TrackerSettings::load(&self.tracker_cfg_path, tracker_registry());
-        TrackerSyncService::from_settings(self.store.clone(), tracker_registry(), &cfg)
+        TrackerSyncService::for_profile(self.store.clone(), tracker_registry(), &cfg, profile_id)
     }
 }
 
@@ -310,7 +325,13 @@ impl ControlExtension for ServerControlMethods {
                 Some(res)
             }
             "tracker.sync" => {
-                let svc = self.sync_service();
+                let profile_id = params
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_PROFILE_ID)
+                    .to_string();
+                let svc = self.sync_service_for(&profile_id);
                 Some(async move {
                     if !svc.is_configured() {
                         bail!("no tracker plugin is configured");
@@ -325,11 +346,18 @@ impl ControlExtension for ServerControlMethods {
                     Err(e) => return Some(Err(anyhow::anyhow!("invalid params: {e}"))),
                 };
                 let store = self.store.clone();
-                let svc = self.sync_service();
+                let cfg_path = self.tracker_cfg_path.clone();
                 Some(async move {
                     let ticket = store
                         .get_ticket(&p.ticket_id)?
                         .with_context(|| format!("ticket not found: {}", p.ticket_id))?;
+                    let cfg = TrackerSettings::load(&cfg_path, tracker_registry());
+                    let svc = TrackerSyncService::for_profile(
+                        store.clone(),
+                        tracker_registry(),
+                        &cfg,
+                        &ticket.profile_id,
+                    );
                     let details = svc.fetch_ticket_details(&ticket).await?;
                     Ok(serde_json::to_value(details)?)
                 }.await)
@@ -340,11 +368,18 @@ impl ControlExtension for ServerControlMethods {
                     Err(e) => return Some(Err(anyhow::anyhow!("invalid params: {e}"))),
                 };
                 let store = self.store.clone();
-                let svc = self.sync_service();
+                let cfg_path = self.tracker_cfg_path.clone();
                 Some(async move {
                     let ticket = store
                         .get_ticket(&p.ticket_id)?
                         .with_context(|| format!("ticket not found: {}", p.ticket_id))?;
+                    let cfg = TrackerSettings::load(&cfg_path, tracker_registry());
+                    let svc = TrackerSyncService::for_profile(
+                        store.clone(),
+                        tracker_registry(),
+                        &cfg,
+                        &ticket.profile_id,
+                    );
                     svc.post_comment(&ticket, &p.body).await?;
                     Ok(json!({"posted": true}))
                 }.await)
@@ -356,7 +391,7 @@ impl ControlExtension for ServerControlMethods {
                 };
                 let store = self.store.clone();
                 let manager = self.manager.clone();
-                let svc = self.sync_service();
+                let cfg_path = self.tracker_cfg_path.clone();
                 Some(async move {
                     let sess = store
                         .get_session(&p.session_id)?
@@ -371,6 +406,13 @@ impl ControlExtension for ServerControlMethods {
                     let ticket = store
                         .get_ticket(ticket_id)?
                         .with_context(|| format!("ticket not found: {ticket_id}"))?;
+                    let cfg = TrackerSettings::load(&cfg_path, tracker_registry());
+                    let svc = TrackerSyncService::for_profile(
+                        store.clone(),
+                        tracker_registry(),
+                        &cfg,
+                        &ticket.profile_id,
+                    );
                     let tail = manager.read_tail(&sess.id, SUMMARY_LINES);
                     let body = summary_comment(&sess.title, tail.as_deref());
                     svc.post_comment(&ticket, &body).await?;

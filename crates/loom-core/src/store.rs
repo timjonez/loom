@@ -2,15 +2,25 @@ use crate::agent::AgentSession;
 use crate::history::HistoryAgent;
 use crate::layout::GraphPositions;
 use crate::models::{
-    Host, HostKind, Question, QuestionAnswer, QuestionOption, QuestionStatus, RemoteDevice, Session,
-    SessionStatus, Ticket, Workstream, WorkstreamLink, WorkstreamLinkKind, WorkstreamStatus,
+    DEFAULT_PROFILE_ID, Host, HostKind, Profile, Question, QuestionAnswer, QuestionOption,
+    QuestionStatus, RemoteDevice, Session, SessionStatus, Ticket, Workstream, WorkstreamLink,
+    WorkstreamLinkKind, WorkstreamStatus,
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
+
+const PROFILES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
 
 const HOSTS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
@@ -37,8 +47,10 @@ CREATE TABLE tickets (
     assignee TEXT,
     labels TEXT NOT NULL DEFAULT '[]',
     url TEXT,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    profile_id TEXT NOT NULL DEFAULT 'default'
 );
+CREATE INDEX IF NOT EXISTS idx_tickets_profile ON tickets(profile_id);
 "#;
 
 const WORKSTREAMS_SQL: &str = r#"
@@ -51,9 +63,11 @@ CREATE TABLE workstreams (
     status TEXT NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
     details TEXT NOT NULL DEFAULT '',
+    profile_id TEXT NOT NULL DEFAULT 'default',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_workstreams_profile ON workstreams(profile_id);
 
 CREATE TABLE workstream_links (
     from_workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
@@ -143,9 +157,9 @@ const SESSION_COLS: &str = "id, workstream_id, host_id, title, status, rex_sessi
 /// session, which only their own setters write.
 const SESSION_READ_COLS: &str = "id, workstream_id, host_id, title, status, rex_session_id, rex_block_id, cwd, worktree_path, created_at, updated_at, archived_at, muted, agent, agent_session_id";
 const WORKSTREAM_COLS: &str =
-    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted, details";
+    "id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, muted, details, profile_id";
 const TICKET_COLS: &str =
-    "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at";
+    "id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at, profile_id";
 
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -199,6 +213,101 @@ impl SqliteStore {
             |r| r.get(0),
         )?;
         Ok(stored)
+    }
+
+    // ---- profiles ----
+
+    pub fn list_profiles(&self) -> Result<Vec<Profile>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at, updated_at FROM profiles ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_at: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<Option<Profile>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            "SELECT id, name, created_at, updated_at FROM profiles WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(Profile {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    created_at: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_profile(&self, profile: &Profile) -> Result<()> {
+        let name = profile.name.trim();
+        if name.is_empty() {
+            bail!("profile name cannot be empty");
+        }
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            r#"
+            INSERT INTO profiles (id, name, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                updated_at = excluded.updated_at
+            "#,
+            params![profile.id, name, profile.created_at, profile.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_profile(&self, id: &str, name: &str, updated_at: i64) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("profile name cannot be empty");
+        }
+        let conn = self.conn.lock().expect("sqlite lock");
+        let changed = conn.execute(
+            "UPDATE profiles SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, updated_at, id],
+        )?;
+        if changed == 0 {
+            bail!("profile not found: {id}");
+        }
+        Ok(())
+    }
+
+    /// Deletes a non-default profile, moving its workstreams and tickets to
+    /// the default profile so no work is lost.
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        if id == DEFAULT_PROFILE_ID {
+            bail!("the default profile cannot be deleted");
+        }
+        let mut conn = self.conn.lock().expect("sqlite lock");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE workstreams SET profile_id = ?1 WHERE profile_id = ?2",
+            params![DEFAULT_PROFILE_ID, id],
+        )?;
+        tx.execute(
+            "UPDATE tickets SET profile_id = ?1 WHERE profile_id = ?2",
+            params![DEFAULT_PROFILE_ID, id],
+        )?;
+        let deleted = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        if deleted == 0 {
+            bail!("profile not found: {id}");
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     // ---- hosts ----
@@ -273,8 +382,8 @@ impl SqliteStore {
         {
             let mut stmt = tx.prepare(
                 r#"
-                INSERT INTO tickets (id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                INSERT INTO tickets (id, provider, external_id, external_key, title, description, status, project, priority, assignee, labels, url, updated_at, profile_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 ON CONFLICT(id) DO UPDATE SET
                     provider = excluded.provider,
                     external_id = excluded.external_id,
@@ -287,11 +396,17 @@ impl SqliteStore {
                     assignee = excluded.assignee,
                     labels = excluded.labels,
                     url = excluded.url,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    profile_id = excluded.profile_id
                 "#,
             )?;
             for t in tickets {
                 let labels_json = serde_json::to_string(&t.labels).unwrap_or_else(|_| "[]".into());
+                let profile_id = if t.profile_id.is_empty() {
+                    DEFAULT_PROFILE_ID
+                } else {
+                    t.profile_id.as_str()
+                };
                 stmt.execute(params![
                     t.id,
                     t.provider.as_str(),
@@ -306,6 +421,7 @@ impl SqliteStore {
                     labels_json,
                     t.url,
                     t.updated_at,
+                    profile_id,
                 ])?;
             }
         }
@@ -336,11 +452,16 @@ impl SqliteStore {
     // ---- workstreams ----
 
     pub fn upsert_workstream(&self, u: &Workstream) -> Result<()> {
+        let profile_id = if u.profile_id.is_empty() {
+            DEFAULT_PROFILE_ID
+        } else {
+            u.profile_id.as_str()
+        };
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
             r#"
-            INSERT INTO workstreams (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, details)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            INSERT INTO workstreams (id, title, ticket_id, default_host_id, default_cwd, status, created_at, updated_at, details, profile_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 details = excluded.details,
@@ -348,7 +469,8 @@ impl SqliteStore {
                 default_host_id = excluded.default_host_id,
                 default_cwd = excluded.default_cwd,
                 status = excluded.status,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                profile_id = excluded.profile_id
             "#,
             params![
                 u.id,
@@ -360,6 +482,7 @@ impl SqliteStore {
                 u.created_at,
                 u.updated_at,
                 u.details,
+                profile_id,
             ],
         )
         .map_err(|e| unique_ticket_err(e, u.ticket_id.as_deref()))?;
@@ -428,6 +551,15 @@ impl SqliteStore {
         conn.execute(
             "UPDATE workstreams SET muted = ?1 WHERE id = ?2",
             params![muted as i64, workstream_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_workstream_profile(&self, workstream_id: &str, profile_id: &str, now: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "UPDATE workstreams SET profile_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![profile_id, now, workstream_id],
         )?;
         Ok(())
     }
@@ -900,6 +1032,7 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ticket> {
         labels,
         url: r.get(11)?,
         updated_at: r.get(12)?,
+        profile_id: r.get(13)?,
     })
 }
 
@@ -915,6 +1048,7 @@ fn map_workstream(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workstream> {
         updated_at: r.get(7)?,
         muted: r.get::<_, i64>(8)? != 0,
         details: r.get(9)?,
+        profile_id: r.get(10)?,
     })
 }
 
@@ -970,6 +1104,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     if version == 0 {
         let tx = conn.transaction()?;
+        tx.execute_batch(PROFILES_SQL)?;
+        ensure_default_profile_row(&tx)?;
         tx.execute_batch(HOSTS_SQL)?;
         tx.execute_batch(TICKETS_SQL)?;
         tx.execute_batch(WORKSTREAMS_SQL)?;
@@ -1158,9 +1294,47 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(SERVER_META_SQL)?;
         ensure_server_meta_row(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 13;")?;
+        tx.commit()?;
+    }
+
+    // v14: profiles (e.g. Work / Personal) scoping workstreams and tickets.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 13 {
+        let has_ws_profile = table_has_column(conn, "workstreams", "profile_id")?;
+        let has_ticket_profile = table_has_column(conn, "tickets", "profile_id")?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(PROFILES_SQL)?;
+        ensure_default_profile_row(&tx)?;
+        if !has_ws_profile {
+            tx.execute_batch(
+                "ALTER TABLE workstreams ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default';",
+            )?;
+        }
+        if !has_ticket_profile {
+            tx.execute_batch(
+                "ALTER TABLE tickets ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default';",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_workstreams_profile ON workstreams(profile_id);
+             CREATE INDEX IF NOT EXISTS idx_tickets_profile ON tickets(profile_id);",
+        )?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+fn ensure_default_profile_row(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT OR IGNORE INTO profiles (id, name, created_at, updated_at) VALUES (?1, 'Default', ?2, ?2)",
+        params![DEFAULT_PROFILE_ID, now],
+    )?;
     Ok(())
 }
 
@@ -1229,6 +1403,7 @@ mod tests {
             labels: Vec::new(),
             url: None,
             updated_at: 100,
+            profile_id: DEFAULT_PROFILE_ID.into(),
         }
     }
 
@@ -1242,6 +1417,7 @@ mod tests {
             status: WorkstreamStatus::Active,
             muted: false,
             details: String::new(),
+            profile_id: DEFAULT_PROFILE_ID.into(),
             created_at: 1,
             updated_at: 1,
         }
@@ -1408,6 +1584,7 @@ mod tests {
             status: WorkstreamStatus::Active,
             muted: false,
             details: String::new(),
+            profile_id: DEFAULT_PROFILE_ID.into(),
             default_host_id: "local".into(),
             default_cwd: "/tmp".into(),
             created_at: 1,
@@ -1884,6 +2061,39 @@ mod tests {
     #[test]
     fn migrates_v11_to_v12_adds_remote_device() {
         let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tickets (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                external_id TEXT,
+                external_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                project TEXT,
+                priority TEXT,
+                assignee TEXT,
+                labels TEXT NOT NULL DEFAULT '[]',
+                url TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE workstreams (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                ticket_id TEXT UNIQUE REFERENCES tickets(id) ON DELETE SET NULL,
+                default_host_id TEXT NOT NULL REFERENCES hosts(id),
+                default_cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                muted INTEGER NOT NULL DEFAULT 0,
+                details TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
         conn.execute_batch("PRAGMA user_version = 11;").unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
@@ -1891,19 +2101,105 @@ mod tests {
         assert!(table_has_column(&conn, "remote_device", "token_hash").unwrap());
         assert!(table_has_column(&conn, "remote_device", "updated_at").unwrap());
         assert!(table_has_column(&conn, "server_meta", "server_id").unwrap());
+        assert!(table_has_column(&conn, "workstreams", "profile_id").unwrap());
+        assert!(table_has_column(&conn, "tickets", "profile_id").unwrap());
     }
 
     #[test]
-    fn migrates_v12_to_v13_adds_server_meta() {
+    fn migrates_v12_to_v14_adds_server_meta_and_profiles() {
         let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(HOSTS_SQL).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE tickets (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                external_id TEXT,
+                external_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                project TEXT,
+                priority TEXT,
+                assignee TEXT,
+                labels TEXT NOT NULL DEFAULT '[]',
+                url TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE workstreams (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                ticket_id TEXT UNIQUE REFERENCES tickets(id) ON DELETE SET NULL,
+                default_host_id TEXT NOT NULL REFERENCES hosts(id),
+                default_cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                muted INTEGER NOT NULL DEFAULT 0,
+                details TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
         conn.execute_batch("PRAGMA user_version = 12;").unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 13);
+        assert_eq!(v, SCHEMA_VERSION);
         let id: String = conn
             .query_row("SELECT server_id FROM server_meta WHERE id = 1", [], |r| r.get(0))
             .unwrap();
         assert!(!id.is_empty());
+        let profile_name: String = conn
+            .query_row("SELECT name FROM profiles WHERE id = 'default'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(profile_name, "Default");
+    }
+
+    #[test]
+    fn profiles_crud_and_delete_reassigns_items_to_default() {
+        let store = store_with_host();
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, DEFAULT_PROFILE_ID);
+        assert_eq!(profiles[0].name, "Default");
+
+        let work = Profile {
+            id: "work".into(),
+            name: "Work".into(),
+            created_at: 10,
+            updated_at: 10,
+        };
+        store.upsert_profile(&work).unwrap();
+        store.rename_profile(DEFAULT_PROFILE_ID, "Personal", 11).unwrap();
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "Personal");
+        assert_eq!(profiles[1].name, "Work");
+
+        let mut t = ticket("t1");
+        t.profile_id = "work".into();
+        store.upsert_ticket(&t).unwrap();
+        let mut ws = workstream("w1", Some("t1"));
+        ws.profile_id = "work".into();
+        store.upsert_workstream(&ws).unwrap();
+
+        assert_eq!(store.get_workstream("w1").unwrap().unwrap().profile_id, "work");
+        assert_eq!(store.get_ticket("t1").unwrap().unwrap().profile_id, "work");
+
+        // Deleting default is rejected.
+        assert!(store.delete_profile(DEFAULT_PROFILE_ID).is_err());
+
+        // Deleting "work" moves its workstreams and tickets to default.
+        store.delete_profile("work").unwrap();
+        assert_eq!(store.list_profiles().unwrap().len(), 1);
+        assert_eq!(
+            store.get_workstream("w1").unwrap().unwrap().profile_id,
+            DEFAULT_PROFILE_ID
+        );
+        assert_eq!(
+            store.get_ticket("t1").unwrap().unwrap().profile_id,
+            DEFAULT_PROFILE_ID
+        );
     }
 
     #[test]
