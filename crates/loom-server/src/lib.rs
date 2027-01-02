@@ -14,7 +14,7 @@ use loom_core::models::{Host, Session};
 use loom_core::store::SqliteStore;
 use loom_harness::control::{ControlApi, ControlExtension, ControlServerHandle, serve_control_socket};
 use loom_harness::manager::SessionManager;
-use loom_harness::notify::{NotificationSettings, Notifier};
+use loom_harness::notify::Notifier;
 use loom_harness::summary::{SUMMARY_LINES, summary_comment};
 use loom_remote::{RemoteControlMethods, RemoteController};
 use loom_tracker::{TrackerRegistry, TrackerSettings, TrackerSyncService};
@@ -99,8 +99,7 @@ impl LoomServer {
 
         let notifier = if config.enable_notifications {
             let n = Notifier::headless();
-            let settings = NotificationSettings::load(config.config_dir.join("notifications.json"));
-            n.set_settings(settings);
+            n.set_settings_path(config.config_dir.join("notifications.json"));
             n
         } else {
             Notifier::new(Box::new(|_| {}))
