@@ -6,5 +6,6 @@ pub mod osc;
 pub mod program;
 pub mod questions;
 pub mod rex;
+pub mod sound;
 pub mod summary;
 pub mod upload;

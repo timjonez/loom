@@ -650,6 +650,8 @@ pub struct LoomApp {
     remote_sessions: Vec<Session>,
     remote_links: Vec<WorkstreamLink>,
     remote_questions: Vec<Question>,
+    seen_remote_question_ids: HashSet<String>,
+    seeded_remote_servers: HashSet<String>,
     remote_tickets: Vec<Ticket>,
     workstream_server: HashMap<String, String>,
     session_server: HashMap<String, String>,
@@ -664,6 +666,8 @@ pub struct LoomApp {
     skip_history_fetch: bool,
     #[cfg(test)]
     last_launched_argv: Option<Vec<String>>,
+    #[cfg(test)]
+    remote_question_dings: usize,
 }
 
 impl LoomApp {
@@ -879,6 +883,8 @@ impl LoomApp {
             remote_sessions: Vec::new(),
             remote_links: Vec::new(),
             remote_questions: Vec::new(),
+            seen_remote_question_ids: HashSet::new(),
+            seeded_remote_servers: HashSet::new(),
             remote_tickets: Vec::new(),
             workstream_server: HashMap::new(),
             session_server: HashMap::new(),
@@ -893,6 +899,8 @@ impl LoomApp {
             skip_history_fetch: false,
             #[cfg(test)]
             last_launched_argv: None,
+            #[cfg(test)]
+            remote_question_dings: 0,
         };
         app.reload();
         app
@@ -1070,6 +1078,12 @@ impl LoomApp {
         {
             self.status_banner = Some(format!("Failed to save notification settings: {e:#}"));
         }
+    }
+
+    /// Plays the question ding sound asynchronously.
+    pub fn play_question_ding(&self) {
+        #[cfg(not(test))]
+        loom_harness::sound::play_ding();
     }
 
     /// Tells the notifier what's on screen, so it can skip that session.
@@ -1541,7 +1555,55 @@ impl LoomApp {
         self.workstream_server.get(workstream_id).cloned()
     }
 
+    fn detect_new_remote_questions(&mut self, snap: &RemoteSnapshot) -> bool {
+        let mut has_new_unmuted = false;
+        for q in &snap.questions {
+            if self.seen_remote_question_ids.contains(&q.id) {
+                continue;
+            }
+            let from_seeded_server = snap
+                .question_server
+                .get(&q.id)
+                .is_some_and(|key| self.seeded_remote_servers.contains(key));
+            if !from_seeded_server {
+                continue;
+            }
+            let muted = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == q.session_id)
+                .is_some_and(|s| {
+                    s.muted
+                        || snap
+                            .workstreams
+                            .iter()
+                            .find(|w| w.id == s.workstream_id)
+                            .is_some_and(|w| w.muted)
+                });
+            if !muted {
+                has_new_unmuted = true;
+            }
+        }
+
+        self.seen_remote_question_ids = snap.questions.iter().map(|q| q.id.clone()).collect();
+        self.seeded_remote_servers = snap
+            .statuses
+            .iter()
+            .filter(|st| matches!(st.state, loom_client::ConnectionState::Connected(_)))
+            .map(|st| st.key.clone())
+            .collect();
+
+        has_new_unmuted && self.notification_settings.question_sound
+    }
+
     fn apply_remote_snapshot(&mut self, snap: RemoteSnapshot) {
+        if self.detect_new_remote_questions(&snap) {
+            #[cfg(test)]
+            {
+                self.remote_question_dings += 1;
+            }
+            self.play_question_ding();
+        }
         self.server_statuses = snap.statuses;
         self.remote_hosts = snap.hosts;
         self.remote_workstreams = snap.workstreams;
@@ -5387,14 +5449,124 @@ mod tests {
         let mut app = app_with_data();
         app.notify_cfg_path = Some(dir.join("notifications.json"));
         app.notification_settings.idle = false;
+        app.notification_settings.question_sound = false;
         app.save_notification_settings();
         assert!(!app.manager.notifier().settings().idle);
+        assert!(!app.manager.notifier().settings().question_sound);
 
         app.notification_settings = NotificationSettings::default();
         app.load_notification_settings();
         assert!(!app.notification_settings.idle);
+        assert!(!app.notification_settings.question_sound);
         render_all(&mut app);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_questions_ding_only_for_new_unmuted_questions_when_enabled() {
+        use loom_client::{ConnectionState, ServerStatus};
+        use loom_core::control::ServerInfo;
+        use loom_core::models::{Question, QuestionOption, QuestionStatus};
+
+        let mut app = app_with_data();
+        app.skip_launch = true;
+        app.open_new_workstream(Some("linear:1".into()));
+        app.new_workstream.cwd = "/tmp".into();
+        app.create_workstream_from_form();
+        let wid = app.open_workstream_id.clone().unwrap();
+        app.open_add_session(&wid);
+        app.add_session.title = "Remote Agent".into();
+        app.add_session.use_worktree = false;
+        app.create_session_from_form();
+
+        let mut ws = app.workstream(&wid).unwrap().clone();
+        ws.id = "rws-1".into();
+        let mut sess = app.workstream_sessions(&wid)[0].clone();
+        sess.id = "rs-1".into();
+        sess.workstream_id = ws.id.clone();
+
+        let mk_question = |id: &str, session_id: &str| Question {
+            id: id.into(),
+            session_id: session_id.into(),
+            workstream_id: ws.id.clone(),
+            prompt: "Proceed?".into(),
+            context: String::new(),
+            options: vec![QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: String::new(),
+                recommended: false,
+            }],
+            multi_select: false,
+            allow_custom: true,
+            status: QuestionStatus::Pending,
+            answer: None,
+            created_at: 1,
+            answered_at: None,
+        };
+        let mk_snap = |questions: Vec<Question>, sess_muted: bool, ws_muted: bool| {
+            let mut w = ws.clone();
+            w.muted = ws_muted;
+            let mut s = sess.clone();
+            s.muted = sess_muted;
+            let question_server = questions
+                .iter()
+                .map(|q| (q.id.clone(), "srv-1".to_string()))
+                .collect();
+            RemoteSnapshot {
+                statuses: vec![ServerStatus {
+                    key: "srv-1".into(),
+                    display_name: "Box".into(),
+                    is_local: false,
+                    state: ConnectionState::Connected(ServerInfo {
+                        server_id: "srv-1".into(),
+                        name: "Box".into(),
+                        hostname: "box".into(),
+                        loom_version: "0.4.1".into(),
+                        protocol: 2,
+                        rex_available: false,
+                    }),
+                }],
+                workstreams: vec![w],
+                sessions: vec![s],
+                questions,
+                question_server,
+                ..Default::default()
+            }
+        };
+
+        // Initial connect snapshot seeds existing questions without dinging.
+        app.apply_remote_snapshot(mk_snap(vec![mk_question("q-existing", &sess.id)], false, false));
+        assert_eq!(app.remote_question_dings, 0);
+
+        // A brand-new unmuted remote question dings once.
+        app.apply_remote_snapshot(mk_snap(
+            vec![mk_question("q-existing", &sess.id), mk_question("q-new-1", &sess.id)],
+            false,
+            false,
+        ));
+        assert_eq!(app.remote_question_dings, 1);
+
+        // Repeating the same snapshot does not ding again.
+        app.apply_remote_snapshot(mk_snap(
+            vec![mk_question("q-existing", &sess.id), mk_question("q-new-1", &sess.id)],
+            false,
+            false,
+        ));
+        assert_eq!(app.remote_question_dings, 1);
+
+        // Muted session suppresses the ding.
+        app.apply_remote_snapshot(mk_snap(vec![mk_question("q-muted-s", &sess.id)], true, false));
+        assert_eq!(app.remote_question_dings, 1);
+
+        // Muted workstream suppresses the ding.
+        app.apply_remote_snapshot(mk_snap(vec![mk_question("q-muted-w", &sess.id)], false, true));
+        assert_eq!(app.remote_question_dings, 1);
+
+        // Turning off question_sound suppresses the ding.
+        app.notification_settings.question_sound = false;
+        app.apply_remote_snapshot(mk_snap(vec![mk_question("q-off", &sess.id)], false, false));
+        assert_eq!(app.remote_question_dings, 1);
     }
 
     #[test]

@@ -346,6 +346,7 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
 fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let mut changed = false;
+    let mut play_test_ding = false;
     egui::Frame::NONE
         .fill(p.surface)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -356,7 +357,7 @@ fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palett
             ui.label(RichText::new("Notifications").size(15.0).strong().color(p.text));
             ui.label(
                 RichText::new(
-                    "Desktop notifications when a session changes state. Click one to open its session (~/.config/loom/notifications.json).",
+                    "Desktop notifications and sounds when a session changes state. Click a notification to open its session (~/.config/loom/notifications.json).",
                 )
                 .size(12.0)
                 .color(p.text_muted),
@@ -384,6 +385,22 @@ fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palett
                         .changed();
                 });
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut s.question_sound,
+                        "Play a ding when a session asks a question",
+                    )
+                    .changed();
+                ui.add_space(4.0);
+                if secondary_button(ui, "Test", p)
+                    .on_hover_text("Preview the question ding sound")
+                    .clicked()
+                {
+                    play_test_ding = true;
+                }
+            });
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
@@ -395,6 +412,9 @@ fn render_notifications_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palett
         });
     if changed {
         app.save_notification_settings();
+    }
+    if play_test_ding {
+        app.play_question_ding();
     }
 }
 
