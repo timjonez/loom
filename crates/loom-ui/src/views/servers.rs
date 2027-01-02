@@ -12,6 +12,8 @@ use loom_client::ConnectionState;
 pub fn render_servers_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let mut trigger_pair = false;
     let mut remove_id: Option<String> = None;
+    let mut assign_profile: Option<(String, String)> = None;
+    let profiles = app.profiles.clone();
 
     settings_section(
         ui,
@@ -166,6 +168,28 @@ pub fn render_servers_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette)
                                         } else if secondary_button(ui, "Remove", p).clicked() {
                                             app.pending_remove_server_id = Some(entry.id.clone());
                                         }
+
+                                        if profiles.len() > 1 {
+                                            let current_profile_name = profiles
+                                                .iter()
+                                                .find(|pr| pr.id == entry.profile_id)
+                                                .map(|pr| pr.name.as_str())
+                                                .unwrap_or("Default");
+                                            egui::ComboBox::from_id_salt(("server_profile", &entry.id))
+                                                .selected_text(current_profile_name)
+                                                .width(120.0)
+                                                .show_ui(ui, |ui| {
+                                                    for prof in &profiles {
+                                                        let sel = prof.id == entry.profile_id;
+                                                        if ui.selectable_label(sel, &prof.name).clicked()
+                                                            && !sel
+                                                        {
+                                                            assign_profile =
+                                                                Some((entry.id.clone(), prof.id.clone()));
+                                                        }
+                                                    }
+                                                });
+                                        }
                                     },
                                 );
                             });
@@ -181,5 +205,8 @@ pub fn render_servers_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette)
     }
     if let Some(id) = remove_id {
         app.remove_remote_server(&id);
+    }
+    if let Some((server_id, profile_id)) = assign_profile {
+        app.set_remote_server_profile(&server_id, &profile_id);
     }
 }

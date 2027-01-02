@@ -233,7 +233,10 @@ impl MultiServerPool {
             if let Ok(list) = conn
                 .call::<_, Vec<WorkstreamView>>(
                     "workstream.list",
-                    &WorkstreamListParams { include_archived },
+                    &WorkstreamListParams {
+                        include_archived,
+                        profile_id: None,
+                    },
                 )
                 .await
             {

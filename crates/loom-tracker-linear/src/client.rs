@@ -87,6 +87,7 @@ impl LinearClient {
                     labels: Vec::new(),
                     url: n.url,
                     updated_at: now,
+                    profile_id: loom_core::models::DEFAULT_PROFILE_ID.into(),
                 }
             })
             .collect())

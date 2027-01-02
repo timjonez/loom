@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_PROFILE_ID: &str = "default";
+
+pub fn default_profile_id() -> String {
+    DEFAULT_PROFILE_ID.to_string()
+}
+
+/// A workspace profile (e.g. "Work" or "Personal") that scopes workstreams,
+/// tickets, tracker configuration, and remote servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostKind {
@@ -54,6 +70,8 @@ pub struct Ticket {
     pub labels: Vec<String>,
     pub url: Option<String>,
     pub updated_at: i64,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +113,8 @@ pub struct Workstream {
     /// Free-form notes about the effort; empty when unset.
     #[serde(default)]
     pub details: String,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
     pub created_at: i64,
     pub updated_at: i64,
 }

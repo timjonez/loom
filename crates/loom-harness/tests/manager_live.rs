@@ -21,6 +21,7 @@ fn setup(dir: &str) -> (SqliteStore, Session) {
             status: WorkstreamStatus::Active,
             muted: false,
             details: String::new(),
+            profile_id: loom_core::models::DEFAULT_PROFILE_ID.into(),
             created_at: 0,
             updated_at: 0,
         })

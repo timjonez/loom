@@ -540,6 +540,7 @@ mod tests {
             status: WorkstreamStatus::Active,
             muted: false,
             details: String::new(),
+            profile_id: crate::models::DEFAULT_PROFILE_ID.into(),
             created_at,
             updated_at: created_at,
         }

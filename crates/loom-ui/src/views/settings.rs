@@ -6,7 +6,7 @@ use crate::widgets::{
     centered_column, danger_button, pill_badge, primary_button, secondary_button, text_input,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
-use loom_core::models::{Host, HostKind};
+use loom_core::models::{DEFAULT_PROFILE_ID, Host, HostKind};
 
 pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
     let hosts = app.hosts.clone();
@@ -36,6 +36,11 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                     );
 
                     ui.add_space(18.0);
+
+                    // ── Section 0: Profiles ────────────────────────────────────────
+                    render_profiles_section(app, ui, p);
+
+                    ui.add_space(16.0);
 
                     // ── Section 1: Appearance ──────────────────────────────────────
                     render_appearance_section(app, ui, p);
@@ -204,15 +209,23 @@ pub fn render_settings(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("Issue Tracker")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(p.text),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Issue Tracker")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                pill_badge(
+                                    ui,
+                                    &format!("Profile: {}", app.active_profile_name()),
+                                    p.accent,
+                                    p.accent_soft,
+                                );
+                            });
                             ui.label(
                                 RichText::new(
-                                    "Connect one issue tracker at a time (~/.config/loom/trackers.json).",
+                                    "Connect one issue tracker per profile (~/.config/loom/trackers.json).",
                                 )
                                 .size(12.0)
                                 .color(p.text_muted),
@@ -692,5 +705,224 @@ fn render_appearance_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) 
     }
     if refresh_omarchy {
         app.refresh_omarchy_theme();
+    }
+}
+
+fn render_profiles_section(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
+    let profiles = app.profiles.clone();
+    let active_id = app.active_profile_id.clone();
+    let mut create_clicked = false;
+    let mut switch_to: Option<String> = None;
+    let mut start_rename: Option<(String, String)> = None;
+    let mut commit_rename: Option<(String, String)> = None;
+    let mut cancel_rename = false;
+    let mut confirm_delete: Option<String> = None;
+
+    egui::Frame::NONE
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Profiles")
+                            .size(15.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Keep Work and Personal setups separate. Each profile has its own workstreams, tickets, issue tracker credentials, and assigned remote servers.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_badge(
+                        ui,
+                        &format!("Active: {}", app.active_profile_name()),
+                        p.accent,
+                        p.accent_soft,
+                    );
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Create new profile row
+            ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 135.0).clamp(160.0, 320.0);
+                let resp = text_input(
+                    ui,
+                    &mut app.new_profile_name,
+                    "New profile name (e.g. Work, Personal)",
+                    input_w,
+                    false,
+                    p,
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create_clicked = true;
+                }
+                ui.add_enabled_ui(!app.new_profile_name.trim().is_empty(), |ui| {
+                    if primary_button(ui, "+ Add Profile", p).clicked() {
+                        create_clicked = true;
+                    }
+                });
+            });
+
+            if let Some(err) = &app.profile_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(12.0).color(p.failed));
+            }
+
+            ui.add_space(12.0);
+
+            for (idx, prof) in profiles.iter().enumerate() {
+                let is_active = prof.id == active_id;
+                let is_default = prof.id == DEFAULT_PROFILE_ID;
+                let is_editing = app.editing_profile_id.as_deref() == Some(prof.id.as_str());
+                let pending_delete =
+                    app.pending_delete_profile_id.as_deref() == Some(prof.id.as_str());
+                let ws_count = app
+                    .profile_workstream_counts
+                    .get(&prof.id)
+                    .copied()
+                    .unwrap_or(0);
+
+                egui::Frame::NONE
+                    .fill(if is_active { p.card_hover } else { p.card })
+                    .stroke(Stroke::new(
+                        if is_active { 1.4 } else { 1.0_f32 },
+                        if is_active { p.accent } else { p.border_subtle },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if is_editing {
+                                let resp = text_input(
+                                    ui,
+                                    &mut app.editing_profile_name,
+                                    "Profile name",
+                                    220.0,
+                                    false,
+                                    p,
+                                );
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    commit_rename = Some((
+                                        prof.id.clone(),
+                                        app.editing_profile_name.clone(),
+                                    ));
+                                }
+                                if primary_button(ui, "Save", p).clicked() {
+                                    commit_rename = Some((
+                                        prof.id.clone(),
+                                        app.editing_profile_name.clone(),
+                                    ));
+                                }
+                                if secondary_button(ui, "Cancel", p).clicked() {
+                                    cancel_rename = true;
+                                }
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&prof.name)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                        if is_active {
+                                            pill_badge(ui, "active", p.finished, p.finished_soft);
+                                        }
+                                        if is_default {
+                                            pill_badge(ui, "default", p.text_muted, p.elevated);
+                                        }
+                                    });
+                                    let count_label = if ws_count == 1 {
+                                        "1 active workstream".to_string()
+                                    } else {
+                                        format!("{ws_count} active workstreams")
+                                    };
+                                    ui.label(
+                                        RichText::new(count_label)
+                                            .size(11.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !is_default {
+                                            if pending_delete {
+                                                if danger_button(ui, "Confirm Delete", p)
+                                                    .on_hover_text(
+                                                        "Moves this profile's workstreams to the default profile",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    confirm_delete = Some(prof.id.clone());
+                                                }
+                                                if secondary_button(ui, "Cancel", p).clicked() {
+                                                    app.pending_delete_profile_id = None;
+                                                }
+                                            } else if secondary_button(ui, "Delete", p).clicked() {
+                                                app.pending_delete_profile_id =
+                                                    Some(prof.id.clone());
+                                            }
+                                        }
+
+                                        if secondary_button(ui, "Rename", p).clicked() {
+                                            start_rename =
+                                                Some((prof.id.clone(), prof.name.clone()));
+                                        }
+
+                                        if !is_active
+                                            && secondary_button(ui, "Switch", p).clicked()
+                                        {
+                                            switch_to = Some(prof.id.clone());
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    });
+
+                if idx + 1 < profiles.len() {
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+    if create_clicked {
+        let name = app.new_profile_name.clone();
+        app.create_profile(&name);
+    }
+    if let Some(pid) = switch_to {
+        app.select_profile(&pid);
+    }
+    if let Some((pid, name)) = start_rename {
+        app.editing_profile_id = Some(pid);
+        app.editing_profile_name = name;
+        app.profile_error = None;
+    }
+    if let Some((pid, name)) = commit_rename {
+        app.rename_profile(&pid, &name);
+    }
+    if cancel_rename {
+        app.editing_profile_id = None;
+        app.editing_profile_name.clear();
+        app.profile_error = None;
+    }
+    if let Some(pid) = confirm_delete {
+        app.delete_profile(&pid);
     }
 }

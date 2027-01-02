@@ -45,7 +45,12 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
+
+        // ── Profile Switcher ───────────────────────────────────────────
+        render_profile_switcher(ui, app, p);
+
+        ui.add_space(12.0);
 
         // ── Primary Navigation ─────────────────────────────────────────
         nav_row(ui, app, Tab::Board, "Board", Some(workstream_count), false, p);
@@ -212,6 +217,66 @@ pub fn render_sidebar(app: &mut LoomApp, ui: &mut egui::Ui, p: &Palette) {
 
     if let Some(uid) = open_workstream {
         app.open_workstream(&uid, None);
+    }
+}
+
+fn render_profile_switcher(ui: &mut egui::Ui, app: &mut LoomApp, p: &Palette) {
+    let profiles = app.profiles.clone();
+    let active_id = app.active_profile_id.clone();
+    let active_name = app.active_profile_name().to_string();
+    let mut picked_profile: Option<String> = None;
+    let mut open_settings = false;
+
+    egui::Frame::NONE
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Profile")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+                let combo_w = (ui.available_width() - 4.0).max(90.0);
+                egui::ComboBox::from_id_salt("sidebar_profile_switcher")
+                    .selected_text(RichText::new(&active_name).size(12.0).strong().color(p.text))
+                    .width(combo_w)
+                    .show_ui(ui, |ui| {
+                        for prof in &profiles {
+                            let is_active = prof.id == active_id;
+                            let count = app
+                                .profile_workstream_counts
+                                .get(&prof.id)
+                                .copied()
+                                .unwrap_or(0);
+                            let label = if count > 0 {
+                                format!("{} ({count})", prof.name)
+                            } else {
+                                prof.name.clone()
+                            };
+                            if ui.selectable_label(is_active, label).clicked() && !is_active {
+                                picked_profile = Some(prof.id.clone());
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(false, RichText::new("Manage profiles…").color(p.accent))
+                            .clicked()
+                        {
+                            open_settings = true;
+                        }
+                    });
+            });
+        });
+
+    if let Some(pid) = picked_profile {
+        app.select_profile(&pid);
+    }
+    if open_settings {
+        app.tab = Tab::Settings;
     }
 }
 

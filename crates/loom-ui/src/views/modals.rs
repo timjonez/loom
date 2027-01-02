@@ -292,6 +292,8 @@ fn render_edit_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pale
         return;
     };
     let hosts = app.session_hosts(&workstream);
+    let profiles = app.profiles.clone();
+    let is_remote = crate::app::host_server_key(&workstream.default_host_id).is_some();
     let mut open = true;
     let mut save = false;
     let mut delete = false;
@@ -340,6 +342,24 @@ fn render_edit_workstream_modal(app: &mut LoomApp, ctx: &egui::Context, p: &Pale
                 field_label(ui, "Details (optional)", p);
                 text_area(ui, &mut form.details, "Notes, goals, links…", field_w, 3, p);
                 ui.end_row();
+
+                if !is_remote && profiles.len() > 1 {
+                    field_label(ui, "Profile", p);
+                    let current_name = profiles
+                        .iter()
+                        .find(|pr| pr.id == form.profile_id)
+                        .map(|pr| pr.name.as_str())
+                        .unwrap_or("Default");
+                    egui::ComboBox::from_id_salt("edit_workstream_profile")
+                        .selected_text(current_name)
+                        .width(field_w)
+                        .show_ui(ui, |ui| {
+                            for pr in &profiles {
+                                ui.selectable_value(&mut form.profile_id, pr.id.clone(), &pr.name);
+                            }
+                        });
+                    ui.end_row();
+                }
             });
         ui.add_space(4.0);
         ui.label(

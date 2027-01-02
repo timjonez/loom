@@ -1,7 +1,7 @@
 use crate::plugin::{PluginConfig, TicketDetails, TrackerClient, TrackerPlugin};
 use crate::registry::TrackerRegistry;
 use anyhow::Result;
-use loom_core::models::Ticket;
+use loom_core::models::{DEFAULT_PROFILE_ID, Ticket};
 use loom_core::store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,9 +27,47 @@ pub struct TrackerSettings {
     /// Background sync interval. Defaults to 10 minutes; 0 disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_interval_minutes: Option<u64>,
+    /// Per-profile tracker settings for non-default profiles, keyed by profile id.
+    /// The `"default"` profile uses the top-level fields above for backwards
+    /// compatibility with existing `trackers.json` files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, TrackerSettings>,
 }
 
 impl TrackerSettings {
+    /// Returns the effective tracker settings for `profile_id`.
+    /// For `"default"`, returns the top-level settings (without nested `profiles`).
+    pub fn for_profile(&self, profile_id: &str) -> TrackerSettings {
+        if profile_id.is_empty() || profile_id == DEFAULT_PROFILE_ID {
+            TrackerSettings {
+                active_provider: self.active_provider.clone(),
+                plugins: self.plugins.clone(),
+                sync_interval_minutes: self.sync_interval_minutes,
+                profiles: BTreeMap::new(),
+            }
+        } else {
+            self.profiles.get(profile_id).cloned().unwrap_or_default()
+        }
+    }
+
+    /// Updates the tracker settings for `profile_id` without disturbing other profiles.
+    pub fn set_for_profile(&mut self, profile_id: &str, mut cfg: TrackerSettings) {
+        cfg.profiles.clear();
+        if profile_id.is_empty() || profile_id == DEFAULT_PROFILE_ID {
+            self.active_provider = cfg.active_provider;
+            self.plugins = cfg.plugins;
+            self.sync_interval_minutes = cfg.sync_interval_minutes;
+        } else {
+            self.profiles.insert(profile_id.to_string(), cfg);
+        }
+    }
+
+    /// Removes per-profile overrides when a non-default profile is deleted.
+    pub fn remove_profile(&mut self, profile_id: &str) {
+        if profile_id != DEFAULT_PROFILE_ID {
+            self.profiles.remove(profile_id);
+        }
+    }
     pub fn config(&self, plugin_id: &str) -> &PluginConfig {
         self.plugins.get(plugin_id).unwrap_or(&EMPTY_CONFIG)
     }
@@ -103,6 +141,7 @@ struct ActiveTracker {
 
 pub struct TrackerSyncService {
     store: SqliteStore,
+    profile_id: String,
     active: Option<ActiveTracker>,
 }
 
@@ -112,15 +151,30 @@ impl TrackerSyncService {
         registry: &TrackerRegistry,
         cfg: &TrackerSettings,
     ) -> Self {
-        let active = cfg.resolved_provider(registry).and_then(|plugin| {
+        Self::for_profile(store, registry, cfg, DEFAULT_PROFILE_ID)
+    }
+
+    pub fn for_profile(
+        store: SqliteStore,
+        registry: &TrackerRegistry,
+        cfg: &TrackerSettings,
+        profile_id: impl Into<String>,
+    ) -> Self {
+        let profile_id = profile_id.into();
+        let effective = cfg.for_profile(&profile_id);
+        let active = effective.resolved_provider(registry).and_then(|plugin| {
             plugin
-                .connect(cfg.config(plugin.id()))
+                .connect(effective.config(plugin.id()))
                 .map(|client| ActiveTracker {
                     plugin: plugin.clone(),
                     client,
                 })
         });
-        Self { store, active }
+        Self {
+            store,
+            profile_id,
+            active,
+        }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -142,10 +196,13 @@ impl TrackerSyncService {
     /// Fetches from the active tracker, then writes all tickets in one
     /// transaction so the store lock is never held across network I/O.
     pub async fn sync_all(&self) -> Result<usize> {
-        let tickets = match &self.active {
+        let mut tickets = match &self.active {
             Some(active) => active.client.fetch_tickets().await?,
             None => Vec::new(),
         };
+        for t in &mut tickets {
+            t.profile_id = self.profile_id.clone();
+        }
         self.store.upsert_tickets(&tickets)?;
         Ok(tickets.len())
     }
@@ -277,5 +334,48 @@ mod tests {
 
         let round_trip = serde_json::to_value(&settings).unwrap();
         assert!(round_trip.get("alpha_token").is_none());
+    }
+
+    #[test]
+    fn tracker_settings_scopes_by_profile_without_breaking_default() {
+        let reg = registry();
+        let mut settings = TrackerSettings::parse(
+            r#"{ "active_provider": "alpha", "plugins": { "alpha": { "token": "def-tok" } } }"#,
+            &reg,
+        )
+        .unwrap();
+
+        let mut work_cfg = TrackerSettings {
+            active_provider: Some("beta".into()),
+            sync_interval_minutes: Some(5),
+            ..Default::default()
+        };
+        work_cfg
+            .plugins
+            .insert("beta".into(), BTreeMap::from([("token".into(), "work-tok".into())]));
+        settings.set_for_profile("work", work_cfg);
+
+        assert_eq!(
+            settings
+                .for_profile(DEFAULT_PROFILE_ID)
+                .resolved_provider(&reg)
+                .map(|p| p.id()),
+            Some("alpha")
+        );
+        assert_eq!(
+            settings
+                .for_profile("work")
+                .resolved_provider(&reg)
+                .map(|p| p.id()),
+            Some("beta")
+        );
+        assert_eq!(
+            settings.for_profile("work").config("beta").get("token").map(String::as_str),
+            Some("work-tok")
+        );
+        assert!(settings.for_profile("other").resolved_provider(&reg).is_none());
+
+        settings.remove_profile("work");
+        assert!(settings.for_profile("work").resolved_provider(&reg).is_none());
     }
 }
